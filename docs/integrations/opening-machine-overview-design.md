@@ -149,7 +149,7 @@ ARM03 自行清走空箱。若 ARM02 已有按原授权开好的箱，取料位�
 
 供料结果只向 WMS 发送工单汇总和独立箱量差异报告。两侧达标且相关动作结清后，WES 发送工单汇总。末箱空时，WES 应用同时确认实际离位的原额度最终 Result 后再汇总。有可用余料时按原规则留箱。核实短少或多料后独立报告差异。
 
-WMS 按工单和盖型以实际取出量（成功加整层 NG）记实耗，留箱余料归实际取出的工单。箱量差异按实物余量减推算余量调整来源库存。两种报告各按原身份应用一次。 [工单汇总](opening-machine-api.md#supply-report) · [箱量差异](opening-machine-api.md#carton-quantity-discrepancy-report)
+WMS 按逐箱记账记录本箱实际取出量，按工单汇总核对工单实耗，留箱余料归实际取出的工单。箱量差异按实物余量减推算余量调整来源库存。WES 仍保留完整逐箱台账，逐箱记账、工单汇总和差异报告各按原身份应用一次。 [工单汇总](opening-machine-api.md#supply-report) · [箱量差异](opening-machine-api.md#carton-quantity-discrepancy-report)
 
 WMS 完成通知引用当前有效汇总。原汇总已发或可能送达且本地事项结清时，匹配的完成通知可先于 HTTP 回执触发一次 ECS 转发。设备自行完成收尾，能安全接下一单时沿原通知回成功 Result。WES 收到后按原续单条件推进。
 
