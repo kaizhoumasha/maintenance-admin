@@ -1,0 +1,23 @@
+from .definition import DEFINITION as DEFINITION
+
+ENTRY_MODULES = (
+    "app.businesses.opening_machine.callback.opening_machine_task_issued_v1",
+    "app.businesses.opening_machine.callback.opening_machine_task_quantity_updated_v1",
+    "app.businesses.opening_machine.callback.opening_machine_task_cancelled_v1",
+    "app.businesses.opening_machine.callback.opening_machine_task_completed_v1",
+    "app.businesses.opening_machine.request.opening_machine_task_started_v1",
+    "app.businesses.opening_machine.request.opening_machine_station_event_report_v1",
+    "app.businesses.opening_machine.request.opening_machine_pallet_replenishment_v1",
+    "app.businesses.opening_machine.request.opening_machine_carton_validate_v1",
+    "app.businesses.opening_machine.request.opening_machine_carton_supply_report_v1",
+    "app.businesses.opening_machine.request.opening_machine_carton_quantity_discrepancy_report_v1",
+    "app.businesses.opening_machine.request.opening_machine_task_supply_report_v1",
+)
+MODEL_MODULES = ()
+COMMANDS = ()
+
+
+def build_service(capabilities):
+    from .service import build_service as factory
+
+    return factory(capabilities)

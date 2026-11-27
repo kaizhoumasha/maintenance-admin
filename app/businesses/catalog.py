@@ -150,7 +150,8 @@ def entries() -> tuple[ModuleType, ...]:
         from .coarse_sorting import integration as coarse_sorting
     else:
         from .coarse_sorting import composition as coarse_sorting
-    return (coarse_sorting, smt_manual, smt_auto, xray)
+    from .opening_machine import composition as opening_machine
+    return (coarse_sorting, opening_machine, smt_manual, smt_auto, xray)
 
 
 def definitions() -> tuple[BusinessDefinition, ...]:
