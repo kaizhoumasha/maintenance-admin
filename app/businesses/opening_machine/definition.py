@@ -20,6 +20,7 @@ DEFINITION = BusinessDefinition(
         DeviceRole(role_key="ARM01", display_name="供箱机械臂"),
         DeviceRole(role_key="ARM02", display_name="开箱机械臂"),
         DeviceRole(role_key="ARM03", display_name="取料机械臂"),
+        DeviceRole(role_key="OPENING_SCAN1", display_name="开箱前扫码工位"),
     ),
     position_slots=tuple(
         PositionSlot(

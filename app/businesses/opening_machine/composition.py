@@ -2,6 +2,7 @@ from .definition import DEFINITION as DEFINITION
 from .ecs_command import OpenCarton, PickAndPut, PickLayerQuota
 
 ENTRY_MODULES = (
+    "app.businesses.opening_machine.ecs_event.scan_completed",
     "app.businesses.opening_machine.callback.opening_machine_task_issued_v1",
     "app.businesses.opening_machine.callback.opening_machine_task_quantity_updated_v1",
     "app.businesses.opening_machine.callback.opening_machine_task_cancelled_v1",

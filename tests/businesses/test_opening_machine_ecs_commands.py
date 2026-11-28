@@ -11,13 +11,11 @@ from app.businesses.opening_machine.ecs_command import (
 
 def test_opening_machine_ecs_commands_validate_contract_fields():
     assert PickAndPut(
-        carton_id="U001",
         cover_type="UPPER",
         start_operation_id="op-1",
         source=OpeningLocation(location_id="STATION_A", location_type="BIN"),
         target=OpeningLocation(location_id="STATION_INPUT01", location_type="BIN"),
     ).model_dump() == {
-        "carton_id": "U001",
         "cover_type": "UPPER",
         "start_operation_id": "op-1",
         "source": {"location_id": "STATION_A", "location_type": "BIN"},

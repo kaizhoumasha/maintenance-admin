@@ -47,7 +47,7 @@ class OpeningCarton(Base):
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
-    carton_id: Mapped[str] = mapped_column(String(128))
+    carton_id: Mapped[str | None] = mapped_column(String(128))
     task_id: Mapped[str] = mapped_column(String(128))
     product_code: Mapped[str] = mapped_column(String(128))
     cover_type: Mapped[str] = mapped_column(String(8))

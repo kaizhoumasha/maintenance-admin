@@ -14,7 +14,7 @@ def upgrade():
         "opening_machine_action",
         sa.Column("id", sa.String(36), primary_key=True),
         sa.Column("task_id", sa.String(128), nullable=False),
-        sa.Column("carton_id", sa.String(128), nullable=False),
+        sa.Column("carton_id", sa.String(128), nullable=True),
         sa.Column("kind", sa.String(32), nullable=False),
         sa.Column("sequence_no", sa.BigInteger(), nullable=False),
         sa.Column("state", sa.String(16), server_default="PENDING", nullable=False),

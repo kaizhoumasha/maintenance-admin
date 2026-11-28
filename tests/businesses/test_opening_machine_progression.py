@@ -3,6 +3,10 @@ from types import SimpleNamespace
 
 import pytest
 
+from app.businesses.opening_machine.ecs_event.scan_completed import (
+    ScanCompletedData,
+    scan_completed,
+)
 from app.businesses.opening_machine.service import OpeningMachineService
 
 
@@ -161,3 +165,38 @@ async def test_scan_pending_reads_positions_into_pick_and_put_intent():
     assert sent["device_code"] == "OP-ARM01"
     assert sent["command"].source.location_id == "STATION_A"
     assert sent["command"].target.location_id == "STATION_INPUT01"
+    assert "carton_id" not in sent["command"].model_dump()
+
+
+@pytest.mark.asyncio
+async def test_scan_completed_fills_carton_id_after_pick_and_put():
+    action = SimpleNamespace(
+        id="action-1",
+        task_id="OPEN-002",
+        kind="PICK_AND_PUT",
+        carton_id=None,
+        command_code="cmd-1",
+        request_data={"cover_type": "UPPER"},
+    )
+    task = SimpleNamespace(task_id="OPEN-002", upper_carton_id=None, lower_carton_id=None)
+
+    class Session:
+        def __init__(self):
+            self.calls = 0
+
+        async def scalar(self, query):
+            self.calls += 1
+            return action if self.calls == 1 else task
+
+    notes = []
+    ctx = SimpleNamespace(session=Session(), note=lambda *args, **kwargs: notes.append(args))
+    await scan_completed(
+        ctx,
+        ScanCompletedData(
+            location="STATION_SCAN1", barcode="U001", source_command_code="cmd-1"
+        ),
+    )
+
+    assert action.carton_id == "U001"
+    assert task.upper_carton_id == "U001"
+    assert notes == []

@@ -32,7 +32,6 @@ class OpeningLocation(BaseModel):
 class PickAndPut(BaseModel):
     model_config = ConfigDict(strict=True, extra="ignore")
 
-    carton_id: Annotated[str, Field(min_length=1)]
     cover_type: Annotated[str, Field(pattern="^(UPPER|LOWER)$")]
     start_operation_id: Annotated[str, Field(min_length=1)]
     source: OpeningLocation

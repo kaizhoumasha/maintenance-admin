@@ -6,7 +6,7 @@ from app.models import WorkLine
 
 from .definition import POSITION_ROLES
 from .ecs_command import OpeningLocation, PickAndPut
-from .models import OpeningAction, OpeningCarton, OpeningTask
+from .models import OpeningAction, OpeningTask
 from .request.opening_machine_task_started_v1 import TaskStarted
 
 
@@ -54,26 +54,6 @@ class OpeningMachineService:
                 if task.state != "STARTED":
                     task.pending = False
                     continue
-                target = task.execution_target_sets or task.requested_sets
-                cartons = list(
-                    (
-                        await session.scalars(
-                            select(OpeningCarton)
-                            .where(
-                                OpeningCarton.product_code == task.product_code,
-                                OpeningCarton.state == "AVAILABLE",
-                                OpeningCarton.available_pcs >= target,
-                            )
-                            .order_by(OpeningCarton.carton_id)
-                            .with_for_update()
-                        )
-                    ).all()
-                )
-                by_cover = {carton.cover_type: carton for carton in cartons}
-                if "UPPER" not in by_cover or "LOWER" not in by_cover:
-                    task.pending = True
-                    continue
-                upper, lower = by_cover["UPPER"], by_cover["LOWER"]
                 line = await session.scalar(
                     select(WorkLine).where(
                         WorkLine.line_code == task.workline_code,
@@ -86,16 +66,19 @@ class OpeningMachineService:
                 if not positions or not device_code:
                     task.pending = True
                     continue
-                upper.state = lower.state = "RESERVED"
-                upper.task_id = lower.task_id = task.task_id
-                task.upper_carton_id = upper.carton_id
-                task.lower_carton_id = lower.carton_id
                 if self.capabilities.ecs is None:
                     task.pending = True
                     continue
-                call_key = f"{task.task_id}:PICK_AND_PUT:{upper.carton_id}"
+                if task.upper_carton_id is None:
+                    cover_type, sequence_no = "UPPER", 1
+                elif task.lower_carton_id is None:
+                    cover_type, sequence_no = "LOWER", 2
+                else:
+                    task.pending = False
+                    continue
+                call_key = f"{task.task_id}:PICK_AND_PUT:{cover_type}"
                 source_location = positions[
-                    "UPPER_SOURCE" if upper.cover_type == "UPPER" else "LOWER_SOURCE"
+                    "UPPER_SOURCE" if cover_type == "UPPER" else "LOWER_SOURCE"
                 ]
                 command = await self.capabilities.ecs.create(
                     session,
@@ -104,8 +87,7 @@ class OpeningMachineService:
                     device_code=device_code,
                     timeout_ms=30000,
                     command=PickAndPut(
-                        carton_id=upper.carton_id,
-                        cover_type=upper.cover_type,
+                        cover_type=cover_type,
                         start_operation_id=task.started_operation_id,
                         source=OpeningLocation(
                             location_id=source_location, location_type="BIN"
@@ -119,16 +101,15 @@ class OpeningMachineService:
                     OpeningAction(
                         id=str(uuid7()),
                         task_id=task.task_id,
-                        carton_id=upper.carton_id,
+                        carton_id=None,
                         kind="PICK_AND_PUT",
-                        sequence_no=1,
+                        sequence_no=sequence_no,
                         state="SENT",
                         call_key=call_key,
                         command_code=command.command_code,
                         device_code=device_code,
                         request_data=PickAndPut(
-                            carton_id=upper.carton_id,
-                            cover_type=upper.cover_type,
+                            cover_type=cover_type,
                             start_operation_id=task.started_operation_id,
                             source=OpeningLocation(
                                 location_id=source_location, location_type="BIN"
