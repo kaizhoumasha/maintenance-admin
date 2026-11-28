@@ -79,3 +79,24 @@ class OpeningSupplyEntry(Base):
     operation_id: Mapped[str | None] = mapped_column(String(36), unique=True)
     pending: Mapped[bool] = mapped_column(server_default=text("true"))
     payload: Mapped[dict] = mapped_column(JSON)
+
+
+class OpeningAction(Base):
+    __tablename__ = "opening_machine_action"
+    __table_args__ = (
+        CheckConstraint("kind IN ('PICK_AND_PUT','OPEN_CARTON','PICK_LAYER_QUOTA')", name="kind"),
+        CheckConstraint("state IN ('PENDING','SENT','APPLIED','FAILED')", name="state"),
+        UniqueConstraint("task_id", "kind", "sequence_no", name="task_kind_sequence"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    task_id: Mapped[str] = mapped_column(String(128))
+    carton_id: Mapped[str] = mapped_column(String(128))
+    kind: Mapped[str] = mapped_column(String(32))
+    sequence_no: Mapped[int] = mapped_column(BigInteger)
+    state: Mapped[str] = mapped_column(String(16), server_default="PENDING")
+    call_key: Mapped[str] = mapped_column(String(128), unique=True)
+    command_code: Mapped[str | None] = mapped_column(String(36), unique=True)
+    device_code: Mapped[str] = mapped_column(String(128))
+    request_data: Mapped[dict] = mapped_column(JSON)
+    pending: Mapped[bool] = mapped_column(server_default=text("true"))

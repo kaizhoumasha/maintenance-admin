@@ -1,4 +1,5 @@
 from .definition import DEFINITION as DEFINITION
+from .ecs_command import OpenCarton, PickAndPut, PickLayerQuota
 
 ENTRY_MODULES = (
     "app.businesses.opening_machine.callback.opening_machine_task_issued_v1",
@@ -14,7 +15,7 @@ ENTRY_MODULES = (
     "app.businesses.opening_machine.request.opening_machine_task_supply_report_v1",
 )
 MODEL_MODULES = ("app.businesses.opening_machine.models",)
-COMMANDS = ()
+COMMANDS = (PickAndPut, OpenCarton, PickLayerQuota)
 PROGRESSION = "scan_pending"
 
 
