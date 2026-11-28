@@ -14,7 +14,7 @@ class ScanCompletedData(CallbackPayload):
     source_command_code: str = Field(min_length=1)
 
 
-@ecs_event("SCAN_COMPLETED", device_role="OPENING_SCAN1", data=ScanCompletedData)
+@ecs_event("SCAN_COMPLETED", device_role="ARM02", data=ScanCompletedData)
 async def scan_completed(ctx: EcsEventContext, payload: ScanCompletedData) -> None:
     action = await ctx.session.scalar(
         select(OpeningAction).where(OpeningAction.command_code == payload.source_command_code)
