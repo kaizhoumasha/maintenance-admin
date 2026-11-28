@@ -1,8 +1,11 @@
 from sqlalchemy import select
 
 from app.core.identifiers import uuid7
+from app.integrations.ecs_command.service import CommandOwner
+from app.models import WorkLine
 
-from .models import OpeningCarton, OpeningTask
+from .ecs_command import PickAndPut
+from .models import OpeningAction, OpeningCarton, OpeningTask
 from .request.opening_machine_task_started_v1 import TaskStarted
 
 
@@ -66,6 +69,52 @@ class OpeningMachineService:
                 upper.task_id = lower.task_id = task.task_id
                 task.upper_carton_id = upper.carton_id
                 task.lower_carton_id = lower.carton_id
+                if self.capabilities.ecs is None:
+                    task.pending = True
+                    continue
+                line = await session.scalar(
+                    select(WorkLine).where(
+                        WorkLine.line_code == task.workline_code,
+                        WorkLine.business_code == "opening_machine",
+                        WorkLine.is_enabled.is_(True),
+                    )
+                )
+                device_code = (line.device_bindings or {}).get("ARM01") if line else None
+                if not device_code:
+                    task.pending = True
+                    continue
+                call_key = f"{task.task_id}:PICK_AND_PUT:{upper.carton_id}"
+                command = await self.capabilities.ecs.create(
+                    session,
+                    owner=CommandOwner("opening_machine"),
+                    call_key=call_key,
+                    device_code=device_code,
+                    timeout_ms=30000,
+                    command=PickAndPut(
+                        carton_id=upper.carton_id,
+                        cover_type=upper.cover_type,
+                        start_operation_id=task.started_operation_id,
+                    ),
+                )
+                session.add(
+                    OpeningAction(
+                        id=str(uuid7()),
+                        task_id=task.task_id,
+                        carton_id=upper.carton_id,
+                        kind="PICK_AND_PUT",
+                        sequence_no=1,
+                        state="SENT",
+                        call_key=call_key,
+                        command_code=command.command_code,
+                        device_code=device_code,
+                        request_data=PickAndPut(
+                            carton_id=upper.carton_id,
+                            cover_type=upper.cover_type,
+                            start_operation_id=task.started_operation_id,
+                        ).model_dump(),
+                        pending=False,
+                    )
+                )
                 task.pending = False
                 continue
             queued = [task for task in tasks if task.state == "QUEUED"]
