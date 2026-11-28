@@ -1,7 +1,9 @@
 from pydantic import Field
+from sqlalchemy import select
 
+from app.businesses.opening_machine.models import OpeningTask
 from app.integrations.wms_callback.operation import CallbackPayload
-from app.integrations.wms_callback.registry import CallbackContext, callback_operation
+from app.integrations.wms_callback.registry import CallbackContext, Conflict, callback_operation
 
 
 class TaskCompleted(CallbackPayload):
@@ -11,6 +13,13 @@ class TaskCompleted(CallbackPayload):
 
 
 async def accept(ctx: CallbackContext, payload: TaskCompleted):
+    task = await ctx.session.scalar(
+        select(OpeningTask).where(OpeningTask.task_id == payload.task_id)
+    )
+    if task is None or task.completed_operation_id is not None:
+        raise Conflict({"task_id": payload.task_id, "reason_code": "STATE_CONFLICT"})
+    task.completed_operation_id = ctx.operation_id
+    task.pending = True
     return {"task_id": payload.task_id}
 
 

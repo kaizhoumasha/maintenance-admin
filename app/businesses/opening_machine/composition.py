@@ -13,8 +13,9 @@ ENTRY_MODULES = (
     "app.businesses.opening_machine.request.opening_machine_carton_quantity_discrepancy_report_v1",
     "app.businesses.opening_machine.request.opening_machine_task_supply_report_v1",
 )
-MODEL_MODULES = ()
+MODEL_MODULES = ("app.businesses.opening_machine.models",)
 COMMANDS = ()
+PROGRESSION = "scan_pending"
 
 
 def build_service(capabilities):

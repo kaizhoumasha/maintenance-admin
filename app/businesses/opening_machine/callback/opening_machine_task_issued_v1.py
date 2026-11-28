@@ -1,7 +1,10 @@
 from pydantic import Field
+from sqlalchemy import select
 
+from app.businesses.opening_machine.models import OpeningTask
+from app.core.identifiers import uuid7
 from app.integrations.wms_callback.operation import CallbackPayload
-from app.integrations.wms_callback.registry import CallbackContext, callback_operation
+from app.integrations.wms_callback.registry import CallbackContext, Conflict, callback_operation
 
 
 class TaskIssued(CallbackPayload):
@@ -14,6 +17,29 @@ class TaskIssued(CallbackPayload):
 
 
 async def accept(ctx: CallbackContext, payload: TaskIssued):
+    existing = await ctx.session.scalar(
+        select(OpeningTask).where(OpeningTask.task_id == payload.task_id)
+    )
+    if existing is not None:
+        if (
+            existing.task_version != payload.task_version
+            or existing.requested_sets != payload.requested_sets
+            or existing.product_code != payload.product_code
+        ):
+            raise Conflict({"task_id": payload.task_id, "reason_code": "STATE_CONFLICT"})
+        return {"task_id": payload.task_id}
+    ctx.session.add(
+        OpeningTask(
+            id=str(uuid7()),
+            task_id=payload.task_id,
+            workline_code=payload.workline_code,
+            product_code=payload.product_code,
+            task_version=payload.task_version,
+            requested_sets=payload.requested_sets,
+            dispatch_sequence=payload.dispatch_sequence,
+            pending=True,
+        )
+    )
     return {"task_id": payload.task_id}
 
 

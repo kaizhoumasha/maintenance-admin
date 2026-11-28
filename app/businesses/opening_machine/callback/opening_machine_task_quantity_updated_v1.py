@@ -1,7 +1,9 @@
 from pydantic import Field
+from sqlalchemy import select
 
+from app.businesses.opening_machine.models import OpeningTask
 from app.integrations.wms_callback.operation import CallbackPayload
-from app.integrations.wms_callback.registry import CallbackContext, callback_operation
+from app.integrations.wms_callback.registry import CallbackContext, Conflict, callback_operation
 
 
 class TaskQuantityUpdated(CallbackPayload):
@@ -11,6 +13,14 @@ class TaskQuantityUpdated(CallbackPayload):
 
 
 async def accept(ctx: CallbackContext, payload: TaskQuantityUpdated):
+    task = await ctx.session.scalar(
+        select(OpeningTask).where(OpeningTask.task_id == payload.task_id)
+    )
+    if task is None or task.state != "QUEUED" or payload.task_version <= task.task_version:
+        raise Conflict({"task_id": payload.task_id, "reason_code": "STATE_CONFLICT"})
+    task.task_version = payload.task_version
+    task.requested_sets = payload.requested_sets
+    task.pending = True
     return {"task_id": payload.task_id}
 
 

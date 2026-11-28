@@ -1,0 +1,75 @@
+"""Independent opening-machine business facts and pending work."""
+
+from sqlalchemy import JSON, BigInteger, CheckConstraint, Index, String, UniqueConstraint, text
+from sqlalchemy.orm import Mapped, mapped_column
+
+from app.models.base import Base
+
+
+class OpeningTask(Base):
+    __tablename__ = "opening_machine_task"
+    __table_args__ = (
+        CheckConstraint("state IN ('QUEUED','STARTED','COMPLETED','CANCELLED')", name="state"),
+        CheckConstraint(
+            "requested_sets > 0 AND execution_target_sets IS NULL OR execution_target_sets > 0",
+            name="quantities",
+        ),
+        UniqueConstraint("task_id", name="task_id"),
+        Index("opening_machine_task_pending_idx", "pending", "id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    task_id: Mapped[str] = mapped_column(String(128))
+    workline_code: Mapped[str] = mapped_column(String(128))
+    product_code: Mapped[str] = mapped_column(String(128))
+    task_version: Mapped[int] = mapped_column(BigInteger)
+    requested_sets: Mapped[int] = mapped_column(BigInteger)
+    execution_target_sets: Mapped[int | None] = mapped_column(BigInteger)
+    dispatch_sequence: Mapped[int] = mapped_column(BigInteger)
+    state: Mapped[str] = mapped_column(String(16), server_default="QUEUED")
+    pending: Mapped[bool] = mapped_column(server_default=text("true"))
+    started_operation_id: Mapped[str | None] = mapped_column(String(36))
+    completed_operation_id: Mapped[str | None] = mapped_column(String(36))
+
+
+class OpeningCarton(Base):
+    __tablename__ = "opening_machine_carton"
+    __table_args__ = (
+        CheckConstraint("cover_type IN ('UPPER','LOWER')", name="cover_type"),
+        CheckConstraint("available_pcs >= 0", name="available_pcs"),
+        UniqueConstraint("carton_id", name="carton_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    carton_id: Mapped[str] = mapped_column(String(128))
+    task_id: Mapped[str] = mapped_column(String(128))
+    product_code: Mapped[str] = mapped_column(String(128))
+    cover_type: Mapped[str] = mapped_column(String(8))
+    barcode: Mapped[str] = mapped_column(String(512))
+    available_pcs: Mapped[int] = mapped_column(BigInteger)
+    state: Mapped[str] = mapped_column(String(16), server_default="AVAILABLE")
+
+
+class OpeningSupplyEntry(Base):
+    __tablename__ = "opening_machine_supply_entry"
+    __table_args__ = (
+        CheckConstraint("cover_type IN ('UPPER','LOWER')", name="cover_type"),
+        CheckConstraint(
+            "drawn_pcs >= 0 AND success_pcs >= 0 AND ng_pcs >= 0", name="counts_nonnegative"
+        ),
+        CheckConstraint("drawn_pcs = success_pcs + ng_pcs", name="counts"),
+        UniqueConstraint("task_id", "carton_id", "sequence_no", name="task_carton_sequence"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    task_id: Mapped[str] = mapped_column(String(128))
+    carton_id: Mapped[str] = mapped_column(String(128))
+    product_code: Mapped[str] = mapped_column(String(128))
+    cover_type: Mapped[str] = mapped_column(String(8))
+    sequence_no: Mapped[int] = mapped_column(BigInteger)
+    drawn_pcs: Mapped[int] = mapped_column(BigInteger)
+    success_pcs: Mapped[int] = mapped_column(BigInteger)
+    ng_pcs: Mapped[int] = mapped_column(BigInteger)
+    operation_id: Mapped[str | None] = mapped_column(String(36), unique=True)
+    pending: Mapped[bool] = mapped_column(server_default=text("true"))
+    payload: Mapped[dict] = mapped_column(JSON)
