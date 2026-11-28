@@ -42,6 +42,7 @@ class OpeningCarton(Base):
     __table_args__ = (
         CheckConstraint("cover_type IN ('UPPER','LOWER')", name="cover_type"),
         CheckConstraint("available_pcs >= 0", name="available_pcs"),
+        CheckConstraint("state IN ('AVAILABLE','RESERVED','CONSUMED')", name="state"),
         UniqueConstraint("carton_id", name="carton_id"),
     )
 
