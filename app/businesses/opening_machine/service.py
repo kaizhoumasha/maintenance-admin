@@ -1,6 +1,9 @@
 from sqlalchemy import select
 
+from app.core.identifiers import uuid7
+
 from .models import OpeningTask
+from .request.opening_machine_task_started_v1 import TaskStarted
 
 
 class OpeningMachineService:
@@ -24,6 +27,26 @@ class OpeningMachineService:
                 ).all()
             )
             for task in tasks:
+                if task.state != "QUEUED":
+                    task.pending = False
+                    continue
+                task.execution_target_sets = task.requested_sets + task.requested_sets % 2
+                operation_id = str(uuid7())
+                result = await self.capabilities.wms.send(
+                    session,
+                    TaskStarted(
+                        task_id=task.task_id,
+                        workline_code=task.workline_code,
+                        product_code=task.product_code,
+                        task_version=task.task_version,
+                        execution_target_sets=task.execution_target_sets,
+                        started_at=int(self.capabilities.wms.clock().timestamp() * 1000),
+                    ),
+                    operation_id=operation_id,
+                )
+                task.started_operation_id = operation_id
+                task.started_message_id = result.message_id
+                task.state = "STARTING"
                 task.pending = False
             return len(tasks)
 

@@ -9,7 +9,9 @@ from app.models.base import Base
 class OpeningTask(Base):
     __tablename__ = "opening_machine_task"
     __table_args__ = (
-        CheckConstraint("state IN ('QUEUED','STARTED','COMPLETED','CANCELLED')", name="state"),
+        CheckConstraint(
+            "state IN ('QUEUED','STARTING','STARTED','COMPLETED','CANCELLED')", name="state"
+        ),
         CheckConstraint(
             "requested_sets > 0 AND execution_target_sets IS NULL OR execution_target_sets > 0",
             name="quantities",
@@ -29,6 +31,9 @@ class OpeningTask(Base):
     state: Mapped[str] = mapped_column(String(16), server_default="QUEUED")
     pending: Mapped[bool] = mapped_column(server_default=text("true"))
     started_operation_id: Mapped[str | None] = mapped_column(String(36))
+    started_message_id: Mapped[int | None] = mapped_column(BigInteger)
+    upper_carton_id: Mapped[str | None] = mapped_column(String(128))
+    lower_carton_id: Mapped[str | None] = mapped_column(String(128))
     completed_operation_id: Mapped[str | None] = mapped_column(String(36))
 
 
