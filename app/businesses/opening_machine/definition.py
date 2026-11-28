@@ -1,6 +1,17 @@
-from app.businesses.definitions import BusinessDefinition, DeviceRole, InitialEntry
+from app.businesses.definitions import BusinessDefinition, DeviceRole, InitialEntry, PositionSlot
 
 from .operations import CALLBACK_OPERATIONS
+
+POSITION_ROLES = (
+    ("UPPER_SOURCE", "上盖纸箱来源"),
+    ("LOWER_SOURCE", "下盖纸箱来源"),
+    ("CARTON_INLET", "纸箱上料位"),
+    ("CARTON_SCAN", "纸箱扫码位"),
+    ("PICKING_STATION", "取料位"),
+    ("REMAINING_BUFFER", "余箱缓存位"),
+    ("NG_BUFFER", "异常缓存位"),
+    ("OUTPUT_STATION", "投料结果位"),
+)
 
 DEFINITION = BusinessDefinition(
     code="opening_machine",
@@ -9,6 +20,14 @@ DEFINITION = BusinessDefinition(
         DeviceRole(role_key="ARM01", display_name="供箱机械臂"),
         DeviceRole(role_key="ARM02", display_name="开箱机械臂"),
         DeviceRole(role_key="ARM03", display_name="取料机械臂"),
+    ),
+    position_slots=tuple(
+        PositionSlot(
+            position_type="HANDOFF_POSITION",
+            slot_key=key,
+            display_name=display_name,
+        )
+        for key, display_name in POSITION_ROLES
     ),
     initial_entries=tuple(
         InitialEntry(kind="wms_callback", name=name) for name in CALLBACK_OPERATIONS

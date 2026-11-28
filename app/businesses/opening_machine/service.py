@@ -4,7 +4,8 @@ from app.core.identifiers import uuid7
 from app.integrations.ecs_command.service import CommandOwner
 from app.models import WorkLine
 
-from .ecs_command import PickAndPut
+from .definition import POSITION_ROLES
+from .ecs_command import OpeningLocation, PickAndPut
 from .models import OpeningAction, OpeningCarton, OpeningTask
 from .request.opening_machine_task_started_v1 import TaskStarted
 
@@ -14,6 +15,14 @@ class OpeningMachineService:
 
     def __init__(self, capabilities):
         self.capabilities = capabilities
+
+    @staticmethod
+    def _positions(line):
+        bindings = line.position_bindings if line else {}
+        positions = {key: bindings.get(key) for key, _ in POSITION_ROLES}
+        if any(not value for value in positions.values()):
+            return None
+        return positions
 
     async def scan_pending(self, *, limit: int = 100) -> int:
         if type(limit) is not int or limit < 1:
@@ -65,13 +74,6 @@ class OpeningMachineService:
                     task.pending = True
                     continue
                 upper, lower = by_cover["UPPER"], by_cover["LOWER"]
-                upper.state = lower.state = "RESERVED"
-                upper.task_id = lower.task_id = task.task_id
-                task.upper_carton_id = upper.carton_id
-                task.lower_carton_id = lower.carton_id
-                if self.capabilities.ecs is None:
-                    task.pending = True
-                    continue
                 line = await session.scalar(
                     select(WorkLine).where(
                         WorkLine.line_code == task.workline_code,
@@ -79,11 +81,22 @@ class OpeningMachineService:
                         WorkLine.is_enabled.is_(True),
                     )
                 )
+                positions = self._positions(line)
                 device_code = (line.device_bindings or {}).get("ARM01") if line else None
-                if not device_code:
+                if not positions or not device_code:
+                    task.pending = True
+                    continue
+                upper.state = lower.state = "RESERVED"
+                upper.task_id = lower.task_id = task.task_id
+                task.upper_carton_id = upper.carton_id
+                task.lower_carton_id = lower.carton_id
+                if self.capabilities.ecs is None:
                     task.pending = True
                     continue
                 call_key = f"{task.task_id}:PICK_AND_PUT:{upper.carton_id}"
+                source_location = positions[
+                    "UPPER_SOURCE" if upper.cover_type == "UPPER" else "LOWER_SOURCE"
+                ]
                 command = await self.capabilities.ecs.create(
                     session,
                     owner=CommandOwner("opening_machine"),
@@ -94,6 +107,12 @@ class OpeningMachineService:
                         carton_id=upper.carton_id,
                         cover_type=upper.cover_type,
                         start_operation_id=task.started_operation_id,
+                        source=OpeningLocation(
+                            location_id=source_location, location_type="BIN"
+                        ),
+                        target=OpeningLocation(
+                            location_id=positions["CARTON_INLET"], location_type="BIN"
+                        ),
                     ),
                 )
                 session.add(
@@ -111,6 +130,12 @@ class OpeningMachineService:
                             carton_id=upper.carton_id,
                             cover_type=upper.cover_type,
                             start_operation_id=task.started_operation_id,
+                            source=OpeningLocation(
+                                location_id=source_location, location_type="BIN"
+                            ),
+                            target=OpeningLocation(
+                                location_id=positions["CARTON_INLET"], location_type="BIN"
+                            ),
                         ).model_dump(),
                         pending=False,
                     )

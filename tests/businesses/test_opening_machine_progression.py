@@ -23,6 +23,35 @@ class _Session:
         return SimpleNamespace(all=lambda: [self.task])
 
 
+class _StartedSession:
+    def __init__(self, task, cartons, line):
+        self.task = task
+        self.cartons = cartons
+        self.line = line
+        self.added = []
+        self._scalars_calls = 0
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        return False
+
+    def begin(self):
+        return self
+
+    async def scalars(self, query):
+        self._scalars_calls += 1
+        values = [self.task] if self._scalars_calls == 1 else self.cartons
+        return SimpleNamespace(all=lambda: values)
+
+    async def scalar(self, query):
+        return self.line
+
+    def add(self, value):
+        self.added.append(value)
+
+
 @pytest.mark.asyncio
 async def test_scan_pending_selects_queued_task_and_sends_started_intent():
     task = SimpleNamespace(
@@ -58,3 +87,77 @@ async def test_scan_pending_selects_queued_task_and_sends_started_intent():
     assert task.started_message_id == 42
     assert sent["payload"].task_id == "OPEN-001"
     assert sent["payload"].execution_target_sets == 6
+
+
+def test_opening_machine_reads_all_declared_position_bindings():
+    line = SimpleNamespace(
+        position_bindings={
+            "UPPER_SOURCE": "STATION_A",
+            "LOWER_SOURCE": "STATION_B",
+            "CARTON_INLET": "STATION_INPUT01",
+            "CARTON_SCAN": "STATION_SCAN1",
+            "PICKING_STATION": "STATION_CCD",
+            "REMAINING_BUFFER": "STATION_REMAININGBUFFER1",
+            "NG_BUFFER": "STATION_NGBUFFER1",
+            "OUTPUT_STATION": "STATION_OUTPUT01",
+        }
+    )
+
+    assert OpeningMachineService._positions(line) == line.position_bindings
+    assert OpeningMachineService._positions(SimpleNamespace(position_bindings={})) is None
+
+
+@pytest.mark.asyncio
+async def test_scan_pending_reads_positions_into_pick_and_put_intent():
+    task = SimpleNamespace(
+        task_id="OPEN-002",
+        workline_code="OPEN-LINE-01",
+        product_code="548",
+        task_version=1,
+        requested_sets=2,
+        execution_target_sets=2,
+        state="STARTED",
+        pending=True,
+        started_operation_id="start-op",
+        started_message_id=42,
+        upper_carton_id=None,
+        lower_carton_id=None,
+    )
+    upper = SimpleNamespace(
+        carton_id="U001", cover_type="UPPER", product_code="548", state="AVAILABLE", available_pcs=4
+    )
+    lower = SimpleNamespace(
+        carton_id="L001", cover_type="LOWER", product_code="548", state="AVAILABLE", available_pcs=4
+    )
+    line = SimpleNamespace(
+        device_bindings={"ARM01": "OP-ARM01"},
+        position_bindings={
+            "UPPER_SOURCE": "STATION_A",
+            "LOWER_SOURCE": "STATION_B",
+            "CARTON_INLET": "STATION_INPUT01",
+            "CARTON_SCAN": "STATION_SCAN1",
+            "PICKING_STATION": "STATION_CCD",
+            "REMAINING_BUFFER": "STATION_REMAININGBUFFER1",
+            "NG_BUFFER": "STATION_NGBUFFER1",
+            "OUTPUT_STATION": "STATION_OUTPUT01",
+        },
+    )
+    session = _StartedSession(task, [upper, lower], line)
+    sent = {}
+
+    async def create(session, **kwargs):
+        sent.update(kwargs)
+        return SimpleNamespace(command_code="cmd-1")
+
+    service = OpeningMachineService(
+        SimpleNamespace(
+            session_factory=lambda: session,
+            ecs=SimpleNamespace(create=create),
+            wms=SimpleNamespace(),
+        )
+    )
+
+    assert await service.scan_pending() == 1
+    assert sent["device_code"] == "OP-ARM01"
+    assert sent["command"].source.location_id == "STATION_A"
+    assert sent["command"].target.location_id == "STATION_INPUT01"

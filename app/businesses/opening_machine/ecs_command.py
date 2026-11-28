@@ -12,6 +12,13 @@ class OpeningResult(BaseModel):
     model_config = ConfigDict(strict=True, extra="ignore")
 
 
+class OpeningLocation(BaseModel):
+    model_config = ConfigDict(strict=True, extra="ignore")
+
+    location_id: Annotated[str, Field(min_length=1)]
+    location_type: Annotated[str, Field(min_length=1)]
+
+
 @ecs_command(
     "PICK_AND_PUT",
     device_roles=("ARM01",),
@@ -28,6 +35,8 @@ class PickAndPut(BaseModel):
     carton_id: Annotated[str, Field(min_length=1)]
     cover_type: Annotated[str, Field(pattern="^(UPPER|LOWER)$")]
     start_operation_id: Annotated[str, Field(min_length=1)]
+    source: OpeningLocation
+    target: OpeningLocation
 
 
 @ecs_command(

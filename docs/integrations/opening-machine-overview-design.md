@@ -61,6 +61,25 @@ Buffer 上、下盖各最多 4 个待分配空板 Magazine，成品载板收入�
 | STATION_NGBUFFER1 | 箱码异常缓存相关位置 | 异常去向由硬件确认 | 布局还有第二 NG 位置，设备表与用途尚未完整对应 |
 | STATION_C / D / E / F | 空栈板与废料架工位 | ECS 向 WES 上报，WES 转报 WMS | 由 WMS 按工位处理，独立于上下盖配对 |
 
+### 3.2.1 工作线位置绑定
+
+`WorkLine.position_bindings` 保存业务位置角色到 ECS 位置编码的映射。开箱机位置是 ECS 交接地址，属于 `HANDOFF_POSITION`，不放入带容量语义的 `positions` 集合。
+
+首版完整位置角色固定为以下八项，业务推进只读取当前工作线的绑定快照：
+
+| 位置角色 | ECS 位置 | 用途 |
+|---|---|---|
+| `UPPER_SOURCE` | `STATION_A` | 上盖纸箱来源 |
+| `LOWER_SOURCE` | `STATION_B` | 下盖纸箱来源 |
+| `CARTON_INLET` | `STATION_INPUT01` | ARM01 供箱目标 |
+| `CARTON_SCAN` | `STATION_SCAN1` | 开箱前箱码扫描 |
+| `PICKING_STATION` | `STATION_CCD` | ARM03 取料位 |
+| `REMAINING_BUFFER` | `STATION_REMAININGBUFFER1` | 余箱缓存 |
+| `NG_BUFFER` | `STATION_NGBUFFER1` | 异常箱缓存 |
+| `OUTPUT_STATION` | `STATION_OUTPUT01` | 投料结果位置 |
+
+`PICK_AND_PUT` 外发意图从 `UPPER_SOURCE` 或 `LOWER_SOURCE` 选择来源，并从 `CARTON_INLET` 读取目标位置。缺少任一首版位置绑定时，业务保持待推进，不生成新的 ECS 意图。
+
 下图直接摘自 PDF，用于核对设备位置。图中的缓存、NG 和输送细节仍以现场确认结果为准。
 
 ![开箱机 PDF 原始布局](attachments/opening-machine/layout-from-pdf.png)
