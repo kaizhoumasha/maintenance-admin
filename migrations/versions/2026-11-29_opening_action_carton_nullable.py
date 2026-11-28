@@ -3,7 +3,7 @@
 import sqlalchemy as sa
 from alembic import op
 
-revision = "opening_action_carton_nullable_v1"
+revision = "open_action_carton_v1"
 down_revision = "opening_machine_actions_v1"
 branch_labels = None
 depends_on = None
