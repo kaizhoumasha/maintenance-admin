@@ -1,0 +1,22 @@
+{
+  "command": {
+    "device_code": "SCAN-1",
+    "interaction_kind": "COMMAND",
+    "command_code": "CMD-1",
+    "created_at_ms": 1000,
+    "input": {"device_code": "SCAN-1", "command_code": "CMD-1"}
+  },
+  "event": {
+    "device_code": "SCAN-1",
+    "interaction_kind": "EVENT",
+    "created_at_ms": 2000,
+    "event": {"device_code": "SCAN-1", "event_type": "SCAN_COMPLETED"}
+  },
+  "result": {
+    "device_code": "SCAN-1",
+    "interaction_kind": "COMMAND",
+    "command_code": "CMD-1",
+    "created_at_ms": 3000,
+    "response": {"device_code": "SCAN-1", "result": "SUCCESS"}
+  }
+}

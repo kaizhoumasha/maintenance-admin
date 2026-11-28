@@ -1,14 +1,17 @@
 from typing import Annotated
 
 from fastapi import Depends, Query, Request
+from sqlalchemy import text
 
 from app.businesses import catalog
+from app.businesses.smt_manual.snapshot import parse_sections, read_snapshot
 from app.controllers.asset_dependencies import actor
 from app.core import SessionDep, error_responses, require_permission
 from app.core.deps import require_admin
 from app.core.routing import new_router
 from app.schemas.base import DatabaseId, Page
 from app.schemas.query import UserListParams, parse_filter
+from app.schemas.smt_manual import SmtManualSnapshot
 from app.schemas.workline import WorkLineCreate, WorkLineRead, WorkLineUpdate
 from app.services import workline_service as service
 
@@ -49,6 +52,26 @@ async def create_workline(request: Request, data: WorkLineCreate, session: Sessi
 )
 async def get_workline(workline_id: DatabaseId, session: SessionDep):
     return await service.read_workline(session, workline_id)
+
+
+@router.get(
+    "/{workline_id}/smt-manual",
+    response_model=SmtManualSnapshot,
+    responses=error_responses(404),
+    dependencies=[Depends(require_permission("asset:workline:read"))],
+)
+async def get_smt_manual_snapshot(
+    request: Request,
+    workline_id: DatabaseId,
+    sections: Annotated[str | None, Query()] = None,
+):
+    async with request.app.state.integration_history_session_factory() as session:
+        async with session.begin():
+            if session.get_bind().dialect.name == "postgresql":
+                await session.execute(
+                    text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+                )
+            return await read_snapshot(session, workline_id, parse_sections(sections))
 
 
 @router.put(
