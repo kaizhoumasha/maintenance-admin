@@ -22,7 +22,7 @@
 
 一个已被 WMS 箱码校验确认的业务纸箱。
 
-保存 `carton_id`、工单、产品、盖型、外码、确认片数、当前余量、物理位置和可用状态。纸箱跨工单复用时保留同一个 `carton_id`，通过耗用明细归属实际取出它的工单。
+保存扫码确认后的 `carton_id`、工单、产品、盖型、外码、确认片数、当前余量、物理位置和可用状态。供箱动作在扫码前允许暂时没有 `carton_id`，扫码回调确认后再回填。纸箱跨工单复用时保留同一个 `carton_id`，通过耗用明细归属实际取出它的工单。
 
 约束如下：
 
@@ -45,6 +45,8 @@
 - WMS 报文的 `operation_id` 单独作为外发身份，不替代业务事实唯一键
 
 ## 异常差异
+
+`OpeningAction` 保存 ECS 原动作身份、盖型、来源和目标、设备、命令号及状态。`PICK_AND_PUT` 在扫码前不要求 `carton_id`，扫码回调按原命令号回填动作和工单箱号。
 
 `OpeningQuantityDiscrepancy` 与逐箱记账分开保存。它记录 `expected_remaining_pcs`、`observed_remaining_pcs`、`carton_id`、异常证据和 WMS 外发状态。
 

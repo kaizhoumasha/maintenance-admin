@@ -50,7 +50,7 @@ Buffer 上、下盖各最多 4 个待分配空板 Magazine，成品载板收入�
 | STATION_A / STATION_B | A 仅放上盖栈板，B 仅放下盖栈板 | ARM01 的取箱来源 | 栈板所属产品与当前补给任务匹配 |
 | ARM01 | 将选定纸箱取到上料位 | 执行 `PICK_AND_PUT`，由 ECS 回传原指令 Result | WES 根据工单产品和盖型指定箱型与来源。请供应商将 ARM01 盖型字段对齐为 `source.cover_type`。无可用纸箱时返回原因 |
 | STATION_INPUT01 | 新箱上料位 | ARM01 目标位置 | 布局图使用 STATION_INPUT，接口使用 STATION_INPUT01，需统一 |
-| STATION_SCAN1 | 开箱前扫描纸箱外码 | 发出 `SCAN_COMPLETED` | 原码由 WMS 解析。纸箱等待 WES 下发开箱指令 |
+| STATION_SCAN1 / ARM02 | 开箱前扫描纸箱外码 | 发出 `SCAN_COMPLETED` | 当前 ECS Status 暴露 ARM02 的 SCAN 能力，WES 按 ARM02 绑定接收事件。原码由 WMS 解析 |
 | ARM02 | 切割开箱，取料位空出后联动送已开箱 | ECS/PLC 执行 WES 的开箱指令并控制设备内输送 | 开箱按 WES 原授权。若已有已开箱，ARM03 位空出后 ECS/PLC 自动送箱 |
 | STATION_CCD | 箱体检测、取料区域的逻辑位置 | `MOVE_BACKWARD` / `MOVE_FORWARD` 的指令地址 | 箱空、可切换、实际离位应分别确认 |
 | STATION_REMAININGBUFFER1 | 唯一余箱缓存 | 由传送带 4 执行缓存/恢复 | WES 保留箱号和剩余量，不因恢复重置箱内数量 |
