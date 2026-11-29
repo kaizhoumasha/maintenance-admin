@@ -13,7 +13,8 @@ class OpeningTask(Base):
             "state IN ('QUEUED','STARTING','STARTED','COMPLETED','CANCELLED')", name="state"
         ),
         CheckConstraint(
-            "requested_sets > 0 AND execution_target_sets IS NULL OR execution_target_sets > 0",
+            "requested_sets > 0 AND (execution_target_sets IS NULL OR "
+            "(execution_target_sets > 0 AND execution_target_sets % 2 = 0))",
             name="quantities",
         ),
         UniqueConstraint("task_id", name="task_id"),
@@ -47,7 +48,7 @@ class OpeningCarton(Base):
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
-    carton_id: Mapped[str | None] = mapped_column(String(128))
+    carton_id: Mapped[str] = mapped_column(String(128))
     task_id: Mapped[str] = mapped_column(String(128))
     product_code: Mapped[str] = mapped_column(String(128))
     cover_type: Mapped[str] = mapped_column(String(8))
@@ -69,7 +70,7 @@ class OpeningSupplyEntry(Base):
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     task_id: Mapped[str] = mapped_column(String(128))
-    carton_id: Mapped[str] = mapped_column(String(128))
+    carton_id: Mapped[str | None] = mapped_column(String(128))
     product_code: Mapped[str] = mapped_column(String(128))
     cover_type: Mapped[str] = mapped_column(String(8))
     sequence_no: Mapped[int] = mapped_column(BigInteger)
@@ -92,7 +93,7 @@ class OpeningAction(Base):
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     task_id: Mapped[str] = mapped_column(String(128))
-    carton_id: Mapped[str] = mapped_column(String(128))
+    carton_id: Mapped[str | None] = mapped_column(String(128))
     kind: Mapped[str] = mapped_column(String(32))
     sequence_no: Mapped[int] = mapped_column(BigInteger)
     state: Mapped[str] = mapped_column(String(16), server_default="PENDING")

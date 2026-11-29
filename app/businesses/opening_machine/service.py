@@ -35,6 +35,7 @@ class OpeningMachineService:
                         .where(OpeningTask.pending.is_(True))
                         .order_by(OpeningTask.id)
                         .limit(limit)
+                        .with_for_update()
                     )
                 ).all()
             )
@@ -60,9 +61,11 @@ class OpeningMachineService:
                     if command is None or command.result is None:
                         task.pending = True
                         continue
-                    action.state = (
-                        "APPLIED" if command.result.get("result") == "SUCCESS" else "FAILED"
-                    )
+                    result_status = command.result.get("result")
+                    if result_status not in {"SUCCESS", "FAILED"}:
+                        task.pending = True
+                        continue
+                    action.state = "APPLIED" if result_status == "SUCCESS" else "FAILED"
                     if action.state == "FAILED":
                         task.pending = False
                         continue
@@ -172,7 +175,7 @@ class OpeningMachineService:
                 task.started_operation_id = operation_id
                 task.started_message_id = result.message_id
                 task.state = "STARTING"
-                task.pending = False
+                task.pending = True
             return len(tasks)
 
 

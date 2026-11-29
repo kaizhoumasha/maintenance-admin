@@ -88,7 +88,7 @@ async def test_scan_pending_selects_queued_task_and_sends_started_intent():
     assert await service.scan_pending() == 1
     assert task.state == "STARTING"
     assert task.execution_target_sets == 6
-    assert task.pending is False
+    assert task.pending is True
     assert task.started_message_id == 42
     assert sent["payload"].task_id == "OPEN-001"
     assert sent["payload"].execution_target_sets == 6

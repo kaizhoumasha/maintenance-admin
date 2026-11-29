@@ -1,3 +1,5 @@
+from typing import Annotated
+
 from pydantic import Field
 from sqlalchemy import select
 
@@ -11,9 +13,9 @@ class TaskIssued(CallbackPayload):
     task_id: str = Field(min_length=1)
     workline_code: str = Field(min_length=1)
     product_code: str = Field(min_length=1)
-    requested_sets: int = Field(gt=0)
-    task_version: int = Field(gt=0)
-    dispatch_sequence: int = Field(gt=0)
+    requested_sets: Annotated[int, Field(strict=True, gt=0)]
+    task_version: Annotated[int, Field(strict=True, gt=0)]
+    dispatch_sequence: Annotated[int, Field(strict=True, gt=0)]
 
 
 async def accept(ctx: CallbackContext, payload: TaskIssued):
@@ -25,6 +27,8 @@ async def accept(ctx: CallbackContext, payload: TaskIssued):
             existing.task_version != payload.task_version
             or existing.requested_sets != payload.requested_sets
             or existing.product_code != payload.product_code
+            or existing.workline_code != payload.workline_code
+            or existing.dispatch_sequence != payload.dispatch_sequence
         ):
             raise Conflict({"task_id": payload.task_id, "reason_code": "STATE_CONFLICT"})
         return {"task_id": payload.task_id}
