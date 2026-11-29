@@ -200,3 +200,81 @@ async def test_scan_completed_fills_carton_id_after_pick_and_put():
     assert action.carton_id == "U001"
     assert task.upper_carton_id == "U001"
     assert notes == []
+
+
+@pytest.mark.asyncio
+async def test_scan_pending_waits_for_pick_result_before_next_cover():
+    task = SimpleNamespace(
+        task_id="OPEN-003",
+        workline_code="OPEN-LINE-01",
+        product_code="548",
+        task_version=1,
+        requested_sets=2,
+        execution_target_sets=2,
+        state="STARTED",
+        pending=True,
+        started_operation_id="start-op",
+        started_message_id=42,
+        upper_carton_id=None,
+        lower_carton_id=None,
+    )
+    action = SimpleNamespace(
+        task_id=task.task_id,
+        kind="PICK_AND_PUT",
+        state="SENT",
+        command_code="cmd-1",
+        sequence_no=1,
+        carton_id=None,
+    )
+    line = SimpleNamespace(
+        device_bindings={"ARM01": "OP-ARM01"},
+        position_bindings={
+            "UPPER_SOURCE": "STATION_A",
+            "LOWER_SOURCE": "STATION_B",
+            "CARTON_INLET": "STATION_INPUT01",
+            "CARTON_SCAN": "STATION_SCAN1",
+            "PICKING_STATION": "STATION_CCD",
+            "REMAINING_BUFFER": "STATION_REMAININGBUFFER1",
+            "NG_BUFFER": "STATION_NGBUFFER1",
+            "OUTPUT_STATION": "STATION_OUTPUT01",
+        },
+    )
+
+    class Session:
+        def __init__(self):
+            self.scalar_calls = 0
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        def begin(self):
+            return self
+
+        async def scalars(self, query):
+            return SimpleNamespace(all=lambda: [task])
+
+        async def scalar(self, query):
+            self.scalar_calls += 1
+            return action if self.scalar_calls == 1 else line
+
+    session = Session()
+    command = SimpleNamespace(result=None)
+    service = OpeningMachineService(
+        SimpleNamespace(
+            session_factory=lambda: session,
+            ecs=SimpleNamespace(
+                get_command=lambda *args, **kwargs: _async_value(command),
+            ),
+            wms=SimpleNamespace(),
+        )
+    )
+
+    assert await service.scan_pending() == 1
+    assert task.pending is True
+
+
+async def _async_value(value):
+    return value

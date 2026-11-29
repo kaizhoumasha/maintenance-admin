@@ -39,6 +39,36 @@ class OpeningMachineService:
                 ).all()
             )
             for task in tasks:
+                action = None
+                ecs = getattr(self.capabilities, "ecs", None)
+                if ecs is not None and hasattr(ecs, "get_command"):
+                    action = await session.scalar(
+                        select(OpeningAction)
+                        .where(
+                            OpeningAction.task_id == task.task_id,
+                            OpeningAction.kind == "PICK_AND_PUT",
+                            OpeningAction.state == "SENT",
+                        )
+                        .order_by(OpeningAction.sequence_no.desc())
+                    )
+                if action is not None:
+                    command = await ecs.get_command(
+                        session,
+                        owner=CommandOwner("opening_machine"),
+                        command_code=action.command_code,
+                    )
+                    if command is None or command.result is None:
+                        task.pending = True
+                        continue
+                    action.state = (
+                        "APPLIED" if command.result.get("result") == "SUCCESS" else "FAILED"
+                    )
+                    if action.state == "FAILED":
+                        task.pending = False
+                        continue
+                    task.pending = True
+                    if action.carton_id is None:
+                        continue
                 if task.state == "STARTING":
                     result = await self.capabilities.wms.get_result(
                         session,
@@ -121,7 +151,7 @@ class OpeningMachineService:
                         pending=False,
                     )
                 )
-                task.pending = False
+                task.pending = True
                 continue
             queued = [task for task in tasks if task.state == "QUEUED"]
             for task in queued:
