@@ -9,23 +9,19 @@ depends_on = None
 
 
 def upgrade():
-    op.drop_constraint(
-        "opening_machine_task_quantities_check", "opening_machine_task", type_="check"
-    )
-    op.create_check_constraint(
-        "opening_machine_task_quantities_check",
-        "opening_machine_task",
-        "requested_sets > 0 AND (execution_target_sets IS NULL OR "
-        "(execution_target_sets > 0 AND execution_target_sets % 2 = 0))",
-    )
+    with op.batch_alter_table("opening_machine_task") as batch_op:
+        batch_op.drop_constraint("opening_machine_task_quantities_check", type_="check")
+        batch_op.create_check_constraint(
+            "opening_machine_task_quantities_check",
+            "requested_sets > 0 AND (execution_target_sets IS NULL OR "
+            "(execution_target_sets > 0 AND execution_target_sets % 2 = 0))",
+        )
 
 
 def downgrade():
-    op.drop_constraint(
-        "opening_machine_task_quantities_check", "opening_machine_task", type_="check"
-    )
-    op.create_check_constraint(
-        "opening_machine_task_quantities_check",
-        "opening_machine_task",
-        "requested_sets > 0 AND (execution_target_sets IS NULL OR execution_target_sets > 0)",
-    )
+    with op.batch_alter_table("opening_machine_task") as batch_op:
+        batch_op.drop_constraint("opening_machine_task_quantities_check", type_="check")
+        batch_op.create_check_constraint(
+            "opening_machine_task_quantities_check",
+            "requested_sets > 0 AND (execution_target_sets IS NULL OR execution_target_sets > 0)",
+        )

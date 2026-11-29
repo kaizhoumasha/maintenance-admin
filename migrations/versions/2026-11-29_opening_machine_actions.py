@@ -23,10 +23,16 @@ def upgrade():
         sa.Column("device_code", sa.String(128), nullable=False),
         sa.Column("request_data", sa.JSON(), nullable=False),
         sa.Column("pending", sa.Boolean(), server_default=sa.true(), nullable=False),
-        sa.UniqueConstraint("task_id", "kind", "sequence_no", name="opening_machine_action_task_kind_sequence_key"),
+        sa.UniqueConstraint("task_id", "kind", "sequence_no", name="task_kind_sequence"),
         sa.UniqueConstraint("call_key", name="opening_machine_action_call_key_key"),
-        sa.CheckConstraint("kind IN ('PICK_AND_PUT','OPEN_CARTON','PICK_LAYER_QUOTA')", name="opening_machine_action_kind_check"),
-        sa.CheckConstraint("state IN ('PENDING','SENT','APPLIED','FAILED')", name="opening_machine_action_state_check"),
+        sa.CheckConstraint(
+            "kind IN ('PICK_AND_PUT','OPEN_CARTON','PICK_LAYER_QUOTA')",
+            name="opening_machine_action_kind_check",
+        ),
+        sa.CheckConstraint(
+            "state IN ('PENDING','SENT','APPLIED','FAILED')",
+            name="opening_machine_action_state_check",
+        ),
     )
 
 

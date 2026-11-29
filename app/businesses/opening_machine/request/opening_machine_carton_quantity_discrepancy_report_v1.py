@@ -1,3 +1,7 @@
+from typing import Annotated
+
+from pydantic import Field
+
 from app.integrations.wms_request import Endpoint, RequestPayload
 
 from ._common import Nonempty, register
@@ -7,5 +11,5 @@ from ._common import Nonempty, register
 class CartonQuantityDiscrepancyReport(RequestPayload):
     task_id: Nonempty
     carton_id: Nonempty
-    expected_remaining_pcs: int
-    observed_remaining_pcs: int
+    expected_remaining_pcs: Annotated[int, Field(strict=True, ge=0)]
+    observed_remaining_pcs: Annotated[int, Field(strict=True, ge=0)]

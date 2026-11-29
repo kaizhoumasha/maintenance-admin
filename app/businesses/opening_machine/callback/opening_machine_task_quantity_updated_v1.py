@@ -16,7 +16,7 @@ class TaskQuantityUpdated(CallbackPayload):
 
 async def accept(ctx: CallbackContext, payload: TaskQuantityUpdated):
     task = await ctx.session.scalar(
-        select(OpeningTask).where(OpeningTask.task_id == payload.task_id)
+        select(OpeningTask).where(OpeningTask.task_id == payload.task_id).with_for_update()
     )
     if task is None or task.state != "QUEUED" or payload.task_version != task.task_version + 1:
         raise Conflict({"task_id": payload.task_id, "reason_code": "STATE_CONFLICT"})

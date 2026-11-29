@@ -176,11 +176,15 @@ async def test_scan_completed_fills_carton_id_after_pick_and_put():
         id="action-1",
         task_id="OPEN-002",
         kind="PICK_AND_PUT",
+        state="SENT",
         carton_id=None,
         command_code="cmd-1",
+        device_code="OP-ARM01",
         request_data={"cover_type": "UPPER"},
     )
-    task = SimpleNamespace(task_id="OPEN-002", upper_carton_id=None, lower_carton_id=None)
+    task = SimpleNamespace(
+        task_id="OPEN-002", state="STARTED", upper_carton_id=None, lower_carton_id=None
+    )
 
     class Session:
         def __init__(self):
@@ -191,17 +195,51 @@ async def test_scan_completed_fills_carton_id_after_pick_and_put():
             return action if self.calls == 1 else task
 
     notes = []
-    ctx = SimpleNamespace(session=Session(), note=lambda *args, **kwargs: notes.append(args))
+    ctx = SimpleNamespace(
+        session=Session(),
+        device_code="OP-ARM01",
+        note=lambda *args, **kwargs: notes.append(args),
+    )
     await scan_completed(
         ctx,
-        ScanCompletedData(
-            location="STATION_SCAN1", barcode="U001", source_command_code="cmd-1"
-        ),
+        ScanCompletedData(location="STATION_SCAN1", barcode="U001", source_command_code="cmd-1"),
     )
 
     assert action.carton_id == "U001"
     assert task.upper_carton_id == "U001"
     assert notes == []
+
+
+@pytest.mark.asyncio
+async def test_scan_completed_ignores_terminal_action_from_wrong_device():
+    action = SimpleNamespace(
+        id="action-1",
+        task_id="OPEN-002",
+        kind="PICK_AND_PUT",
+        state="FAILED",
+        carton_id=None,
+        command_code="cmd-1",
+        device_code="OP-ARM01",
+        request_data={"cover_type": "UPPER"},
+    )
+    notes = []
+
+    class Session:
+        async def scalar(self, query):
+            return action
+
+    ctx = SimpleNamespace(
+        session=Session(),
+        device_code="OP-ARM02",
+        note=lambda *args, **kwargs: notes.append(args),
+    )
+    await scan_completed(
+        ctx,
+        ScanCompletedData(location="STATION_SCAN1", barcode="U001", source_command_code="cmd-1"),
+    )
+
+    assert action.carton_id is None
+    assert notes == [("OPENING_ACTION_NOT_ELIGIBLE",)]
 
 
 @pytest.mark.asyncio
@@ -277,6 +315,65 @@ async def test_scan_pending_waits_for_pick_result_before_next_cover():
 
     assert await service.scan_pending() == 1
     assert task.pending is True
+
+
+@pytest.mark.asyncio
+async def test_scan_pending_waits_for_scan_after_successful_pick_result_without_duplicate_action():
+    task = SimpleNamespace(
+        task_id="OPEN-004",
+        state="STARTED",
+        pending=True,
+        upper_carton_id=None,
+        lower_carton_id=None,
+    )
+    action = SimpleNamespace(
+        task_id=task.task_id,
+        kind="PICK_AND_PUT",
+        state="APPLIED",
+        command_code="cmd-1",
+        sequence_no=1,
+        carton_id=None,
+    )
+
+    class Session:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        def begin(self):
+            return self
+
+        async def scalars(self, query):
+            return SimpleNamespace(all=lambda: [task])
+
+        async def scalar(self, query):
+            return action
+
+    created = False
+
+    async def create(*args, **kwargs):
+        nonlocal created
+        created = True
+
+    service = OpeningMachineService(
+        SimpleNamespace(
+            session_factory=lambda: Session(),
+            ecs=SimpleNamespace(
+                get_command=lambda *args, **kwargs: _async_value(
+                    SimpleNamespace(result={"result": "SUCCESS"})
+                ),
+                create=create,
+            ),
+            wms=SimpleNamespace(),
+        ),
+        TaskStarted,
+    )
+
+    assert await service.scan_pending() == 1
+    assert task.pending is True
+    assert created is False
 
 
 async def _async_value(value):

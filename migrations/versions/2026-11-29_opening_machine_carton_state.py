@@ -1,6 +1,5 @@
 """Constrain opening-machine carton lifecycle states."""
 
-import sqlalchemy as sa
 from alembic import op
 
 revision = "opening_machine_carton_state_v1"

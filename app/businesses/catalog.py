@@ -151,6 +151,7 @@ def entries() -> tuple[ModuleType, ...]:
     else:
         from .coarse_sorting import composition as coarse_sorting
     from .opening_machine import composition as opening_machine
+
     return (coarse_sorting, opening_machine, smt_manual, smt_auto, xray)
 
 

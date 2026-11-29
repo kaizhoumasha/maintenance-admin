@@ -48,7 +48,7 @@ class OpeningMachineService:
                         .where(
                             OpeningAction.task_id == task.task_id,
                             OpeningAction.kind == "PICK_AND_PUT",
-                            OpeningAction.state == "SENT",
+                            OpeningAction.state.in_(("SENT", "APPLIED")),
                         )
                         .order_by(OpeningAction.sequence_no.desc())
                     )
@@ -122,9 +122,7 @@ class OpeningMachineService:
                     command=PickAndPut(
                         cover_type=cover_type,
                         start_operation_id=task.started_operation_id,
-                        source=OpeningLocation(
-                            location_id=source_location, location_type="BIN"
-                        ),
+                        source=OpeningLocation(location_id=source_location, location_type="BIN"),
                         target=OpeningLocation(
                             location_id=positions["CARTON_INLET"], location_type="BIN"
                         ),
