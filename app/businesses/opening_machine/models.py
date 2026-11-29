@@ -96,7 +96,7 @@ class OpeningAction(Base):
     kind: Mapped[str] = mapped_column(String(32))
     sequence_no: Mapped[int] = mapped_column(BigInteger)
     state: Mapped[str] = mapped_column(String(16), server_default="PENDING")
-    call_key: Mapped[str] = mapped_column(String(128))
+    business_key: Mapped[str] = mapped_column("call_key", String(128))
     command_code: Mapped[str | None] = mapped_column(String(36), unique=True)
     device_code: Mapped[str] = mapped_column(String(128))
     request_data: Mapped[dict] = mapped_column(JSON)
