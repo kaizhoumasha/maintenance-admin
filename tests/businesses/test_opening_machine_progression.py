@@ -7,6 +7,7 @@ from app.businesses.opening_machine.ecs_event.scan_completed import (
     ScanCompletedData,
     scan_completed,
 )
+from app.businesses.opening_machine.request.opening_machine_task_started_v1 import TaskStarted
 from app.businesses.opening_machine.service import OpeningMachineService
 
 
@@ -81,7 +82,7 @@ async def test_scan_pending_selects_queued_task_and_sends_started_intent():
         clock=lambda: datetime(2026, 11, 28, tzinfo=UTC),
     )
     service = OpeningMachineService(
-        SimpleNamespace(session_factory=lambda: _Session(task), wms=wms)
+        SimpleNamespace(session_factory=lambda: _Session(task), wms=wms), TaskStarted
     )
 
     assert await service.scan_pending() == 1
@@ -158,7 +159,8 @@ async def test_scan_pending_reads_positions_into_pick_and_put_intent():
             session_factory=lambda: session,
             ecs=SimpleNamespace(create=create),
             wms=SimpleNamespace(),
-        )
+        ),
+        TaskStarted,
     )
 
     assert await service.scan_pending() == 1
@@ -269,7 +271,8 @@ async def test_scan_pending_waits_for_pick_result_before_next_cover():
                 get_command=lambda *args, **kwargs: _async_value(command),
             ),
             wms=SimpleNamespace(),
-        )
+        ),
+        TaskStarted,
     )
 
     assert await service.scan_pending() == 1

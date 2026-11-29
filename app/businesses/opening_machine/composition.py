@@ -1,5 +1,6 @@
 from .definition import DEFINITION as DEFINITION
 from .ecs_command import OpenCarton, PickAndPut, PickLayerQuota
+from .request.opening_machine_task_started_v1 import TaskStarted
 
 ENTRY_MODULES = (
     "app.businesses.opening_machine.ecs_event.scan_completed",
@@ -21,6 +22,6 @@ PROGRESSION = "scan_pending"
 
 
 def build_service(capabilities):
-    from .service import build_service as factory
+    from .service import OpeningMachineService
 
-    return factory(capabilities)
+    return OpeningMachineService(capabilities, TaskStarted)

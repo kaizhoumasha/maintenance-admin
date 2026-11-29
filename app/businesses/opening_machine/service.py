@@ -7,14 +7,14 @@ from app.models import WorkLine
 from .definition import POSITION_ROLES
 from .ecs_command import OpeningLocation, PickAndPut
 from .models import OpeningAction, OpeningTask
-from .request.opening_machine_task_started_v1 import TaskStarted
 
 
 class OpeningMachineService:
     """Placeholder service until the independent business tables are designed."""
 
-    def __init__(self, capabilities):
+    def __init__(self, capabilities, task_started):
         self.capabilities = capabilities
+        self.task_started = task_started
 
     @staticmethod
     def _positions(line):
@@ -159,7 +159,7 @@ class OpeningMachineService:
                 operation_id = str(uuid7())
                 result = await self.capabilities.wms.send(
                     session,
-                    TaskStarted(
+                    self.task_started(
                         task_id=task.task_id,
                         workline_code=task.workline_code,
                         product_code=task.product_code,
@@ -177,4 +177,4 @@ class OpeningMachineService:
 
 
 def build_service(capabilities):
-    return OpeningMachineService(capabilities)
+    raise RuntimeError("OpeningMachineService must be assembled by composition")

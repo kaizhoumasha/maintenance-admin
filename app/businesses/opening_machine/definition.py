@@ -1,7 +1,5 @@
 from app.businesses.definitions import BusinessDefinition, DeviceRole, InitialEntry, PositionSlot
 
-from .operations import CALLBACK_OPERATIONS
-
 POSITION_ROLES = (
     ("UPPER_SOURCE", "上盖纸箱来源"),
     ("LOWER_SOURCE", "下盖纸箱来源"),
@@ -30,7 +28,13 @@ DEFINITION = BusinessDefinition(
         for key, display_name in POSITION_ROLES
     ),
     initial_entries=tuple(
-        InitialEntry(kind="wms_callback", name=name) for name in CALLBACK_OPERATIONS
+        InitialEntry(kind="wms_callback", name=name)
+        for name in (
+            "opening_machine.task.issued@v1",
+            "opening_machine.task.quantity_updated@v1",
+            "opening_machine.task.cancelled@v1",
+            "opening_machine.task.completed@v1",
+        )
     )
     + (InitialEntry(kind="ecs_event", name="SCAN_COMPLETED", device_role="ARM02"),),
 )
