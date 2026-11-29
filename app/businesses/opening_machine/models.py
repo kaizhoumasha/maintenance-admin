@@ -87,6 +87,7 @@ class OpeningAction(Base):
         CheckConstraint("kind IN ('PICK_AND_PUT','OPEN_CARTON','PICK_LAYER_QUOTA')", name="kind"),
         CheckConstraint("state IN ('PENDING','SENT','APPLIED','FAILED')", name="state"),
         UniqueConstraint("task_id", "kind", "sequence_no", name="task_kind_sequence"),
+        UniqueConstraint("call_key", name="opening_machine_action_call_key_key"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
@@ -95,7 +96,7 @@ class OpeningAction(Base):
     kind: Mapped[str] = mapped_column(String(32))
     sequence_no: Mapped[int] = mapped_column(BigInteger)
     state: Mapped[str] = mapped_column(String(16), server_default="PENDING")
-    call_key: Mapped[str] = mapped_column(String(128), unique=True)
+    call_key: Mapped[str] = mapped_column(String(128))
     command_code: Mapped[str | None] = mapped_column(String(36), unique=True)
     device_code: Mapped[str] = mapped_column(String(128))
     request_data: Mapped[dict] = mapped_column(JSON)
