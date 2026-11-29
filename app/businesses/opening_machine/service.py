@@ -135,7 +135,7 @@ class OpeningMachineService:
                         kind="PICK_AND_PUT",
                         sequence_no=sequence_no,
                         state="SENT",
-                        business_key=call_key,
+                        action_ref=call_key,
                         command_code=command.command_code,
                         device_code=device_code,
                         request_data=PickAndPut(
