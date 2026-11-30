@@ -95,7 +95,17 @@ async def _task(session, workline_id: int):
 
 
 async def _positions(session, line, positions, *, include_racks: bool):
-    capacities = {row.position_code: row.capacity for row in positions}
+    capacities = {
+        point: next(
+            (
+                row.capacity
+                for row in positions
+                if row.position_code == line.position_bindings.get(point, point)
+            ),
+            None,
+        )
+        for point in RACK_POINTS
+    }
     counts = {point: (0, 0) for point in RACK_POINTS}
     point_codes = {line.position_bindings.get(point, point): point for point in RACK_POINTS}
     if include_racks:
@@ -118,10 +128,10 @@ async def _positions(session, line, positions, *, include_racks: bool):
                 )
             ).all()
         )
-        for point, _pending_count, transit_count in rows:
+        for point, pending_count, transit_count in rows:
             logical_point = point_codes.get(point)
             if logical_point in counts:
-                counts[logical_point] = (0, transit_count)
+                counts[logical_point] = (pending_count, transit_count)
     result = []
     for code in ("INLET", *RACK_POINTS, "OUTLET"):
         occupied, transit = counts.get(code, (0, 0))
@@ -143,20 +153,22 @@ def _empty_racks():
 
 async def _racks(session, line):
     point_codes = {line.position_bindings.get(point, point): point for point in RACK_POINTS}
-    jobs = list(
-        (
-            await session.scalars(
-                select(RackJob)
-                .where(
-                    RackJob.owner_domain == "smt_manual",
-                    RackJob.work_line_id == line.id,
-                    RackJob.point.in_(tuple(point_codes)),
+    jobs = []
+    for point_code in point_codes:
+        jobs.extend(
+            (
+                await session.scalars(
+                    select(RackJob)
+                    .where(
+                        RackJob.owner_domain == "smt_manual",
+                        RackJob.work_line_id == line.id,
+                        RackJob.point == point_code,
+                    )
+                    .order_by(RackJob.id.desc())
+                    .limit(10)
                 )
-                .order_by(RackJob.id.desc())
-                .limit(30)
-            )
-        ).all()
-    )
+            ).all()
+        )
     action_rank = (
         func.row_number()
         .over(
