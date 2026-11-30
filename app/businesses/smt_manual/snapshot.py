@@ -169,30 +169,29 @@ async def _racks(session, line):
                 )
             ).all()
         )
-    action_rank = (
-        func.row_number()
-        .over(
-            partition_by=(RackAction.job_id, RackAction.kind),
-            order_by=RackAction.ordinal.desc(),
+    latest_action = RackAction.__table__.alias("latest_action")
+    action_exists = exists(
+        select(latest_action.c.id).where(
+            latest_action.c.owner_domain == RackAction.owner_domain,
+            latest_action.c.work_line_id == RackAction.work_line_id,
+            latest_action.c.job_id == RackAction.job_id,
+            latest_action.c.kind == RackAction.kind,
+            (latest_action.c.ordinal > RackAction.ordinal)
+            | (
+                (latest_action.c.ordinal == RackAction.ordinal)
+                & (latest_action.c.id > RackAction.id)
+            ),
         )
-        .label("action_rank")
-    )
-    action_ids = (
-        select(RackAction.id)
-        .add_columns(action_rank)
-        .where(
-            RackAction.owner_domain == "smt_manual",
-            RackAction.work_line_id == line.id,
-            RackAction.job_id.in_([job.id for job in jobs]),
-        )
-        .subquery()
     )
     actions = list(
         (
             await session.scalars(
                 select(RackAction)
                 .where(
-                    RackAction.id.in_(select(action_ids.c.id).where(action_ids.c.action_rank == 1))
+                    RackAction.owner_domain == "smt_manual",
+                    RackAction.work_line_id == line.id,
+                    RackAction.job_id.in_([job.id for job in jobs]),
+                    ~action_exists,
                 )
                 .order_by(RackAction.job_id, RackAction.kind, RackAction.ordinal.desc())
                 .limit(max(1, len(jobs) * 3))
