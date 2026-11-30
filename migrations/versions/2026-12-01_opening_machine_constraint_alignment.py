@@ -3,7 +3,7 @@
 import sqlalchemy as sa
 from alembic import op
 
-revision = "opening_machine_constraint_alignment_v1"
+revision = "opening_machine_align_v1"
 down_revision = "smt_manual_snapshot_indexes_v1"
 branch_labels = None
 depends_on = None
