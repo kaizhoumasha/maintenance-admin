@@ -16,37 +16,99 @@ def upgrade():
         existing_type=sa.String(128),
         nullable=True,
     )
-    op.execute(
-        'ALTER TABLE "enterprise_backend"."opening_machine_action" '
-        'RENAME CONSTRAINT "opening_machine_action_task_kind_sequence_key" '
-        'TO "task_kind_sequence"'
-    )
-    op.execute(
-        'ALTER TABLE "enterprise_backend"."opening_machine_carton" '
-        'RENAME CONSTRAINT "opening_machine_carton_carton_id_key" TO "carton_id"'
-    )
-    op.execute(
-        'ALTER TABLE "enterprise_backend"."opening_machine_supply_entry" '
-        'RENAME CONSTRAINT "opening_machine_supply_task_carton_sequence_key" '
-        'TO "task_carton_sequence"'
-    )
+    for table, old_name, new_name in (
+        (
+            "opening_machine_action",
+            "opening_machine_action_task_kind_sequence_key",
+            "task_kind_sequence",
+        ),
+        ("opening_machine_carton", "opening_machine_carton_carton_id_key", "carton_id"),
+        (
+            "opening_machine_supply_entry",
+            "opening_machine_supply_task_carton_sequence_key",
+            "task_carton_sequence",
+        ),
+    ):
+        op.execute(
+            sa.text(
+                f"""
+                DO $migration$
+                BEGIN
+                    IF EXISTS (
+                        SELECT 1
+                        FROM pg_constraint c
+                        JOIN pg_class t ON t.oid = c.conrelid
+                        JOIN pg_namespace n ON n.oid = t.relnamespace
+                        WHERE n.nspname = 'enterprise_backend'
+                          AND t.relname = '{table}'
+                          AND c.conname = '{old_name}'
+                    ) AND NOT EXISTS (
+                        SELECT 1
+                        FROM pg_constraint c
+                        JOIN pg_class t ON t.oid = c.conrelid
+                        JOIN pg_namespace n ON n.oid = t.relnamespace
+                        WHERE n.nspname = 'enterprise_backend'
+                          AND t.relname = '{table}'
+                          AND c.conname = '{new_name}'
+                    ) THEN
+                        EXECUTE format(
+                            'ALTER TABLE %I.%I RENAME CONSTRAINT %I TO %I',
+                            'enterprise_backend', '{table}', '{old_name}', '{new_name}'
+                        );
+                    END IF;
+                END
+                $migration$
+                """
+            )
+        )
 
 
 def downgrade():
-    op.execute(
-        'ALTER TABLE "enterprise_backend"."opening_machine_supply_entry" '
-        'RENAME CONSTRAINT "task_carton_sequence" '
-        'TO "opening_machine_supply_task_carton_sequence_key"'
-    )
-    op.execute(
-        'ALTER TABLE "enterprise_backend"."opening_machine_carton" '
-        'RENAME CONSTRAINT "carton_id" TO "opening_machine_carton_carton_id_key"'
-    )
-    op.execute(
-        'ALTER TABLE "enterprise_backend"."opening_machine_action" '
-        'RENAME CONSTRAINT "task_kind_sequence" '
-        'TO "opening_machine_action_task_kind_sequence_key"'
-    )
+    for table, old_name, new_name in (
+        (
+            "opening_machine_supply_entry",
+            "task_carton_sequence",
+            "opening_machine_supply_task_carton_sequence_key",
+        ),
+        ("opening_machine_carton", "carton_id", "opening_machine_carton_carton_id_key"),
+        (
+            "opening_machine_action",
+            "task_kind_sequence",
+            "opening_machine_action_task_kind_sequence_key",
+        ),
+    ):
+        op.execute(
+            sa.text(
+                f"""
+                DO $migration$
+                BEGIN
+                    IF EXISTS (
+                        SELECT 1
+                        FROM pg_constraint c
+                        JOIN pg_class t ON t.oid = c.conrelid
+                        JOIN pg_namespace n ON n.oid = t.relnamespace
+                        WHERE n.nspname = 'enterprise_backend'
+                          AND t.relname = '{table}'
+                          AND c.conname = '{old_name}'
+                    ) AND NOT EXISTS (
+                        SELECT 1
+                        FROM pg_constraint c
+                        JOIN pg_class t ON t.oid = c.conrelid
+                        JOIN pg_namespace n ON n.oid = t.relnamespace
+                        WHERE n.nspname = 'enterprise_backend'
+                          AND t.relname = '{table}'
+                          AND c.conname = '{new_name}'
+                    ) THEN
+                        EXECUTE format(
+                            'ALTER TABLE %I.%I RENAME CONSTRAINT %I TO %I',
+                            'enterprise_backend', '{table}', '{old_name}', '{new_name}'
+                        );
+                    END IF;
+                END
+                $migration$
+                """
+            )
+        )
     op.alter_column(
         "opening_machine_supply_entry",
         "carton_id",
