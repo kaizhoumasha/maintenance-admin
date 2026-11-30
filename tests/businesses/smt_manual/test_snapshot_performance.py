@@ -119,7 +119,9 @@ async def test_task_selection_counts_in_database_and_limits_selected_row():
     assert "LIMIT" in session.statements[0].upper()
 
 
-# Value: protects=selected active task is projected with its queue and plan revisions; fails_when=selected row fields are omitted or revision changes are ignored; why_new=existing test only covers an empty queue; seam=none; no_claim=database ordering plan
+# Value: protects=selected task projection and revisions;
+# fails_when=fields or revisions are omitted;
+# why_new=existing test only covers an empty queue; seam=none; no_claim=database ordering plan
 @pytest.mark.asyncio
 async def test_task_selection_prioritizes_active_execution():
     session = _TaskSession()
@@ -175,7 +177,9 @@ async def test_scan_history_fixture_keeps_command_event_result_order():
     assert scans[0]["interactions"][0]["body"] == fixture["result"]["response"]
 
 
-# Value: protects=empty rack snapshots return stable rack buckets; fails_when=no jobs causes a missing or malformed rack projection; why_new=the rack branch has no existing coverage; seam=none; no_claim=action state mapping with persisted rows
+# Value: protects=stable empty rack buckets;
+# fails_when=no jobs yields a missing or malformed projection;
+# why_new=rack branch had no coverage; seam=none; no_claim=action state mapping with persisted rows
 @pytest.mark.asyncio
 async def test_rack_snapshot_has_empty_buckets_without_jobs():
     from app.businesses.smt_manual.snapshot import _racks

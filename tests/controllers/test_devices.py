@@ -9,7 +9,8 @@ async def test_asset_management_requires_login(client, path):
     assert (await client.get("/api/v1" + path)).status_code == 401
 
 
-# Value: protects=SMT manual snapshot requires authenticated access; fails_when=route is exposed without login; why_new=the new route has its own path; seam=none; no_claim=authorized snapshot behavior
+# Value: protects=authenticated snapshot access; fails_when=route is exposed without login;
+# why_new=new route has its own path; seam=none; no_claim=authorized snapshot behavior
 async def test_smt_manual_snapshot_requires_login(client):
     response = await client.get("/api/v1/work-lines/1/smt-manual")
     assert response.status_code == 401
