@@ -170,6 +170,11 @@ N1 继续列为非阻断覆盖补充：新写已选 service/feed 的专门降级
 
 历史阶段证据保持原日期与范围：[M1](smt-manual-m1.md)、[M2](smt-manual-m2.md)。本页是M3～M6及正式组合的当前记录，不将早期“尚未实施”段落当作当前组合状态。
 
+<a id="snapshot-readonly-api"></a>
+## SMT 手工只读快照接口
+
+当前分支新增 `GET /api/v1/work-lines/{workline_id}/smt-manual`，覆盖任务、点位、扫码历史、入库、出库和货架区域，可用 `sections` 参数进行部分读取。合同测试覆盖区域解析、部分响应和扫码交互顺序，性能测试覆盖任务计数/上限、活动任务投影、空货架桶及位置-only 查询门控。控制器测试覆盖未登录请求被拒绝。PostgreSQL 查询计划测试在未配置 `TEST_DATABASE_URL` 时跳过，CI 的十个 pytest lane 在 `9d673c8` 通过。
+
 ## 1. 交付与证据归属
 
 | 阶段 | 当前软件产物及验证入口 | 边界 |

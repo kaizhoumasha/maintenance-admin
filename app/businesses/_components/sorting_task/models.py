@@ -30,6 +30,14 @@ class SortingTaskRecord(Base):
         Index(
             "sorting_task_queue", "work_line_id", "dispatch_sequence", "issued_timestamp", "task_id"
         ),
+        Index(
+            "sorting_task_snapshot_queue_idx",
+            "work_line_id",
+            "status",
+            "issued_timestamp",
+            "dispatch_sequence",
+            "task_id",
+        ),
     )
 
     task_id: Mapped[str] = mapped_column(String(100), primary_key=True)

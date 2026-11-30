@@ -165,6 +165,14 @@ class RackAction(Base):
         UniqueConstraint("transport_task_id"),
         UniqueConstraint("submit_operation_id"),
         UniqueConstraint("operation", "decision_operation_id"),
+        Index(
+            "rack_action_snapshot_latest_idx",
+            "owner_domain",
+            "work_line_id",
+            "job_id",
+            "kind",
+            "ordinal",
+        ),
         CheckConstraint(
             "(kind='DEPARTURE_DECIDE' AND completion_rule IS NULL AND phase IN "
             "('REGISTERED','REVIEW','READY','WAIT')) OR "

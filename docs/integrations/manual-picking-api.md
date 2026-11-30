@@ -21,6 +21,18 @@
 
 共享任务的[原消息重验保护](../superpowers/plans/2026-10-31-sorting-task-implementation.md#sorting-task-recheck)保证并发重报只应用一次，成功收妥不被迟到失败覆盖，原身份及创建信息保留；不新增wire字段。首个正式接入前完整交付四分支，发布后按[冻结兼容规则](../superpowers/plans/2026-10-31-sorting-task-implementation.md#sorting-task-v1-freeze)恢复旧成功/确定拒绝/待定计划，不能以新模型改变原有效内容。ST1隔离扩展、ST2真实登记与宿主验收的分工见[共享交付归属](../superpowers/plans/2026-10-31-sorting-task-implementation.md#sorting-task-ownership)，不将文档要求当作已通过证据。
 
+## SMT 手工工作线只读快照
+
+管理员可通过 `GET /api/v1/work-lines/{workline_id}/smt-manual` 查看指定 SMT 手工工作线的只读运行快照。接口要求登录并具备工作线读取权限，工作线必须属于 `smt_manual` 业务。
+
+可选的 `sections` 查询参数用于部分刷新，值为逗号分隔的 `task`、`positions`、`scans`、`inlet`、`outlet`、`racks`。省略参数时返回全部区域，空值或未知区域返回参数校验错误。响应区域按同一 PostgreSQL `REPEATABLE READ`、只读事务读取，任务和货架动作查询使用有界分页。
+
+```text
+GET /api/v1/work-lines/17/smt-manual?sections=task,positions,racks
+```
+
+该接口只提供数据库事实投影。HTTP 成功、快照读取完成和各区域存在不代表设备、WMS 或 ECS 已确认应用，也不代表现场物理完成。快照合同与查询性能覆盖见[SMT 手工测试记录](../testing/smt-manual.md#snapshot-readonly-api)。
+
 ## 目录
 
 - [完整交互顺序](#manual-sequence)
