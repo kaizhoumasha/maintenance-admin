@@ -3,7 +3,7 @@
 import sqlalchemy as sa
 from alembic import op
 
-revision = "sorting_force_close_permission_v1"
+revision = "sort_force_close_perm_v1"
 down_revision = "opening_task_align_v1"
 branch_labels = None
 depends_on = None
