@@ -99,10 +99,11 @@ class _HistorySession:
 class _TaskSession:
     def __init__(self):
         self.statements = []
+        self.rows = ()
 
     async def scalars(self, statement):
         self.statements.append(str(statement))
-        return _ScalarResult()
+        return _ScalarResult(self.rows)
 
 
 @pytest.mark.asyncio
@@ -116,6 +117,36 @@ async def test_task_selection_counts_in_database_and_limits_selected_row():
     assert has_open is False
     assert len(session.statements) == 1
     assert "LIMIT" in session.statements[0].upper()
+
+
+# Value: protects=selected active task is projected with its queue and plan revisions; fails_when=selected row fields are omitted or revision changes are ignored; why_new=existing test only covers an empty queue; seam=none; no_claim=database ordering plan
+@pytest.mark.asyncio
+async def test_task_selection_prioritizes_active_execution():
+    session = _TaskSession()
+    session.rows = [
+        SimpleNamespace(
+            task_id="preparing",
+            business_type="outbound",
+            status="PREPARING",
+            issued_timestamp=2,
+            queue_revision=3,
+            plan_revision=4,
+        ),
+        SimpleNamespace(
+            task_id="queued",
+            business_type="inbound",
+            status="QUEUED",
+            issued_timestamp=1,
+            queue_revision=1,
+            plan_revision=0,
+        ),
+    ]
+    task, task_id, has_open, revision = await _task(session, 3)
+
+    assert task["task_id"] == "preparing"
+    assert task_id == "preparing"
+    assert has_open is True
+    assert revision.startswith("preparing:3:4:PREPARING:2:")
 
 
 @pytest.mark.asyncio
@@ -142,3 +173,19 @@ async def test_scan_history_fixture_keeps_command_event_result_order():
 
     assert [item["kind"] for item in scans[0]["interactions"]] == ["RESULT", "EVENT", "COMMAND"]
     assert scans[0]["interactions"][0]["body"] == fixture["result"]["response"]
+
+
+# Value: protects=empty rack snapshots return stable rack buckets; fails_when=no jobs causes a missing or malformed rack projection; why_new=the rack branch has no existing coverage; seam=none; no_claim=action state mapping with persisted rows
+@pytest.mark.asyncio
+async def test_rack_snapshot_has_empty_buckets_without_jobs():
+    from app.businesses.smt_manual.snapshot import _racks
+
+    class Session:
+        async def scalars(self, statement):
+            return _ScalarResult()
+
+    line = SimpleNamespace(id=3, position_bindings={})
+    racks, revision = await _racks(Session(), line)
+
+    assert racks == {"FIVE_RACK": [], "TRANSFER_RACK": [], "RETURN_RACK": []}
+    assert revision == "0"
