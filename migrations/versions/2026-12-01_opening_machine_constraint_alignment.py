@@ -16,6 +16,8 @@ def upgrade():
         existing_type=sa.String(128),
         nullable=True,
     )
+    if op.get_bind().dialect.name != "postgresql":
+        return
     for table, old_name, new_name in (
         (
             "opening_machine_action",
@@ -64,6 +66,14 @@ def upgrade():
 
 
 def downgrade():
+    if op.get_bind().dialect.name != "postgresql":
+        op.alter_column(
+            "opening_machine_supply_entry",
+            "carton_id",
+            existing_type=sa.String(128),
+            nullable=False,
+        )
+        return
     for table, old_name, new_name in (
         (
             "opening_machine_supply_entry",
