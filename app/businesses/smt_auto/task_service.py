@@ -10,11 +10,16 @@ from sqlalchemy import select
 from app.businesses._components.bin_roller.ports import SourceFaceRef, SupplyChange
 from app.businesses._components.bin_roller.service import BinRoller
 from app.businesses._components.sorting_task.contracts import PrepareAccepted, validate_task_branch
-from app.businesses._components.sorting_task.ports import TaskOwnerRef
+from app.businesses._components.sorting_task.ports import ForceCloseRequest, TaskOwnerRef
 from app.businesses._components.sorting_task.queue import insert_issued, prepare_next, queue_changes
+from app.businesses._components.sorting_task.request.sorting_task_completion_confirm_v1 import (
+    CompletionConfirm,
+)
 from app.core.clock import unix_ms
+from app.core.identifiers import uuid7
 from app.integrations.wms_callback import Accepted, Conflict, Duplicate, Rejected, Unavailable
 from app.models import WorkLine
+from app.reliable import ScopeRef
 
 from .archive import archive_guard
 from .models import (
@@ -51,6 +56,56 @@ class AutoTaskService:
 
     async def archive_guard(self, ctx, payload):
         return await archive_guard(ctx, payload)
+
+    async def force_close_task(self, session, request: ForceCloseRequest):
+        task = await session.get(AutoTask, request.task_id, with_for_update=True)
+        if task is None:
+            raise ValueError("task not found")
+        if task.status == "COMPLETED":
+            raise ValueError("completed task cannot be force closed")
+        if task.status == "CANCELLED":
+            return {"task_id": task.task_id, "status": task.status, "idempotent": True}
+        await self._force_close_confirmation(session, task)
+        task.status = "CANCELLED"
+        task.cancel_reason = request.reason
+        task.pending = True
+        await session.flush()
+        return {"task_id": task.task_id, "status": task.status, "idempotent": False}
+
+    async def _force_close_confirmation(self, session, task):
+        if not self.wms:
+            return
+        existing = await session.scalar(
+            select(AutoTaskRequest)
+            .where(
+                AutoTaskRequest.task_id == task.task_id,
+                AutoTaskRequest.purpose == "COMPLETION",
+            )
+            .order_by(AutoTaskRequest.id.desc())
+        )
+        if existing is not None:
+            return
+        operation_id = str(uuid7())
+        payload = CompletionConfirm(
+            task_id=task.task_id, last_applied_plan_revision=task.plan_revision
+        )
+        message = await self.wms.send(
+            session,
+            payload,
+            operation_id=operation_id,
+            scope=ScopeRef("smt_auto", "TASK", task.task_id),
+        )
+        session.add(
+            AutoTaskRequest(
+                task_id=task.task_id,
+                purpose="COMPLETION",
+                operation="sorting.task.completion_confirm@v1",
+                operation_id=operation_id,
+                message_id=message.message_id,
+                requested_plan_revision=task.plan_revision,
+                request_data=payload.model_dump(mode="json"),
+            )
+        )
 
     async def read_task_owner(self, session, *, task_id):
         task = await session.get(AutoTask, task_id, populate_existing=True)

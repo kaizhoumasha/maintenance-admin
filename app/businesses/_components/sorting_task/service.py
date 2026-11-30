@@ -17,7 +17,7 @@ from app.integrations.wms_callback import (
 from app.models import WorkLine
 
 from .contracts import Cancel, Issued, PlanDelta, QueueChanged, validate_task_branch
-from .ports import TaskHost, TaskOwnerRef
+from .ports import ForceCloseRequest, TaskHost, TaskOwnerRef
 
 _METHODS = {
     "sorting.task.issued@v1": "accept_task_issued",
@@ -37,6 +37,11 @@ class SortingTask:
 
     async def read_task_owner(self, session: AsyncSession, *, task_id: str) -> TaskOwnerRef | None:
         return await self.production.read_task_owner(session, task_id=task_id)
+
+    async def force_close_task(self, session: AsyncSession, request: ForceCloseRequest) -> dict:
+        if not all((request.task_id, request.reason, request.source, request.operator)):
+            raise ValueError("force-close fields must be non-empty")
+        return await self.production.force_close_task(session, request)
 
     async def accept(
         self, ctx: CallbackContext, payload: Issued | QueueChanged | PlanDelta | Cancel

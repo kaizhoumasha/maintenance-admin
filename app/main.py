@@ -29,6 +29,7 @@ from app.controllers.maintenance import router as maintenance_router
 from app.controllers.menus import router as menus_router
 from app.controllers.permissions import router as permissions_router
 from app.controllers.roles import router as roles_router
+from app.controllers.sorting_tasks import router as sorting_tasks_router
 from app.controllers.users import router as users_router
 from app.controllers.wms_events import include_wms_events
 from app.controllers.worklines import router as worklines_router
@@ -188,6 +189,7 @@ app.include_router(ecs_result_router, prefix="/api/v1")
 app.include_router(ecs_status_router, prefix="/api/v1")
 app.include_router(devices_router, prefix="/api/v1")
 app.include_router(worklines_router, prefix="/api/v1")
+app.include_router(sorting_tasks_router, prefix="/api/v1")
 app.include_router(businesses_router, prefix="/api/v1")
 command_bindings, command_annexes = load_runtime_contracts(settings)
 from app.controllers.dev import include_dev_routers  # noqa: E402

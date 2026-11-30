@@ -21,6 +21,15 @@ class TaskOwnerRef:
     workline_code: str
 
 
+@dataclass(frozen=True, slots=True)
+class ForceCloseRequest:
+    task_id: str
+    reason: str
+    source: str
+    operator: str
+    evidence: dict
+
+
 class TaskHost(Protocol):
     async def read_task_owner(
         self, session: AsyncSession, *, task_id: str
@@ -35,6 +44,8 @@ class TaskHost(Protocol):
     async def accept_task_plan_delta(self, ctx: CallbackContext, payload: PlanDelta) -> Outcome: ...
 
     async def accept_task_cancel(self, ctx: CallbackContext, payload: Cancel) -> Outcome: ...
+
+    async def force_close_task(self, session: AsyncSession, request: ForceCloseRequest) -> dict: ...
 
     async def recheck_task_plan(
         self, ctx: CallbackContext, payload: PlanDelta, original_response: Mapping
