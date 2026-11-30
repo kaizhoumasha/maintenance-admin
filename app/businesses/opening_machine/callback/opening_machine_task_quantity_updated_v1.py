@@ -1,0 +1,31 @@
+from typing import Annotated
+
+from pydantic import Field
+from sqlalchemy import select
+
+from app.businesses.opening_machine.models import OpeningTask
+from app.integrations.wms_callback.operation import CallbackPayload
+from app.integrations.wms_callback.registry import CallbackContext, Conflict, callback_operation
+
+
+class TaskQuantityUpdated(CallbackPayload):
+    task_id: str = Field(min_length=1)
+    task_version: Annotated[int, Field(strict=True, gt=0)]
+    requested_sets: Annotated[int, Field(strict=True, gt=0)]
+
+
+async def accept(ctx: CallbackContext, payload: TaskQuantityUpdated):
+    task = await ctx.session.scalar(
+        select(OpeningTask).where(OpeningTask.task_id == payload.task_id).with_for_update()
+    )
+    if task is None or task.state != "QUEUED" or payload.task_version != task.task_version + 1:
+        raise Conflict({"task_id": payload.task_id, "reason_code": "STATE_CONFLICT"})
+    task.task_version = payload.task_version
+    task.requested_sets = payload.requested_sets
+    task.pending = True
+    return {"task_id": payload.task_id}
+
+
+handler = callback_operation(
+    "opening_machine.task.quantity_updated@v1", data=TaskQuantityUpdated, echo_keys=("task_id",)
+)(accept)

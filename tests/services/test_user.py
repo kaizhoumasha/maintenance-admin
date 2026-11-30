@@ -73,6 +73,17 @@ async def test_change_password_rejects_wrong_old_password(db, redis):
     assert verify_password("password123", kai.hashed_password)
 
 
+async def test_password_replacement_bumps_session_version(db, redis):
+    _, kai = await _setup(db)
+    previous = kai.session_version
+    await user_service.change_password(db, redis, kai, "password123", "newpass123")
+    await db.refresh(kai)
+    assert kai.session_version == previous + 1
+    await user_service.reset_password(db, redis, kai.id, "reset-pass1")
+    await db.refresh(kai)
+    assert kai.session_version == previous + 2
+
+
 async def test_change_and_reset_password_revoke_sessions(db, redis):
     _, kai = await _setup(db)
     await session_service.issue_tokens(redis, kai)

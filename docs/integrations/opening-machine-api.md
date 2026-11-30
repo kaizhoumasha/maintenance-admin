@@ -138,7 +138,7 @@ flowchart TD
 
 箱码校验放行后，开箱和取料由 ECS 与 WES 交互。见 [ARM03 新箱到位 BIN_ARRIVED](#ecs-carton-ready-example) 和 [本箱取料额度指令](#ecs-quota-example)。
 
-供料结果只向 WMS 发送 [工单汇总](#wms-supply-request) 和 [箱量差异报告](#carton-quantity-discrepancy-report)。取料额度、最终 Result 和逐层 GET/PUT 在 ECS 与 WES 之间交互。
+供料结果向 WMS 发送 [逐箱记账](#wms-carton-supply-report)、[工单汇总](#wms-supply-request) 和 [箱量差异报告](#carton-quantity-discrepancy-report)。逐箱记账只报告本箱按额度结算后的实际取出、成功和 NG 数量，不转发逐层 GET/PUT 或额度 Result。WES 内部仍保留完整逐箱台账，取料额度、最终 Result 和逐层 GET/PUT 在 ECS 与 WES 之间交互。
 
 `opening_machine.*@v1` 的名称和业务字段待联调。
 
@@ -153,6 +153,7 @@ flowchart TD
 | WES → WMS | `transport.task.submit@v1` | 提交新栈板 ENTER | [ENTER 提交](#wms-enter-request) | [提交接纳](#wms-enter-received) |
 | WMS → WES | `transport.task.resulted@v1` | 回报原 ENTER 成功 | [入场成功回调](#wms-enter-callback) | [回调受理](#wms-enter-callback-received) |
 | WES → WMS | `opening_machine.carton.validate@v1` | 校验原 SCAN1 箱码 | [箱码请求](#wms-validate-request) | [允许](#wms-validate-allow) · [拒绝](#wms-validate-reject) |
+| WES → WMS | `opening_machine.carton.supply_report@v1` | 逐箱记账本箱实际取出 | [逐箱记账](#wms-carton-supply-report) | [记账收妥](#wms-carton-supply-recorded) |
 | WES → WMS | `opening_machine.carton.quantity_discrepancy_report@v1` | 报告原箱数量差异 | [短少](#wms-discrepancy-short) · [多料](#wms-discrepancy-excess) | [短少收妥](#wms-discrepancy-recorded) · [多料收妥](#wms-discrepancy-excess-recorded) |
 | WES → WMS | `opening_machine.task.supply_report@v1` | 报告双侧供料汇总 | [工单汇总](#wms-supply-request) | [汇总收妥](#wms-supply-recorded) |
 | WMS → WES | `opening_machine.task.completed@v1` | 引用原供料汇总，通知工单完成 | [完成回调](#wms-completed-callback) | [受理](#wms-completed-received) |
@@ -402,6 +403,25 @@ WMS 按 `task_id` 核对已保存的开工绑定及其工单版本。汇总的 `
 
 **WMS 汇总受理响应** WMS 收妥汇总后返回 `200 / RECORDED`，确认同身份已处理时返回 `200 / DUPLICATE`。响应 `data` 为 `{}`，确认收妥的回执与实耗过账时点分别按合同处理。整单完成由 WMS 另行通知。
 
+**幂等与边界** WES 以冻结的 `operation_id` 重发同一汇总。WMS 对同身份同内容返回 `200 / DUPLICATE`，对同身份不同内容返回 `409 / CONFLICT` 和 `IDEMPOTENCY_CONFLICT`。WMS 按逐箱记账累计箱级实耗，按工单汇总核对工单级结果，重复消息不得重复记账。
+
+<a id="wms-carton-supply-report"></a>
+### 3.5 逐箱记账 `opening_machine.carton.supply_report@v1`
+
+方向为 WES → WMS，沿 `POST {{WMS_BASE_URL}}/api/v1/wes/facts` 发送。WES 在一条取料额度最终 Result 已结算、箱身份已确认后发送一条逐箱记账。该消息记录本箱本次实际取出量、成功量和投料 NG 量。WMS 按 `task_id` 和 `carton_id` 对账，并以 `operation_id` 去重。
+
+```json
+{"operation_id":"01a1ac65-aef7-7b60-8c7b-87df787d9b20","operation":"opening_machine.carton.supply_report@v1","timestamp":1793836920500,"data":{"task_id":"OPEN-001","product_code":"548","carton_id":"U001","cover_type":"UPPER","drawn_pcs":8,"success_pcs":6,"ng_pcs":2}}
+```
+
+`drawn_pcs` 必须等于 `success_pcs + ng_pcs`，三者均为非负整数。WMS 收妥返回 `200 / RECORDED`，同身份同内容返回 `200 / DUPLICATE`，同身份不同内容返回 `409 / CONFLICT` 和 `IDEMPOTENCY_CONFLICT`。
+
+<a id="wms-carton-supply-recorded"></a>
+
+```json
+{"operation_id":"01a1ac65-aef7-7b60-8c7b-87df787d9b20","code":"RECORDED","timestamp":1793836920600,"data":{}}
+```
+
 <a id="wms-supply-recorded"></a>
 
 ```json
@@ -447,6 +467,8 @@ WMS 按 `task_id` 核对已保存的开工绑定及其工单版本。汇总的 `
 
 **WES 受理响应** 持久受理后按 [§9.1](#wms-envelope) 返回。WES 核对工单、产品、当前有效汇总及本地收尾。原汇总已发或可能已送达时，允许匹配的完成通知先于汇总 HTTP 回执推进，只登记一次 ECS 转发。错引用、确认未发或明确拒绝则保留待核对。收到 [ECS 可接下一单的成功 Result](#device-task-completed) 后才释放工作线执行资格。
 
+**幂等与边界** 完成通知的业务唯一关联是 `task_id` 加当前有效的 `supply_report_operation_id`。WES 对同一 `operation_id` 的同内容重发返回 `200 / DUPLICATE`，不同内容返回 `409 / CONFLICT`。同一有效汇总只允许登记一次 ECS 收尾转发。完成通知不携带逐箱明细，WES 继续以内部逐箱台账和设备 Result 判断本地事项是否结清。
+
 <a id="wms-completed-received"></a>
 
 完成通知持久受理响应（HTTP 202）。
@@ -481,7 +503,6 @@ WMS 按 `task_id` 核对已保存的开工绑定及其工单版本。汇总的 `
   "data": {
     "task_id": "OPEN-SHORT-001",
     "carton_id": "U-SHORT-001",
-    "quota_command_code": "CMD-20261105-0203",
     "expected_remaining_pcs": 2,
     "observed_remaining_pcs": 0
   }
@@ -500,7 +521,6 @@ WMS 按 `task_id` 核对已保存的开工绑定及其工单版本。汇总的 `
   "data": {
     "task_id": "OPEN-EXCESS-001",
     "carton_id": "U-EXCESS-001",
-    "quota_command_code": "CMD-20261105-0303",
     "expected_remaining_pcs": 0,
     "observed_remaining_pcs": 2
   }
@@ -511,13 +531,14 @@ WMS 按 `task_id` 核对已保存的开工绑定及其工单版本。汇总的 `
 | --- | --- | --- |
 | `task_id` | string | 原 WMS 工单号 |
 | `carton_id` | string | WMS 箱码校验确认的来源箱标识 |
-| `quota_command_code` | string | 发现差异的原取料额度指令号 |
 | `expected_remaining_pcs` | integer | 本次执行前的已确认箱量减本轮实际取出量，单位为片 |
 | `observed_remaining_pcs` | integer | 本轮结束后有实物依据的箱余量，单位为片。提前箱空为 0，额度用完后实点有余料则填核实数量 |
 
-WMS 按原工单、来源箱和额度指令关联差异，按原 `operation_id` 只应用一次库存调整。调整量为 `observed_remaining_pcs − expected_remaining_pcs`，短少示例为 −2 片，多料示例为 +2 片。工单实耗只取各工单汇总的 `drawn_pcs`。例如外码 22 片、实物 24 片，本单从该上盖箱取 22 片、下一单取余下 2 片，分别计入两单的上盖 `drawn_pcs`。WMS 按原差异报告对来源库存调整 +2 片一次。对账时按 WES 原额度记录核对该箱的两笔取出量，WMS 收到的汇总按整个工单和盖型统计。两类报告独立交付，乱序或重发沿各自原身份处理。
+WMS 按原工单和来源箱 `carton_id` 关联差异，按原 `operation_id` 只应用一次库存调整。调整量为 `observed_remaining_pcs − expected_remaining_pcs`，短少示例为 −2 片，多料示例为 +2 片。工单实耗只取各工单汇总的 `drawn_pcs`。例如外码 22 片、实物 24 片，本单从该上盖箱取 22 片、下一单取余下 2 片，分别计入两单的上盖 `drawn_pcs`。WMS 按原差异报告对来源库存调整 +2 片一次。对账时按 WES 原额度记录核对该箱的两笔取出量，WMS 收到的汇总按整个工单和盖型统计。两类报告独立交付，乱序或重发沿各自原身份处理。
 
 WMS 持久收妥后返回 HTTP `200 / RECORDED`。示例响应回显上面的短少报告身份。
+
+**幂等与边界** 差异报告按 `operation_id` 去重。WMS 对同身份同内容返回 `200 / DUPLICATE`，对同身份不同内容返回 `409 / CONFLICT` 和 `IDEMPOTENCY_CONFLICT`。差异报告只调整来源库存，不替代工单汇总，也不触发逐箱完成通知。
 
 <a id="wms-discrepancy-recorded"></a>
 
@@ -537,6 +558,8 @@ WMS 持久收妥后返回 HTTP `200 / RECORDED`。示例响应回显上面的短
 ```json
 {"operation_id": "01a1ac65-aef7-7b60-8c7b-87df787d9b09", "code": "RECORDED", "timestamp": 1793837110100, "data": {}}
 ```
+
+**首版范围** 箱量差异是异常路径。首版可以暂不自动发送该 operation，但必须保留 `expected_remaining_pcs`、`observed_remaining_pcs`、`carton_id` 和原设备证据，并将异常置为待核对。WMS MOCK 和接收合同继续保留，便于首版联调和后续补发。
 
 **待联调（C02/C09）** 对齐差异报告字段、WMS 库存关联键及过账时点，验证箱量差异和工单实耗乱序、重发及跨单余料的对账。`RECORDED` 只确认差异报告收妥。提前箱空按确认空箱实际离位的原额度最终 Result 恢复供箱，核实后的多料留箱续用。
 
@@ -606,7 +629,7 @@ WES 在内部保存本次 `scan_ref` 与原校验 `operation_id` 的关联。WMS
   "data": {
     "task_id": "OPEN-001",
     "expected_cover_type": "UPPER",
-    "source_command_code": "CMD-20261105-0001",
+    "carton_id": "U001",
     "barcode": "EXAMPLE-U001-RAW"
   }
 }
@@ -616,7 +639,7 @@ WES 在内部保存本次 `scan_ref` 与原校验 `operation_id` 的关联。WMS
 | --- | --- | --- |
 | `task_id` | string | 当前 WMS 工单号 |
 | `expected_cover_type` | string | 原 ARM01 供箱的期望盖型，沿用业务枚举 `UPPER` 或 `LOWER` |
-| `source_command_code` | string | 本次 ARM01 供箱的原指令号 |
+| `carton_id` | string | WES 为本次已匹配供箱分配的业务箱号，WMS 后续按此箱号关联逐箱记账 |
 | `barcode` | string | SCAN1 回报的外箱条码原文 |
 
 **WMS 校验响应**
@@ -1029,7 +1052,7 @@ GET/PUT 用于追溯和诊断。明细缺失、迟到或单独冲突只留证据
 }
 ```
 
-**WES 结算** 核对原额度、纸箱、实际取出和已结清结果。确认实物余量后，原额度只结算**取出 22 片、成功 22 片、投料 NG 0**。按 22 − 11 × 2 推算原箱应余 0 片，实物余 2 片。WES 保留该箱占位，在结算原额度的同一事务将核实的 2 片记为可用余量，并按 [§3.6](#carton-quantity-discrepancy-report) 登记独立差异报告。该报告引用本箱和原额度指令，`expected_remaining_pcs=0`、`observed_remaining_pcs=2`，重发沿原报告身份。
+**WES 结算** 核对原额度、纸箱、实际取出和已结清结果。确认实物余量后，原额度只结算**取出 22 片、成功 22 片、投料 NG 0**。按 22 − 11 × 2 推算原箱应余 0 片，实物余 2 片。WES 保留该箱占位，在结算原额度的同一事务将核实的 2 片记为可用余量，并按 [§3.6](#carton-quantity-discrepancy-report) 登记独立差异报告。该报告引用本箱，`expected_remaining_pcs=0`、`observed_remaining_pcs=2`，重发沿原报告身份。
 
 **WMS 核对库存** WMS 按原差异报告记录一次正向库存调整 **+2 片**。`RECORDED` 只确认报告收妥，WES 按核实余量继续调度。余下 2 片实际取出时，由 WES 按新额度归到当时的工单，WMS 按该工单汇总记实耗。
 
@@ -1276,7 +1299,7 @@ WES 分别转报 C 位与 E 位。两类事实按工位归属，省略 `start_op
     "task_id": "OPEN-001",
     "workline_code": "OPEN-LINE-01",
     "start_operation_id": "01a1ac65-aef7-7b60-8c7b-87df787d9b05",
-    "source_command_code": "CMD-20261105-0101",
+    "carton_id": "U001",
     "location": "STATION_A"
   }
 }
@@ -1312,7 +1335,7 @@ WMS 核对当前缺箱、从 WES 收到的原取空事实及设备侧旧板实�
     "task_id": "OPEN-001",
     "workline_code": "OPEN-LINE-01",
     "start_operation_id": "01a1ac65-aef7-7b60-8c7b-87df787d9b05",
-    "source_command_code": "CMD-20261105-0101",
+    "carton_id": "U001",
     "location": "STATION_A"
   }
 }
@@ -1798,7 +1821,7 @@ ECS/Buffer 确认可安全接下一单后，按原转发命令号回成功 Resul
 | WES 接缝 | 接入责任 |
 | --- | --- |
 | WMS 回调 | 通过现有业务回调机制受理下发、改量、撤销及整单完成，按原任务和交接身份保存状态 |
-| WMS 请求 | 通过现有 decisions/facts 发送箱码与补给决策请求、开工通知、工单供料汇总及独立差异报告，读取各自的原响应 |
+| WMS 请求 | 通过现有 decisions/facts 发送箱码与补给决策请求、开工通知、逐箱记账、工单供料汇总及独立差异报告，读取各自的原响应 |
 | ECS 指令 | 通过现有命令机制登记冻结意图，消费原指令已应用的 Result |
 | ECS 事件 | 按工作线与设备角色绑定解析 SCAN、到箱及逐层事实 |
 | 本地验证 | 用 WES 本地模拟报文验证前述入口、调度和结算 |
@@ -1887,7 +1910,7 @@ ECS 断线恢复或重启后，按原 `command_code` 通过现有 Result 回调�
 | ARM01 盖型 | 目标报文只发送 `source.cover_type`。`UPPER` 从 A 位取上盖，`LOWER` 从 B 位取下盖。盖型与工位不匹配时，WES 不下发。验证 ARM01 指令、WMS 校验与后续到箱、开箱和额度报文的盖型一致。联调现行供应商版本时，核对 `material_type` 映射及原报文重发 |
 | 扫码与退箱 | 同码只校验一次，异码待核对，超时沿原请求。NG 或重读仍无条码时设备自主退箱，匹配人工取走和入料口释放后重新选源 |
 | 同箱补取与额度结算 | 5 套执行目标各 6 片。箱 `U001` 首份额度 `CMD-20261105-0003` 取出 6 片、成功 4 片、NG 2 片，按原号入账一次。结清后用 `CMD-20261105-0004` 给同箱补 1 层，收到该指令的最终 Result 后再入账一次。重报任一 Result 后累计仍为取出 8 片、成功 6 片、NG 2 片、余 2 片，且只登记一份补取额度 |
-| 取放料与 WMS 上报边界 | GET/PUT 按额度指令号和层序保存在 WES。迟到或乱序不改账，回执丢失不阻塞设备按实物终局取下一层。验证取料额度、最终 Result 和逐层明细仅在 ECS 与 WES 间交互，供料结果只向 WMS 发满足条件的工单汇总和已核实的箱量差异报告 |
+| 取放料与 WMS 上报边界 | GET/PUT 按额度指令号和层序保存在 WES。迟到或乱序不改账，回执丢失不阻塞设备按实物终局取下一层。验证取料额度、最终 Result 和逐层明细仅在 ECS 与 WES 间交互，供料结果向 WMS 发已结算的逐箱记账、满足条件的工单汇总和已核实的箱量差异报告 |
 | 自动清空箱与送箱 | ARM03 自行清箱。若 ARM02 已有按原授权开好的箱，取料位空出后设备自行送箱。验证设备联动无需等待 WES 或 WMS 许可，最终 Result 确认原空箱已实际离位 |
 | ARM03 新箱到位 | 验证 ARM02 的 `params.source_command_code` 与 ARM03 的 `data.source_command_code` 均等于当前箱原 ARM01 的 `command_code`，示例中均为 `CMD-20261105-0001`。PLC 确认新箱在 CCD 可取后才上报 `BIN_ARRIVED`。设备、位置、箱号、盖型和原供箱均匹配才发首份额度。将到位引用换成 ARM02 自身指令号 `CMD-20261105-0002` 或上一箱的 ARM01 指令号时，不触发额度。缺字段或其他工位的事件也不触发，匹配重报只应用一次 |
 | 到箱与原额度 Result 乱序 | 注入新箱 `BIN_ARRIVED` 先送达及原额度 Result 丢失。WES 保留原等待，补报原最终 Result 后一次入账并释放原空箱占位，匹配后才发新箱额度。重复旧结果既不重复入账，也不释放新箱占位。缺失或矛盾的离位字段保持待核对 |

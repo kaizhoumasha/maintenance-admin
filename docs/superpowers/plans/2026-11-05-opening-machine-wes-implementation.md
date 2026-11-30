@@ -4,12 +4,33 @@
 
 **依据** [API 草案](../../integrations/opening-machine-api.md) · [概要设计](../../integrations/opening-machine-overview-design.md)
 
+## 当前实施状态（2026-11-29）
+
+当前分支已完成业务包基础实现、WMS MOCK、独立业务表、`scan_pending`、ECS 命令登记、工作线位置合同及真实 ECS 供箱外发接缝。以下状态只记录已经有代码、测试或联调证据的部分。
+
+| 范围 | 状态 | 证据 |
+| --- | --- | --- |
+| WMS 开工、工单、箱供应及完成通知 operation 注册 | 已完成基础接入 | `app/businesses/opening_machine/callback/`、`request/`、WMS MOCK 和幂等测试 |
+| `OpeningTask`、`OpeningCarton`、`OpeningSupplyEntry`、`OpeningAction` | 已完成基础模型和迁移 | `migrations/versions/2026-11-28_opening_machine_business.py`、`2026-11-29_opening_machine_actions.py` |
+| `scan_pending` 队首推进、开工通知和来源选择 | 已完成首版推进 | `app/businesses/opening_machine/service.py` 及业务测试 |
+| ECS `PICK_AND_PUT` | 已完成正式命令声明和位置读取 | `opening_machine.ecs_command`、工作线位置绑定测试 |
+| 供箱命令的身份时序 | 已调整为先按 `UPPER/LOWER` 发送，扫码后回填 `carton_id` | `e021d79`、`39a84c8` |
+| ECS `SCAN_COMPLETED` 回调 | 已接入处理器 | 通过现有 `ARM02 → OP-ARM02` 路由，按 `source_command_code` 回填动作和工单 |
+| ECS Result 消费接缝 | 已完成本地业务消费逻辑 | `39a84c8`，Result 成功/失败/未到达测试 |
+| `OPEN-LINE-01` 设备和位置配置 | 已完成联调配置 | 工作线 ID `8`，版本 `3`，三台 ARM 和八个位置绑定 |
+| 真实 ECS Status 和 `PICK_AND_PUT` ACK | 已完成一次联调 | OP-ARM01 在线，命令收到 HTTP 200 ACK，WES 命令进入 `WAITING_RESULT` |
+| ECS 完工 Result、扫码回调、物理取箱 | 待现场设备 | 当前联调命令尚未收到 Result 或 `SCAN_COMPLETED`，未据此宣称闭环完成 |
+
+本轮本地开箱机相关测试为 `50 passed, 1 skipped`。真实联调中曾通过 WMS 回调创建一次性测试工单，但联调 WMS MOCK 未预登记该任务，开工通知返回 `422 REJECTED`；为验证真实 ECS 外发段，该测试工单被明确推进到 `STARTED`。这条人工测试准备不作为 WMS 开工闭环验收证据。
+
+当前真实命令保留原身份并等待设备结果。未伪造 Result、扫码报文或物理完成状态。
+
 ## 1. 实施边界
 
 - 开箱机业务包保留 `service.py`、`source.py` 和 `settlement.py`。`service.py` 推进工单和交接，`source.py` 管供箱、补给和缓存，`settlement.py` 管额度、结算和差异。
 - 复用业务目录、公共 WMS/ECS 接口、集成历史、RackDispatch 和 Transport。专属 operation、命令、事件和字段按已签认合同注册。API 和 worker 使用同一业务装配，模拟测试使用隔离业务目录和独立表。
 - MVP 按工作线约定的一个产品投用，支持该产品续单与余箱复用。工单继续携带 `product_code`，用于核对开工绑定、箱码和补板。首期串行供箱、单层在途、工单级汇总。
-- 提前备箱、主动补板和 WMS 逐箱扣账留待后续。
+- 提前备箱和主动补板留待后续。WES 在每条额度最终结算后发送逐箱记账，WMS 按逐箱记账对账并按工单汇总核对总量。
 
 ## 2. 状态和事务
 
@@ -30,7 +51,7 @@
 | `OpeningCarton` | 原供箱、外箱码、盖型、原入线身份、实际占位、可用余量和待恢复状态。取料位与缓存各容一箱，已离位箱仍可用于原额度追溯 |
 | `OpeningAction` | 原指令或请求、原箱、额度与结算、补给等待和原 ENTER 引用、恢复和消费身份。保留原结果、差异和经具名确认的调整依据 |
 
-GET/PUT 和 SCAN2/3 由 ECS 上报 WES，按原额度、层序及事件引用保存到现有集成历史。逐箱耗用按原额度归集，工单切换后可追溯原账。供料结果只向 WMS 发送工单汇总和箱量差异报告。
+GET/PUT 和 SCAN2/3 由 ECS 上报 WES，按原额度、层序及事件引用保存到现有集成历史。逐箱耗用按原额度归集，工单切换后可追溯原账。供料结果向 WMS 发送逐箱记账、工单汇总和箱量差异报告。首版可暂不自动发送异常差异报告，但必须保留差异证据和待核对状态。
 
 回调同事务保存原事实和待推进记录。业务 `scan_pending` 复用提交后通知及 5 秒 Beat。推进用独立事务，首条 SQL 前设 `REPEATABLE READ`，按 WorkLine、Devices（ID 顺序）、所涉 RackJobs 和业务动作加锁，具体栈板操作遵守公共调度锁序。从公开读口核对原结果。同事务提交消费身份、状态、有效账及下一动作意图。发生 `40001` 时以新事务有界重试，耗尽保留原待办。
 

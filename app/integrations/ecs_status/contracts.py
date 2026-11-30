@@ -36,7 +36,7 @@ class EcsDeviceState(StatusModel):
     mode: Literal["AUTO", "MANUAL", "MAINTENANCE", "UNKNOWN"]
     status: Literal["IDLE", "RUNNING", "ERROR", "PAUSED", "STOPPED", "OFFLINE", "UNKNOWN"]
     is_online: bool
-    current_command_code: Annotated[str, Field(min_length=1, max_length=160)] | None
+    current_command_code: Annotated[str, Field(min_length=1, max_length=160)] | None = None
     scenario: Annotated[str, Field(min_length=1, max_length=100)] | None
     updated_at: Annotated[int, Field(gt=0, le=2**63 - 1)]
 

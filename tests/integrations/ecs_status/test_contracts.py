@@ -45,6 +45,13 @@ def test_required_nullable_fields_and_extensions(status_document):
         parse(document)
 
 
+def test_missing_current_command_code_is_treated_as_null(status_document):
+    document = status_document()
+    del document["devices"][0]["state"]["current_command_code"]
+    parsed = parse(document)
+    assert parsed.devices[0].state.current_command_code is None
+
+
 def test_identity_is_preserved(status_document):
     with pytest.raises(ValidationError):
         parse(status_document("ARM03", "ARM03"))

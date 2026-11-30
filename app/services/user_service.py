@@ -122,6 +122,8 @@ async def update_user(session: AsyncSession, actor_id: int, user_id: int, data: 
 
 async def _set_password(session: AsyncSession, redis: Redis, user: User, new_password: str) -> None:
     user.hashed_password = await asyncio.to_thread(hash_password, new_password)
+    # 访问令牌不在 Redis 里，密码变更也要推进 session_version 才能一起失效。
+    user.session_version += 1
     # 先撤销再提交:撤销失败则回滚,不留下"密码已改、旧会话仍有效"
     await session_service.revoke_all(redis, str(user.id))
     await session.commit()

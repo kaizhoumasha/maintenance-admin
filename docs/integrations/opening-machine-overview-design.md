@@ -50,7 +50,7 @@ Buffer 上、下盖各最多 4 个待分配空板 Magazine，成品载板收入�
 | STATION_A / STATION_B | A 仅放上盖栈板，B 仅放下盖栈板 | ARM01 的取箱来源 | 栈板所属产品与当前补给任务匹配 |
 | ARM01 | 将选定纸箱取到上料位 | 执行 `PICK_AND_PUT`，由 ECS 回传原指令 Result | WES 根据工单产品和盖型指定箱型与来源。请供应商将 ARM01 盖型字段对齐为 `source.cover_type`。无可用纸箱时返回原因 |
 | STATION_INPUT01 | 新箱上料位 | ARM01 目标位置 | 布局图使用 STATION_INPUT，接口使用 STATION_INPUT01，需统一 |
-| STATION_SCAN1 | 开箱前扫描纸箱外码 | 发出 `SCAN_COMPLETED` | 原码由 WMS 解析。纸箱等待 WES 下发开箱指令 |
+| STATION_SCAN1 / ARM02 | 开箱前扫描纸箱外码 | 发出 `SCAN_COMPLETED` | 当前 ECS Status 暴露 ARM02 的 SCAN 能力，WES 按 ARM02 绑定接收事件。原码由 WMS 解析 |
 | ARM02 | 切割开箱，取料位空出后联动送已开箱 | ECS/PLC 执行 WES 的开箱指令并控制设备内输送 | 开箱按 WES 原授权。若已有已开箱，ARM03 位空出后 ECS/PLC 自动送箱 |
 | STATION_CCD | 箱体检测、取料区域的逻辑位置 | `MOVE_BACKWARD` / `MOVE_FORWARD` 的指令地址 | 箱空、可切换、实际离位应分别确认 |
 | STATION_REMAININGBUFFER1 | 唯一余箱缓存 | 由传送带 4 执行缓存/恢复 | WES 保留箱号和剩余量，不因恢复重置箱内数量 |
@@ -60,6 +60,25 @@ Buffer 上、下盖各最多 4 个待分配空板 Magazine，成品载板收入�
 | STATION_OUTPUT01 | 放料结果的逻辑发出工站 | 由 ECS 上报 `PUT_COMPLETED` | 带原额度指令号、层序号和投料结果 |
 | STATION_NGBUFFER1 | 箱码异常缓存相关位置 | 异常去向由硬件确认 | 布局还有第二 NG 位置，设备表与用途尚未完整对应 |
 | STATION_C / D / E / F | 空栈板与废料架工位 | ECS 向 WES 上报，WES 转报 WMS | 由 WMS 按工位处理，独立于上下盖配对 |
+
+### 3.2.1 工作线位置绑定
+
+`WorkLine.position_bindings` 保存业务位置角色到 ECS 位置编码的映射。开箱机位置是 ECS 交接地址，属于 `HANDOFF_POSITION`，不放入带容量语义的 `positions` 集合。
+
+首版完整位置角色固定为以下八项，业务推进只读取当前工作线的绑定快照：
+
+| 位置角色 | ECS 位置 | 用途 |
+|---|---|---|
+| `UPPER_SOURCE` | `STATION_A` | 上盖纸箱来源 |
+| `LOWER_SOURCE` | `STATION_B` | 下盖纸箱来源 |
+| `CARTON_INLET` | `STATION_INPUT01` | ARM01 供箱目标 |
+| `CARTON_SCAN` | `STATION_SCAN1` | 开箱前箱码扫描 |
+| `PICKING_STATION` | `STATION_CCD` | ARM03 取料位 |
+| `REMAINING_BUFFER` | `STATION_REMAININGBUFFER1` | 余箱缓存 |
+| `NG_BUFFER` | `STATION_NGBUFFER1` | 异常箱缓存 |
+| `OUTPUT_STATION` | `STATION_OUTPUT01` | 投料结果位置 |
+
+`PICK_AND_PUT` 外发意图从 `UPPER_SOURCE` 或 `LOWER_SOURCE` 选择来源，并从 `CARTON_INLET` 读取目标位置。缺少任一首版位置绑定时，业务保持待推进，不生成新的 ECS 意图。
 
 下图直接摘自 PDF，用于核对设备位置。图中的缓存、NG 和输送细节仍以现场确认结果为准。
 
@@ -149,7 +168,7 @@ ARM03 自行清走空箱。若 ARM02 已有按原授权开好的箱，取料位�
 
 供料结果只向 WMS 发送工单汇总和独立箱量差异报告。两侧达标且相关动作结清后，WES 发送工单汇总。末箱空时，WES 应用同时确认实际离位的原额度最终 Result 后再汇总。有可用余料时按原规则留箱。核实短少或多料后独立报告差异。
 
-WMS 按工单和盖型以实际取出量（成功加整层 NG）记实耗，留箱余料归实际取出的工单。箱量差异按实物余量减推算余量调整来源库存。两种报告各按原身份应用一次。 [工单汇总](opening-machine-api.md#supply-report) · [箱量差异](opening-machine-api.md#carton-quantity-discrepancy-report)
+WMS 按逐箱记账记录本箱实际取出量，按工单汇总核对工单实耗，留箱余料归实际取出的工单。箱量差异按实物余量减推算余量调整来源库存。WES 仍保留完整逐箱台账，逐箱记账、工单汇总和差异报告各按原身份应用一次。 [工单汇总](opening-machine-api.md#supply-report) · [箱量差异](opening-machine-api.md#carton-quantity-discrepancy-report)
 
 WMS 完成通知引用当前有效汇总。原汇总已发或可能送达且本地事项结清时，匹配的完成通知可先于 HTTP 回执触发一次 ECS 转发。设备自行完成收尾，能安全接下一单时沿原通知回成功 Result。WES 收到后按原续单条件推进。
 

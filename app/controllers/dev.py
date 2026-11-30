@@ -106,6 +106,9 @@ def include_dev_routers(
             authorize_mock_scan, {config.workline_code: config for config in rounds.values()}
         )
         app.include_router(coarse_mock_router, prefix=prefix)
+    from app.businesses.opening_machine.mock_wms import OpeningMachineWmsMock
+
+    app.state.opening_machine_wms_mock = OpeningMachineWmsMock("OPEN-LINE-01", "548")
     app.include_router(mock_wms_router, prefix=prefix)
     app.include_router(callback_router, prefix=prefix)
     app.include_router(registry_router, prefix=prefix)
