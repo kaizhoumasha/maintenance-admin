@@ -61,6 +61,7 @@ class SmtManualTaskFlow:
             .where(
                 requests.c.kind == "COMPLETION_CONFIRM",
                 requests.c.task_id == request.task_id,
+                requests.c.state.in_(("REQUESTED", "WAITING")),
             )
             .order_by(requests.c.operation_id.desc())
         )
@@ -88,6 +89,14 @@ class SmtManualTaskFlow:
                     plan_revision=task["plan_revision"],
                     basis={},
                     state="REQUESTED",
+                )
+            )
+            await session.execute(
+                task_table.update()
+                .where(task_table.c.task_id == request.task_id)
+                .values(
+                    confirmation_operation_id=operation_id,
+                    confirmation_message_id=message.message_id,
                 )
             )
         await session.execute(

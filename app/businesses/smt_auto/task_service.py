@@ -80,6 +80,7 @@ class AutoTaskService:
             .where(
                 AutoTaskRequest.task_id == task.task_id,
                 AutoTaskRequest.purpose == "COMPLETION",
+                AutoTaskRequest.unresolved.is_(True),
             )
             .order_by(AutoTaskRequest.id.desc())
         )
