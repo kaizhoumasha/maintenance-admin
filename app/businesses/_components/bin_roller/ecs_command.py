@@ -1,4 +1,4 @@
-"""Verified direction commands retain the supplier's empty params and Result envelope."""
+"""Verified direction commands carry the originating scan bin code."""
 
 from pydantic import BaseModel, ConfigDict
 
@@ -21,6 +21,8 @@ from .contracts import DirectionResult
 class MoveForward(BaseModel):
     model_config = ConfigDict(strict=True, extra="ignore")
 
+    bin_code: str
+
 
 @ecs_command(
     "MOVE_RIGHT",
@@ -35,6 +37,8 @@ class MoveForward(BaseModel):
 class MoveRight(BaseModel):
     model_config = ConfigDict(strict=True, extra="ignore")
 
+    bin_code: str
+
 
 @ecs_command(
     "MOVE_LEFT",
@@ -48,3 +52,5 @@ class MoveRight(BaseModel):
 )
 class MoveLeft(BaseModel):
     model_config = ConfigDict(strict=True, extra="ignore")
+
+    bin_code: str

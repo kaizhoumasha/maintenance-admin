@@ -345,7 +345,11 @@ async def accept_scan(roller, ctx: EcsEventContext, payload: ScanCompletedData):
             raise ValueError("production acceptance must return its original record")
         await repo.update(ctx.session, key, row_id, production_record_id=production_id)
     elif point == "SCAN1":
-        command = MoveForward() if valid_return and task_scope else MoveRight()
+        command = (
+            MoveForward(bin_code=payload.bin_code)
+            if valid_return and task_scope
+            else MoveRight(bin_code=payload.bin_code)
+        )
         await create_direction(roller, ctx.session, repo, row, point, ctx.device_code, command)
     elif point == "SCAN3":
         await create_direction(
@@ -355,11 +359,15 @@ async def accept_scan(roller, ctx: EcsEventContext, payload: ScanCompletedData):
             row,
             point,
             ctx.device_code,
-            MoveForward() if valid_return else MoveLeft(),
+            MoveForward(bin_code=payload.bin_code)
+            if valid_return
+            else MoveLeft(bin_code=payload.bin_code),
         )
     else:
         command = (
-            MoveForward() if row["scan3_event_id"] is not None and valid_return else MoveLeft()
+            MoveForward(bin_code=payload.bin_code)
+            if row["scan3_event_id"] is not None and valid_return
+            else MoveLeft(bin_code=payload.bin_code)
         )
         await create_direction(roller, ctx.session, repo, row, point, ctx.device_code, command)
     jobs = await roller.rack_dispatch.jobs(
@@ -413,7 +421,7 @@ async def release_scan2(roller, session, *, arrival_id):
         call_key=f"bin_roller:scan2_release:{arrival_id}",
         device_code=event.envelope["device_code"],
         timeout_ms=30000,
-        command=MoveForward(),
+        command=MoveForward(bin_code=event.envelope["data"]["bin_code"]),
         scope=ScopeRef(roller.context.domain, row["scope_kind"], row["scope_id"]),
     )
     await roller.repository(row["work_line_id"]).update(
