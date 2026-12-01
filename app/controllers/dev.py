@@ -3,7 +3,6 @@
 场景由固定 Transport 平台入口及业务 composition.ENTRY_MODULES 中的 dev 入口显式导入。
 """
 
-from functools import partial
 from typing import Annotated, Union
 
 from fastapi import Body, Depends, FastAPI
@@ -95,17 +94,6 @@ def include_dev_routers(
         app.state.xray_wms_mock = XrayWmsMock(
             settings.XRAY_WMS_MOCK_TARGETS, settings.XRAY_RETURN_RACKS
         )
-    if settings.COARSE_SORTING_WMS_MOCK:
-        from app.businesses.coarse_sorting.contracts import parse_mock_rounds
-        from app.businesses.coarse_sorting.mock_wms import authorize_mock_scan
-        from app.businesses.coarse_sorting.mock_wms import router as coarse_mock_router
-
-        rounds = parse_mock_rounds(settings.COARSE_SORTING_WMS_MOCK)
-        app.state.coarse_sorting_mock_rounds = rounds
-        app.state.ecs_event_authorizer = partial(
-            authorize_mock_scan, {config.workline_code: config for config in rounds.values()}
-        )
-        app.include_router(coarse_mock_router, prefix=prefix)
     from app.businesses.opening_machine.mock_wms import OpeningMachineWmsMock
 
     app.state.opening_machine_wms_mock = OpeningMachineWmsMock("OPEN-LINE-01", "548")

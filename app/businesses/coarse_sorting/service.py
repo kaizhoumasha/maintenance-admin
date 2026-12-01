@@ -2,7 +2,7 @@
 
 import logging
 from collections.abc import Callable, Mapping
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
 
 from pydantic import ValidationError
@@ -19,12 +19,7 @@ from app.integrations.ecs_callback.registry import EcsEventContext
 from app.integrations.ecs_command import CommandOwner
 from app.integrations.ecs_command.contracts import ResultEnvelope
 from app.integrations.wms_request import RequestPayload
-from app.integrations.wms_request.adapter import (
-    COARSE_MOCK_DECISIONS_TARGET,
-    COARSE_MOCK_FACTS_TARGET,
-)
 from app.models import Device, WorkLine
-from app.reliable import ScopeRef
 from app.reliable.lifecycle import EvidencePersistenceError, database_failure_code
 from app.services.workline_service import business_configuration_issue, read_workline
 
@@ -68,7 +63,6 @@ class CoarseSortingService:
     ng_locations: Mapping[str, str] | None = None
     preparation_table: Table | None = None
     rack_dispatch: RackDispatch | None = None
-    mock_rounds: Mapping[str, str] = field(default_factory=dict)
 
     @property
     def direct_put(self) -> bool:
@@ -121,8 +115,6 @@ class CoarseSortingService:
             "reel_diameter": payload.size_inch,
             "reel_thickness": payload.thickness_mm,
         }
-        if round_id := self.mock_rounds.get(line.line_code):
-            scan_payload["mock_round_id"] = round_id
         await ctx.session.execute(
             table.insert().values(
                 id=scan_id,
@@ -228,18 +220,6 @@ class CoarseSortingService:
             and action
             and action["kind"] == "REPORT_COMPLETION"
         )
-        round_id = row["payload"].get("mock_round_id")
-        active_round = self.mock_rounds.get(row["workline_code"])
-        validation = row["validation_response"] or {}
-        if (
-            (
-                round_id != active_round
-                or (not round_id and validation.get("target") == COARSE_MOCK_DECISIONS_TARGET)
-            )
-            and not report_started
-            and not (known_ng and action and action["kind"] == "MOVE_TO_NG")
-        ):
-            return await save("MOCK_ROUND_RECONCILIATION_REQUIRED")
         input_arm = next((d for d in devices if d.id == row["device_id"]), None)
         if known_ng:
             if action and action["kind"] == "MOVE_TO_NG":
@@ -360,8 +340,6 @@ class CoarseSortingService:
                 session,
                 model,
                 operation_id=operation_id,
-                explicit_target=COARSE_MOCK_DECISIONS_TARGET if round_id else None,
-                scope=ScopeRef(OWNER.domain, "TASK", round_id) if round_id else None,
             )
             action_id = await self._insert_action(
                 session,
@@ -391,8 +369,6 @@ class CoarseSortingService:
         )
         if not self._valid_response(result, "DECIDED"):
             return await save(self._request_wait_reason(result, "VALIDATION"))
-        if result.target == COARSE_MOCK_DECISIONS_TARGET and not round_id:
-            return await save("MOCK_ROUND_RECONCILIATION_REQUIRED")
         try:
             decision = ValidateBindDecision.model_validate(result.response_data)
         except ValidationError:
@@ -689,17 +665,7 @@ class CoarseSortingService:
 
     async def _send_request(self, session, row, predecessor, kind, operation, model, **values):
         operation_id = str(uuid7())
-        target = None
-        scope = None
-        validation = row["validation_response"] or {}
-        if validation.get("target") == COARSE_MOCK_DECISIONS_TARGET:
-            target = (
-                COARSE_MOCK_FACTS_TARGET if operation == REPORT else COARSE_MOCK_DECISIONS_TARGET
-            )
-            scope = ScopeRef(OWNER.domain, "TASK", row["payload"]["mock_round_id"])
-        reference = await self.capabilities.wms.send(
-            session, model, operation_id=operation_id, explicit_target=target, scope=scope
-        )
+        reference = await self.capabilities.wms.send(session, model, operation_id=operation_id)
         return await self._insert_action(
             session,
             row,
@@ -795,7 +761,6 @@ class CoarseSortingService:
 
     async def _register_ng(self, session, row, action, line, input_arm, evidence, save, **values):
         scan_facts = dict(row["payload"])
-        scan_facts.pop("mock_round_id", None)
         if (
             not action
             or action["kind"] != "VALIDATE_BIND"
@@ -2432,5 +2397,4 @@ async def read_scan(session, digest: str) -> dict | None:
         }
     }
     view["payload"] = dict(view["payload"])
-    view["payload"].pop("mock_round_id", None)
     return view

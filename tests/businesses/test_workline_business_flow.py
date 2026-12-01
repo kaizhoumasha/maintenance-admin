@@ -200,7 +200,12 @@ else:
         [sys.executable, "-c", script, str(tmp_path), environment, str(invalid)],
         capture_output=True,
         text=True,
-        env={**os.environ, "ENVIRONMENT": environment, "DATABASE_URL": "sqlite+aiosqlite://"},
+        env={
+            **os.environ,
+            "ENVIRONMENT": environment,
+            "DATABASE_URL": "sqlite+aiosqlite://",
+            "RELIABLE_TARGETS": "{}",
+        },
     )
     assert result.returncode == 0, result.stdout + result.stderr
 

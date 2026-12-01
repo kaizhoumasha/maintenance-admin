@@ -127,20 +127,23 @@ from app.businesses import catalog
 from app.integrations.discovery import load_formal_modules, load_local_modules
 from app.integrations.wms_request.operation import lookup, Endpoint
 load_formal_modules()
+from app.businesses.coarse_sorting import composition
+composition.register_requests()
 bindings, annexes = catalog.validate_business_contracts()
 load_local_modules(environment=ENVIRONMENT)
 definition = catalog.get_definition('coarse_sorting')
 required = {role.role_key for role in definition.device_roles if role.required}
 assert required == {'INPUT_ARM','CONVEYOR'}
-assert not any(
-    b.task_type in {'PUT_TO_BIN', 'MOVE_TO_NG'}
-    and 'coarse_sorting' in catalog.contract_consumers(
+coarse_commands = {
+    b.task_type
+    for b in bindings
+    if 'coarse_sorting' in catalog.contract_consumers(
         ('ecs_command', b.task_type, b.device_role)
     )
-    for b in bindings
-)
-assert lookup('inbound.coarse_sorting.storage_allocate@v1') is None
-assert lookup('inbound.coarse_sorting.execution_report@v1') is None
+}
+assert coarse_commands >= {'MOVE_FORWARD', 'PUT_TO_BIN', 'MOVE_TO_NG'}
+assert lookup('inbound.coarse_sorting.storage_allocate@v1') is not None
+assert lookup('inbound.coarse_sorting.execution_report@v1') is not None
 binding = next(b for b in bindings if b.device_role == 'CONVEYOR' and b.task_type == 'MOVE_FORWARD')
 assert (binding.annex_id, binding.annex_version) == ('coarse_sorting.move_forward','2')
 annex = annexes[('coarse_sorting.move_forward','2')]

@@ -516,27 +516,6 @@ async def test_confirmed_put_failure_closes_after_original_report_ack(
     ]
 
 
-async def test_original_failed_put_report_closes_after_mock_round_activation(direct):
-    flow = direct
-    flow.peer.allocate = allocated(flow)
-    row = await reach_allocate(flow)
-    put = await dispatch_put(flow, row)
-    await finish_put(flow, row, put, failed=True)
-    assert await flow.dispatch() == 1
-    report = json.loads(flow.peer.reports[0])
-
-    flow.rebuild()
-    service = replace(flow.service, mock_rounds={flow.workline: "new-round"})
-    assert await service.advance(row["id"]) == "COMPLETED"
-    closed = (await flow.rows())[0]
-    assert (closed["put_result"], closed["report_status"]) == ("FAILED", "COMPLETED")
-    assert not closed["pending"]
-    assert closed["placed_at_ms"] is None
-    assert (await flow.action_rows(row["id"]))[-1]["operation_id"] == report["operation_id"]
-    assert await flow.dispatch() == 0
-    assert len(flow.peer.reports) == 1
-
-
 @pytest.mark.parametrize("data", [{"actual_qty": 1}, {"location": "STATION_OUTPUT1"}])
 async def test_failed_put_keeps_original_pending_without_releasing_target(direct, data):
     flow = direct
@@ -875,8 +854,8 @@ async def test_default_stop_and_retained_original_move_after_migration(direct, s
     row = await reach_move(flow)
     assert await flow.dispatch() == 1
     assert (await flow.result(row)).status_code == 200
-    assert await flow.service.advance(row["id"]) == "AWAITING_ALLOCATION_STAGE"
-    assert await flow.service.scan_pending() == 0
+    assert await flow.service.advance(row["id"]) == "OUTPUT_ARM_CONFIGURATION_REQUIRED"
+    assert await flow.service.scan_pending() == 1
     engine = flow.factory.kw["bind"]
     if engine.dialect.name == "postgresql":
         await replay_coarse_sorting_history(engine)
@@ -921,12 +900,12 @@ async def test_default_stop_and_retained_original_move_after_migration(direct, s
     flow.peer.allocate = allocated(flow)
     flow.rebuild()
     expected = {
-        "complete": "AWAITING_ALLOCATION_RESULT",
+        "complete": "MOVE_RECONCILIATION_REQUIRED",
         "missing_proof": "MOVE_RECONCILIATION_REQUIRED",
-        "source_changed": "ORIGINAL_BINDING_CHANGED",
+        "source_changed": "MOVE_RECONCILIATION_REQUIRED",
     }[scenario]
     assert await flow.service.advance(row["id"]) == expected
-    assert await flow.dispatch() == int(scenario == "complete")
+    assert await flow.dispatch() == 0
     retained = (await flow.rows())[0]
     for key in (
         "id",
@@ -939,14 +918,11 @@ async def test_default_stop_and_retained_original_move_after_migration(direct, s
     ):
         assert retained[key] == row[key]
     if scenario == "complete":
-        assert retained["rack_binding_version"] == configured.version
-        assert await flow.service.advance(row["id"]) == "AWAITING_PUT_RESULT"
+        assert retained["rack_binding_version"] is None
     assert len(flow.peer.commands) == 1
-    assert [json.loads(raw)["operation"] for raw in flow.peer.requests] == (
-        ["inbound.coarse_sorting.validate_bind@v1", ALLOCATE]
-        if scenario == "complete"
-        else ["inbound.coarse_sorting.validate_bind@v1"]
-    )
+    assert [json.loads(raw)["operation"] for raw in flow.peer.requests] == [
+        "inbound.coarse_sorting.validate_bind@v1"
+    ]
 
 
 async def test_full_station_keeps_the_second_same_barcode_on_original_move(direct):

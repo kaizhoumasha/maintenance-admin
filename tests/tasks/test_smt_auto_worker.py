@@ -80,7 +80,19 @@ celery_app.conf.beat_schedule = {key: celery_app.conf.beat_schedule[key]}
         "PYTHONPATH": os.pathsep.join((str(tmp_path), str(Path.cwd()))),
         "ENVIRONMENT": "production",
         "RELIABLE_TARGETS": json.dumps(
-            {"targets": {target.name: {"base_url": target.base_url, "protocol": target.protocol}}}
+            {
+                "targets": {
+                    target.name: {"base_url": target.base_url, "protocol": target.protocol},
+                    f"{line_code}-facts": {
+                        "base_url": target.base_url,
+                        "protocol": "wms-facts",
+                    },
+                    f"{line_code}-transport": {
+                        "base_url": target.base_url,
+                        "protocol": "wms-transport",
+                    },
+                }
+            }
         ),
         "SMT_AUTO_FIRST_PLAN_WAIT_MS": "60000",
         "SMT_AUTO_WORKLINES": json.dumps(
