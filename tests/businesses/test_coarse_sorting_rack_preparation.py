@@ -703,8 +703,8 @@ async def test_default_formal_assembly_cannot_advance_candidate_preparation(rack
     flow = rack
     _, prep = await prepare(flow)
     formal = composition.build_service(flow.service.capabilities)
-    assert await formal.scan_pending() == 0
-    assert await formal.advance_preparation(prep) == "RACK_PREPARATION_STAGE_REQUIRED"
+    assert await formal.scan_pending() == 2
+    assert await formal.advance_preparation(prep) == "ORIGINAL_RACK_CONFIGURATION_CHANGED"
     assert await flow.dispatch() == 0
 
 

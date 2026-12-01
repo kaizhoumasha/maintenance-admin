@@ -13,6 +13,10 @@ os.environ.setdefault("DATABASE_URL", "sqlite+aiosqlite://")
 os.environ.setdefault("JWT_SECRET_KEY", "test-secret-test-secret-test-secret-32")
 os.environ.setdefault("REDIS_URL", "redis://localhost:26379/0")
 os.environ.setdefault("CORS_ORIGINS", "http://localhost:5173")
+os.environ.setdefault(
+    "RELIABLE_TARGETS",
+    '{"targets":{"test-decisions":{"base_url":"http://127.0.0.1:1","protocol":"wms-decisions"},"test-facts":{"base_url":"http://127.0.0.1:1","protocol":"wms-facts"},"test-transport":{"base_url":"http://127.0.0.1:1","protocol":"wms-transport"}}}',
+)
 
 import aiosqlite  # noqa: E402
 import pytest  # noqa: E402

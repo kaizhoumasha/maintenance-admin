@@ -65,7 +65,7 @@ POST 完成一次接收尝试后 HTTP 为 200；原接收器状态在 status_cod
 - 原样重投保留原业务 ID；新事件身份或不同工作线分别受理。重启使用同一数据库后仍可查到原记录；公共收据清理不删除扫码去重和待办。
 - 未注册事件的 ACK 不会自动补业务，查询不重放事件或推进状态。
 
-粗分正式目录只启用扫码、验证和首个 MOVE_FORWARD / Result 消费。直分入箱、NG、补换架和仅退架通过[项目内隔离装配](../superpowers/plans/2026-11-06-coarse-sorting-staged-implementation.md)验证，真实交互及现场验收由联调阶段负责。
+粗分正式目录固定启用粗分完整流程。直分入箱、NG、补换架和仅退架通过[项目内隔离装配](../superpowers/plans/2026-11-06-coarse-sorting-staged-implementation.md)验证，真实交互及现场验收由联调阶段负责。
 
 ### 按设备检索持久历史
 

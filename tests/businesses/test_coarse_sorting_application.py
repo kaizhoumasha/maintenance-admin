@@ -72,14 +72,12 @@ expected = 'app.businesses.coarse_sorting.ecs_event.scan_completed'
 assert handler.registration_source.module == expected
 assert not handler.registration_source.local_only
 """
-    result = run_app(code, ENVIRONMENT=environment)
+    result = run_app(code, ENVIRONMENT=environment, RELIABLE_TARGETS=WMS_TARGETS)
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-@pytest.mark.parametrize(
-    "environment,tail", [("production", False), ("local", False), ("local", True)]
-)
-def test_api_and_worker_start_with_the_same_coarse_contracts(environment, tail, run_app):
+@pytest.mark.parametrize("environment", ["local", "production"])
+def test_api_and_worker_start_with_the_same_coarse_contracts(environment, run_app):
     code = """
 import json
 from app.businesses import catalog
@@ -105,7 +103,6 @@ print(json.dumps({
         result = run_app(
             f"import {module}\n{code}",
             ENVIRONMENT=environment,
-            COARSE_SORTING_TAIL_ENABLED=str(tail).lower(),
             RELIABLE_TARGETS=WMS_TARGETS,
         )
         assert result.returncode == 0, result.stdout + result.stderr
@@ -113,17 +110,17 @@ print(json.dumps({
     assert reports[0] == reports[1]
     command_names = {tuple(command[:2]) for command in reports[0]["commands"]}
     requests = dict(reports[0]["requests"])
-    expected_commands = {("CONVEYOR", "MOVE_FORWARD")}
-    expected_requests = {"inbound.coarse_sorting.validate_bind@v1": "decisions"}
-    if tail:
-        expected_commands.update({("INPUT_ARM", "MOVE_TO_NG"), ("OUTPUT_ARM", "PUT_TO_BIN")})
-        expected_requests.update(
-            {
-                "inbound.coarse_sorting.storage_allocate@v1": "decisions",
-                "inbound.coarse_sorting.execution_report@v1": "facts",
-                "rack.departure_decide@v1": "decisions",
-            }
-        )
+    expected_commands = {
+        ("CONVEYOR", "MOVE_FORWARD"),
+        ("INPUT_ARM", "MOVE_TO_NG"),
+        ("OUTPUT_ARM", "PUT_TO_BIN"),
+    }
+    expected_requests = {
+        "inbound.coarse_sorting.validate_bind@v1": "decisions",
+        "inbound.coarse_sorting.storage_allocate@v1": "decisions",
+        "inbound.coarse_sorting.execution_report@v1": "facts",
+        "rack.departure_decide@v1": "decisions",
+    }
     assert command_names == expected_commands
     assert requests == expected_requests
 
@@ -143,7 +140,6 @@ def test_coarse_integration_cannot_start_without_usable_wms_targets(
         }
     result = run_app(
         f"import {module}",
-        COARSE_SORTING_TAIL_ENABLED="true",
         RELIABLE_TARGETS=json.dumps(config),
     )
     assert result.returncode != 0
@@ -153,21 +149,11 @@ def test_coarse_integration_cannot_start_without_usable_wms_targets(
 def test_worker_rejects_malformed_coarse_locations_at_startup(run_app):
     result = run_app(
         "import app.tasks.celery_app",
-        COARSE_SORTING_TAIL_ENABLED="true",
         COARSE_SORTING_NG_LOCATIONS='{"COARSE":" "}',
         RELIABLE_TARGETS=WMS_TARGETS,
     )
     assert result.returncode != 0
     assert "COARSE_SORTING_NG_LOCATIONS must map workline codes to valid locations" in result.stderr
-
-
-def test_coarse_tail_cannot_be_enabled_in_production():
-    from pydantic import ValidationError
-
-    from app.core.config import Settings
-
-    with pytest.raises(ValidationError, match="available only in the local integration mode"):
-        Settings(ENVIRONMENT="production", COARSE_SORTING_TAIL_ENABLED=True)
 
 
 @pytest.fixture

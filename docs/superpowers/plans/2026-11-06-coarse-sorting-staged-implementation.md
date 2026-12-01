@@ -103,7 +103,7 @@ Ruff、格式及差异检查通过。仅退架已有并发、原接纳、迟到�
 
 ### WES 联调装配
 
-在既有 `enterprise-backend-int` 保持 `ENVIRONMENT=local`，显式配置 `COARSE_SORTING_TAIL_ENABLED=true`。API、worker 和 Beat 从同一份站点配置加载联调合同，与其他业务子包共用本项目数据库、Redis、Sender、提交后唤醒和 `scan_pending`。粗分新增分配、完成报告、共享离场求值，以及 `PUT_TO_BIN` 和 `MOVE_TO_NG`。开关默认关闭，`production` 拒绝启用，正式目录继续只装配原首段。
+在既有 `enterprise-backend-int` 保持 `ENVIRONMENT=local`，历史版本曾显式配置尾段开关，当前正式目录固定启用完整流程。API、worker 和 Beat 从同一份站点配置加载联调合同，与其他业务子包共用本项目数据库、Redis、Sender、提交后唤醒和 `scan_pending`。粗分新增分配、完成报告、共享离场求值，以及 `PUT_TO_BIN` 和 `MOVE_TO_NG`。当前已移除该开关，正式目录固定装配完整流程。
 
 - 升级前核对本项目队列中没有旧候选箱格合同的消息。旧候选库、队列和旧 WES 继续使用各自原环境，首段待办留在本项目原库并按原身份继续。
 - `RELIABLE_TARGETS` 分别配置唯一一个 `wms-decisions`、`wms-facts` 和 `wms-transport` 静态目标。缺少、重复或使用快照地址模式时，API 和 worker 拒绝启动。ECS 地址沿用设备路由。模拟回归使用临时数据及模拟对端，现场联调沿用站点配置。
@@ -113,9 +113,9 @@ Ruff、格式及差异检查通过。仅退架已有并发、原接纳、迟到�
 
 ### WMS 未就绪时的实机联调
 
-在共享联调站点按 [配置样例](../../../deploy/coarse-sorting-wms-mock.example.env) 增加两个专用目标和 `COARSE_SORTING_WMS_MOCK`。单线可继续使用原 JSON 对象，同时启用 RS01 和 RS02 时使用 JSON 数组，每条线一个对象，`round_id` 各自唯一。把可信代理实际转交的 ECS 扫码来源 IP 填入各线的 `ecs_source_ips`，代理须覆盖客户端提交的转发地址，应用端口只对可信代理和服务网络开放。各线只受理来自本线配置地址的新增实机扫码，扫码入库时固定所属轮次。已有待办不会被归入新轮次。逐线核对 `OUTPUT_RACK`、`PUT_COMPLETION`、`NG_COMPLETION`（结果位置也可沿用环境变量映射），现场人工摆放并核对架、箱、格、箱型和当前高度。每条线每次只投一盘。
+历史版本曾使用本地 Mock 配置，当前正式联调直接使用 WMS target。单线可继续使用原 JSON 对象，同时启用 RS01 和 RS02 时使用 JSON 数组，每条线一个对象，`round_id` 各自唯一。把可信代理实际转交的 ECS 扫码来源 IP 填入各线的 `ecs_source_ips`，代理须覆盖客户端提交的转发地址，应用端口只对可信代理和服务网络开放。各线只受理来自本线配置地址的新增实机扫码，扫码入库时固定所属轮次。已有待办不会被归入新轮次。逐线核对 `OUTPUT_RACK`、`PUT_COMPLETION`、`NG_COMPLETION`（结果位置也可沿用环境变量映射），现场人工摆放并核对架、箱、格、箱型和当前高度。每条线每次只投一盘。
 
-- 启用前从加载了站点配置的联调应用容器执行 `python -m app.businesses.coarse_sorting.mock_storage`。首次显式创建 Mock 表，重复执行保留原记录。正式 Alembic 迁移保留已部署候选版的版本标记，联调状态由独立元数据管理。
+- 该 Mock 初始化步骤属于历史版本，当前流程不再使用。首次显式创建 Mock 表，重复执行保留原记录。正式 Alembic 迁移保留已部署候选版的版本标记，联调状态由独立元数据管理。
 - 正常盘先做真实输送，收到原执行结果后由 Mock 分配实物箱格，再由真实出料臂放入该格。核对实物入格、原结果、完成报告回执及 WES 的 `COMPLETED`。
 - NG 盘核对实物到达 NG 位、原执行结果及 WES 的 `NG_COMPLETED`。固定模式分别登记正常盘与 NG 盘的完整实物条码，同一轮各授权一次。可用 `additional_normal_barcodes` 添加共用一次正常放行及同一箱格的备选码，其他条码停在验证环节。
 - 原请求重试重放原决定，原完成报告重试返回 `DUPLICATE`。料格的预留和已入箱记录在本轮内持久保留，API 重启后仍可续用。
