@@ -83,6 +83,22 @@ INITIAL_MENUS = [
         "permission": "asset:workline:read",
     },
     {
+        "name": "Runtime",
+        "path": "/runtime",
+        "component": "Layout",
+        "title": "运行监控",
+        "sort": 30,
+    },
+    {
+        "name": "RuntimeSmtManual",
+        "parent": "Runtime",
+        "path": "smt-manual",
+        "component": "runtime/smt-manual/index",
+        "title": "人工作业",
+        "sort": 10,
+        "permission": "asset:workline:read",
+    },
+    {
         "name": _SYSTEM,
         "path": "/system",
         "component": "Layout",

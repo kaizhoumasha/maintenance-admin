@@ -102,7 +102,12 @@ class SmtManualTaskFlow:
         await session.execute(
             task_table.update()
             .where(task_table.c.task_id == request.task_id)
-            .values(status="CANCELLED", cancel_reason=request.reason, pending=True)
+            .values(
+                status="CANCELLED",
+                cancel_reason=request.reason,
+                closed_at_ms=unix_ms(),
+                pending=True,
+            )
         )
         return {"task_id": request.task_id, "status": "CANCELLED", "idempotent": False}
 
@@ -397,7 +402,9 @@ class SmtManualTaskFlow:
         if payload.cancel_scope == "TASK":
             if task["status"] not in {"QUEUED", "PREPARING"} or task["plan_revision"] != 0:
                 return Conflict({"reason_code": "STATE_CONFLICT"})
-            await self.repository.save_task(ctx.session, payload.task_id, status="CANCELLED")
+            await self.repository.save_task(
+                ctx.session, payload.task_id, status="CANCELLED", closed_at_ms=ctx.timestamp
+            )
             await self.repository.stop_bin_scheduling(ctx.session, payload.task_id)
             await self.roller.close_scope(
                 ctx.session,
@@ -823,7 +830,9 @@ class SmtManualTaskFlow:
                 )
             )
             if state == "COMPLETED":
-                await self.repository.save_task(session, task_id, status="COMPLETED")
+                await self.repository.save_task(
+                    session, task_id, status="COMPLETED", closed_at_ms=now_ms
+                )
                 await self.repository.stop_bin_scheduling(session, task_id)
                 await self.roller.close_scope(
                     session,

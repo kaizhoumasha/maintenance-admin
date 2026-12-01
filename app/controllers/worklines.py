@@ -65,6 +65,7 @@ async def get_smt_manual_snapshot(
     workline_id: DatabaseId,
     sections: Annotated[str | None, Query()] = None,
 ):
+    """管理员只读查看 SMT 人工作业运行快照。"""
     async with request.app.state.integration_history_session_factory() as session:
         async with session.begin():
             if session.get_bind().dialect.name == "postgresql":

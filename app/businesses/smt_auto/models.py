@@ -351,8 +351,12 @@ class AutoInboundDecisionRound(Base):
     purpose: Mapped[str] = mapped_column(String(30))
     bin_work_id: Mapped[int | None] = mapped_column(ForeignKey("smt_auto_bin_work.id"))
     source_preparation_action_id: Mapped[str | None] = mapped_column(String(100))
-    plate_id: Mapped[int | None] = mapped_column(ForeignKey("smt_auto_inbound_plate.id"))
-    trigger_plate_id: Mapped[int | None] = mapped_column(ForeignKey("smt_auto_inbound_plate.id"))
+    plate_id: Mapped[int | None] = mapped_column(
+        ForeignKey("smt_auto_inbound_plate.id", use_alter=True)
+    )
+    trigger_plate_id: Mapped[int | None] = mapped_column(
+        ForeignKey("smt_auto_inbound_plate.id", use_alter=True)
+    )
     stage_key: Mapped[str] = mapped_column(String(200))
     round_no: Mapped[int]
     previous_round_id: Mapped[int | None] = mapped_column(unique=True)
@@ -492,8 +496,12 @@ class AutoOutboundDecisionRound(Base):
     purpose: Mapped[str] = mapped_column(String(30))
     bin_work_id: Mapped[int | None] = mapped_column(ForeignKey("smt_auto_bin_work.id"))
     source_preparation_action_id: Mapped[str | None] = mapped_column(String(100))
-    plate_id: Mapped[int | None] = mapped_column(ForeignKey("smt_auto_outbound_plate.id"))
-    trigger_plate_id: Mapped[int | None] = mapped_column(ForeignKey("smt_auto_outbound_plate.id"))
+    plate_id: Mapped[int | None] = mapped_column(
+        ForeignKey("smt_auto_outbound_plate.id", use_alter=True)
+    )
+    trigger_plate_id: Mapped[int | None] = mapped_column(
+        ForeignKey("smt_auto_outbound_plate.id", use_alter=True)
+    )
     stage_key: Mapped[str] = mapped_column(String(200))
     round_no: Mapped[int]
     normal_continuation: Mapped[bool] = mapped_column(

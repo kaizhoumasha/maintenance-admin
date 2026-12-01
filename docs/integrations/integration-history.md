@@ -45,6 +45,8 @@ dc run --rm --no-deps migrate alembic -x fence_legacy_writes=true upgrade head
 
 已处于 `http_exchange_query_views` 的环境也在停写窗口执行上述升级命令。迁移把已有 HTTP 记录的 `OUTBOUND` 映射为 `WES`、`INBOUND` 映射为 `PEER`，保留原编号和正文。旧三表已删除的环境继续使用 `INTEGRATION_RUNTIME_AUTHORITY=true`。
 
+Compose 会将 `INTEGRATION_RUNTIME_AUTHORITY` 转发给 migrate、API、worker 和 beat，默认值为 `false`。只有完成统一历史迁移和围栏验收后，才在共享 `.env` 中设置为 `true`，不能只修改单个服务或仅重启容器。
+
 数据库保留会话撤销记录时，迁移会拒绝降级，以免已停用的令牌重新生效。旧镜像回退按[旧镜像恢复流程](../deploy.md#使用旧镜像回退禁止现场重建)核对备份、对应镜像和恢复点之后的写入。
 
 API 和 worker 启动时校验数据库迁移版本与安装包一致。升级到当前版本时，HTTP 后台投影只处理尚未生成诊断或证据版本有更新的发送记录；已有正确版本的诊断不会重建。新发送记录的对端地址取实际发往的地址，历史记录保留原值。

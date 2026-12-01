@@ -8,14 +8,23 @@ from app.businesses._components.rack_dispatch.models import RackAction, RackJob
 from app.businesses._components.sorting_task.models import SortingTaskRecord
 from app.businesses.smt_manual.models import ManualBin
 from app.core.errors import AppError, ErrorCode
-from app.models import Device, IntegrationExchange, TransportTask, WorkLine
-from app.models.integration_history import IntegrationRecord
+from app.models import (
+    CallbackReceipt,
+    Device,
+    EcsHttpExchange,
+    TransportHttpExchange,
+    TransportTask,
+    WmsHttpExchange,
+    WorkLine,
+)
 from app.models.workline_position import WorkLinePosition
 from app.schemas.smt_manual import SmtManualPosition, SmtManualRackAction, SmtManualRackRow
 
 SECTIONS = frozenset(("task", "positions", "scans", "inlet", "outlet", "racks"))
 RACK_POINTS = ("FIVE_RACK", "TRANSFER_RACK", "RETURN_RACK")
 MAX_OPEN_TASKS = 1001
+MAX_HISTORY_BINS = 10
+MAX_CURRENT_RETURN_MEMBERS = 4
 
 
 def parse_sections(value: str | None) -> set[str] | None:
@@ -92,6 +101,31 @@ async def _task(session, workline_id: int):
         count_capped,
     )
     return payload, selected.task_id if selected else None, bool(open_count), revision
+
+
+async def _recent_task(session, workline_id: int):
+    task = await session.scalar(
+        select(SortingTaskRecord)
+        .where(
+            SortingTaskRecord.work_line_id == workline_id,
+            SortingTaskRecord.status.in_(("COMPLETED", "CANCELLED")),
+        )
+        .order_by(
+            SortingTaskRecord.closed_at_ms.desc().nullslast(),
+            SortingTaskRecord.task_id.desc(),
+        )
+        .limit(1)
+    )
+    if task is None:
+        return None
+    return {
+        "task_id": task.task_id,
+        "business_type": task.business_type,
+        "status": task.status,
+        "issued_timestamp": task.issued_timestamp,
+        "closed_at_ms": task.closed_at_ms,
+        "cancel_reason": task.cancel_reason,
+    }
 
 
 async def _positions(session, line, positions, *, include_racks: bool):
@@ -224,14 +258,33 @@ async def _racks(session, line):
             receipt.receipt_id: receipt
             for receipt in (
                 await session.scalars(
-                    select(IntegrationExchange).where(
-                        IntegrationExchange.role == "RECEIPT",
-                        IntegrationExchange.receipt_id.in_(receipt_ids),
+                    select(CallbackReceipt).where(
+                        CallbackReceipt.receipt_id.in_(receipt_ids),
                     )
                 )
             ).all()
         }
         if receipt_ids
+        else {}
+    )
+    callback_exchanges = (
+        {
+            exchange.transport_task_id: exchange
+            for exchange in (
+                await session.scalars(
+                    select(TransportHttpExchange)
+                    .where(
+                        TransportHttpExchange.transport_task_id.in_(task_ids),
+                        TransportHttpExchange.interaction_kind == "RESULT_CALLBACK",
+                    )
+                    .order_by(
+                        TransportHttpExchange.transport_task_id,
+                        TransportHttpExchange.started_at,
+                    )
+                )
+            ).all()
+        }
+        if task_ids
         else {}
     )
     result = _empty_racks()
@@ -248,15 +301,34 @@ async def _racks(session, line):
                 dispatch = "uncertain"
             task = transport_tasks.get(action.transport_task_id)
             receipt = receipts.get(task.applied_result_receipt_id) if task else None
+            callback_exchange = callback_exchanges.get(action.transport_task_id)
+            outcome_status = (action.outcome or {}).get("status")
+            if outcome_status in ("FAILED", "CANCELLED"):
+                dispatch = "failed"
+            elif action.phase == "REVIEW" and action.outcome is None:
+                dispatch = "uncertain"
             arrived = receipt is not None
+            callback = (
+                _exchange_body(callback_exchange, "request")
+                if callback_exchange is not None
+                else None
+            ) or action.outcome
             mapped[action.kind.lower()] = SmtManualRackAction(
                 dispatch=dispatch,
-                arrival=("arrived" if arrived else "waiting") if dispatch == "accepted" else "none",
+                arrival=(
+                    "arrived"
+                    if receipt is not None and receipt.resp_timestamp is not None
+                    else "time_unavailable"
+                    if arrived
+                    else "waiting"
+                )
+                if dispatch == "accepted"
+                else "none",
                 dispatched_at_ms=action.accepted_at_ms,
                 arrived_at_ms=receipt.resp_timestamp if receipt else None,
                 request=action.request,
-                callback=action.outcome,
-                failure=action.outcome if dispatch == "failed" else None,
+                callback=callback,
+                failure=callback if dispatch == "failed" else None,
             )
         result[point].append(
             SmtManualRackRow(
@@ -265,6 +337,8 @@ async def _racks(session, line):
                 enter=mapped.get("enter", SmtManualRackAction()),
                 rotate=mapped.get("rotate"),
                 depart=mapped.get("depart", SmtManualRackAction()),
+                actual_position=job.actual_position,
+                actual_face=job.actual_face,
             )
         )
     revision = _revision(len(jobs), *(job.facts_revision for job in jobs[:10]))
@@ -303,7 +377,7 @@ async def _outlet(session, workline_id: int):
                     BinReturn.closed_at.is_(None),
                 )
                 .order_by(BinReturn.first_scan4_received_at.desc().nullslast())
-                .limit(10)
+                .limit(MAX_HISTORY_BINS)
             )
         ).all()
     )
@@ -323,19 +397,57 @@ async def _outlet(session, workline_id: int):
     )
     if face:
         exchange = await session.scalar(
-            select(IntegrationExchange).where(
-                IntegrationExchange.operation_id == face.return_operation_id,
-                IntegrationExchange.owner_domain == "smt_manual",
+            select(WmsHttpExchange).where(
+                WmsHttpExchange.operation_id == face.return_operation_id,
             )
         )
         if exchange:
-            response = None
-            if exchange.current_response_record_id:
-                record = await session.get(IntegrationRecord, exchange.current_response_record_id)
-                response = _json_body(record.raw_body) if record else None
+            request = _exchange_body(exchange, "request") or {}
+            response = _exchange_body(exchange, "response")
+            response_data = response.get("data", response) if isinstance(response, dict) else {}
+            request_data = request.get("data", request) if isinstance(request, dict) else {}
+            moves = response_data.get("moves", []) if isinstance(response_data, dict) else []
+            candidates = (
+                request_data.get("return_candidates", []) if isinstance(request_data, dict) else []
+            )
+            candidate_by_bin = {
+                item.get("bin_code"): item for item in candidates if isinstance(item, dict)
+            }
+            move_by_bin = {item.get("bin_code"): item for item in moves if isinstance(item, dict)}
+            current_rows = list(
+                (
+                    await session.scalars(
+                        select(BinReturn)
+                        .where(
+                            BinReturn.owner_domain == "smt_manual",
+                            BinReturn.work_line_id == workline_id,
+                            BinReturn.selected_face_work_id == face.id,
+                            BinReturn.selected_step_id == face.step_id,
+                            BinReturn.closed_at.is_(None),
+                        )
+                        .order_by(BinReturn.id)
+                        .limit(MAX_CURRENT_RETURN_MEMBERS)
+                    )
+                ).all()
+            )
+            members = []
+            for row in current_rows:
+                candidate = candidate_by_bin.get(row.bin_code, {})
+                move = move_by_bin.get(row.bin_code, {})
+                members.append(
+                    {
+                        "sequence_no": candidate.get("sequence_no") or move.get("sequence_no"),
+                        "bin_code": row.bin_code,
+                        "return_state": row.return_state,
+                        "target": move.get("target"),
+                    }
+                )
             return_batch = {
-                "request": _json_body(exchange.input_raw) or {},
+                "request": request,
                 "response": response,
+                "members": members,
+                "history_limit": MAX_HISTORY_BINS,
+                "current_batch_limit": MAX_CURRENT_RETURN_MEMBERS,
             }
     return {
         "bins": [
@@ -370,6 +482,13 @@ def _json_body(raw: bytes | None):
     return body if isinstance(body, dict) else None
 
 
+def _exchange_body(exchange, side: str):
+    payload = getattr(exchange, f"{side}_payload", None)
+    if isinstance(payload, dict):
+        return payload
+    return _json_body(getattr(exchange, f"{side}_wire", None))
+
+
 async def _scans(session, line, workline_id: int):
     devices = list(
         (await session.scalars(select(Device).where(Device.work_line_id == workline_id))).all()
@@ -380,45 +499,26 @@ async def _scans(session, line, workline_id: int):
     exchanges = list(
         (
             await session.scalars(
-                select(IntegrationExchange)
+                select(EcsHttpExchange)
                 .where(
-                    IntegrationExchange.owner_domain == "smt_manual",
-                    IntegrationExchange.device_code.in_(codes),
-                    IntegrationExchange.interaction_kind.in_(("COMMAND", "EVENT")),
+                    EcsHttpExchange.device_code.in_(codes),
+                    EcsHttpExchange.interaction_kind.in_(("COMMAND", "EVENT", "RESULT")),
                 )
-                .order_by(IntegrationExchange.created_at.desc(), IntegrationExchange.id.desc())
+                .order_by(EcsHttpExchange.started_at.desc(), EcsHttpExchange.id.desc())
                 .limit(max(1, len(codes)) * 20)
             )
         ).all()
     )
-    response_ids = {
-        exchange.current_response_record_id
-        for exchange in exchanges
-        if exchange.current_response_record_id
-    }
-    records = (
-        {
-            record.id: record
-            for record in (
-                await session.scalars(
-                    select(IntegrationRecord).where(IntegrationRecord.id.in_(response_ids))
-                )
-            ).all()
-        }
-        if response_ids
-        else {}
-    )
     grouped = {code: [] for code in codes}
     for exchange in exchanges:
-        body = _json_body(exchange.input_raw) or exchange.event_envelope
+        body = _exchange_body(exchange, "request")
         kind = exchange.interaction_kind
-        at_ms = int(exchange.created_at.timestamp() * 1000) if exchange.created_at else None
-        if exchange.current_response_record_id:
-            record = records.get(exchange.current_response_record_id)
-            if record and record.raw_body:
-                body = _json_body(record.raw_body) or body
-                kind = "RESULT"
-                at_ms = int(record.occurred_at.timestamp() * 1000) if record.occurred_at else at_ms
+        at = exchange.started_at
+        if kind in ("EVENT", "RESULT"):
+            body = _exchange_body(exchange, "response") or body
+        if kind == "RESULT" and exchange.response_observed_at:
+            at = exchange.response_observed_at
+        at_ms = int(at.timestamp() * 1000) if at else None
         if body is not None and exchange.device_code in grouped:
             grouped[exchange.device_code].append(
                 {"kind": kind, "at_ms": at_ms, "body": body, "command_code": exchange.command_code}
@@ -446,11 +546,18 @@ async def read_snapshot(session, workline_id: int, sections: set[str] | None):
     selected = sections or set(SECTIONS)
     line, position_rows = await _context(session, workline_id)
     task = task_id = task_open = task_revision = None
+    recent_task = None
     positions = scans = inlet = outlet = racks = None
     revisions = {}
     if "task" in selected or "racks" in selected:
         task, task_id, task_open, task_revision = await _task(session, workline_id)
-        revisions["task"] = task_revision
+        recent_task = await _recent_task(session, workline_id)
+        revisions["task"] = _revision(
+            task_revision,
+            recent_task["task_id"] if recent_task else "none",
+            recent_task["status"] if recent_task else "none",
+            recent_task["closed_at_ms"] if recent_task else None,
+        )
     if "positions" in selected or "racks" in selected:
         positions, position_revision = await _positions(
             session, line, position_rows, include_racks="racks" in selected
@@ -502,7 +609,8 @@ async def read_snapshot(session, workline_id: int, sections: set[str] | None):
         "is_enabled": line.is_enabled,
         "outstanding": outstanding,
         "task": task,
-        "positions": [item.model_dump() for item in positions] if positions else None,
+        "recent_task": recent_task,
+        "positions": [item.model_dump() for item in positions] if positions is not None else None,
         "scans": scans,
         "inlet": inlet,
         "outlet": outlet,

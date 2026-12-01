@@ -58,42 +58,31 @@ class _HistorySession:
                         device_code=self.fixture["command"]["device_code"],
                         interaction_kind=self.fixture["command"]["interaction_kind"],
                         command_code=self.fixture["command"]["command_code"],
-                        created_at=created(self.fixture["command"]["created_at_ms"]),
-                        input_raw=json.dumps(self.fixture["command"]["input"]).encode(),
-                        current_response_record_id=None,
-                        id="command",
+                        started_at=created(self.fixture["command"]["created_at_ms"]),
+                        response_observed_at=None,
+                        request_payload=self.fixture["command"]["input"],
+                        response_payload=None,
                     ),
                     SimpleNamespace(
                         device_code=self.fixture["event"]["device_code"],
                         interaction_kind=self.fixture["event"]["interaction_kind"],
                         command_code=None,
-                        created_at=created(self.fixture["event"]["created_at_ms"]),
-                        input_raw=None,
-                        event_envelope=self.fixture["event"]["event"],
-                        current_response_record_id=None,
-                        id="event",
+                        started_at=created(self.fixture["event"]["created_at_ms"]),
+                        response_observed_at=None,
+                        request_payload=None,
+                        response_payload=self.fixture["event"]["event"],
                     ),
                     SimpleNamespace(
                         device_code=self.fixture["result"]["device_code"],
-                        interaction_kind=self.fixture["result"]["interaction_kind"],
+                        interaction_kind="RESULT",
                         command_code=self.fixture["result"]["command_code"],
-                        created_at=created(self.fixture["result"]["created_at_ms"]),
-                        input_raw=None,
-                        event_envelope=None,
-                        current_response_record_id="result",
-                        id="result-exchange",
+                        started_at=created(self.fixture["result"]["created_at_ms"]),
+                        response_observed_at=created(4000),
+                        request_payload=None,
+                        response_payload=self.fixture["result"]["response"],
                     ),
                 ]
             )
-        return _ScalarResult(
-            [
-                SimpleNamespace(
-                    id="result",
-                    raw_body=json.dumps(self.fixture["result"]["response"]).encode(),
-                    occurred_at=datetime.fromtimestamp(3, UTC),
-                )
-            ]
-        )
 
 
 class _TaskSession:
@@ -175,6 +164,61 @@ async def test_scan_history_fixture_keeps_command_event_result_order():
 
     assert [item["kind"] for item in scans[0]["interactions"]] == ["RESULT", "EVENT", "COMMAND"]
     assert scans[0]["interactions"][0]["body"] == fixture["result"]["response"]
+
+
+@pytest.mark.asyncio
+async def test_scan_history_reads_active_ecs_http_projection():
+    class Session:
+        def __init__(self):
+            self.calls = 0
+
+        async def scalars(self, statement):
+            self.calls += 1
+            if self.calls == 1:
+                return _ScalarResult([SimpleNamespace(id=7, device_code="SCAN-1")])
+            return _ScalarResult(
+                [
+                    SimpleNamespace(
+                        device_code="SCAN-1",
+                        interaction_kind="COMMAND",
+                        command_code="CMD-1",
+                        started_at=datetime.fromtimestamp(1, UTC),
+                        response_observed_at=None,
+                        request_payload={"device_code": "SCAN-1"},
+                        response_payload=None,
+                    ),
+                    SimpleNamespace(
+                        device_code="SCAN-1",
+                        interaction_kind="EVENT",
+                        command_code=None,
+                        started_at=datetime.fromtimestamp(2, UTC),
+                        response_observed_at=None,
+                        request_payload=None,
+                        response_payload={"event_type": "SCAN_COMPLETED"},
+                    ),
+                    SimpleNamespace(
+                        device_code="SCAN-1",
+                        interaction_kind="RESULT",
+                        command_code="CMD-1",
+                        started_at=datetime.fromtimestamp(3, UTC),
+                        response_observed_at=datetime.fromtimestamp(4, UTC),
+                        request_payload=None,
+                        response_payload={"result": "SUCCESS"},
+                    ),
+                ]
+            )
+
+    session = Session()
+    line = SimpleNamespace(device_bindings={"SCAN1": "SCAN-1"}, position_bindings={})
+
+    scans, _ = await _scans(session, line, 3)
+
+    assert [item["kind"] for item in scans[0]["interactions"]] == [
+        "RESULT",
+        "EVENT",
+        "COMMAND",
+    ]
+    assert scans[0]["interactions"][0]["body"] == {"result": "SUCCESS"}
 
 
 # Value: protects=stable empty rack buckets;
