@@ -10,7 +10,7 @@ from app.businesses._components.bin_roller.completion import supply_bypass_evide
 from app.businesses._components.bin_roller.ports import SourceFaceRef, SupplyChange
 from app.businesses._components.bin_roller.service import BinRoller
 from app.businesses._components.sorting_task.contracts import CompletionDecision
-from app.businesses._components.sorting_task.ports import TaskOwnerRef
+from app.businesses._components.sorting_task.ports import ForceCloseRequest, TaskOwnerRef
 from app.businesses._components.sorting_task.queue import insert_issued, prepare_next, queue_changes
 from app.businesses._components.sorting_task.request.sorting_task_completion_confirm_v1 import (
     CompletionConfirm,
@@ -43,6 +43,69 @@ from .repository import TaskRepository
 
 
 class SmtManualTaskFlow:
+    async def force_close_task(self, session, request: ForceCloseRequest):
+        task_table = self.repository.tables["task"]
+        result = await session.execute(
+            select(task_table).where(task_table.c.task_id == request.task_id).with_for_update()
+        )
+        task = result.mappings().one_or_none()
+        if task is None:
+            raise ValueError("task not found")
+        if task["status"] == "COMPLETED":
+            raise ValueError("completed task cannot be force closed")
+        if task["status"] == "CANCELLED":
+            return {"task_id": request.task_id, "status": "CANCELLED", "idempotent": True}
+        requests = self.repository.tables["request"]
+        existing = await session.scalar(
+            select(requests.c.operation_id)
+            .where(
+                requests.c.kind == "COMPLETION_CONFIRM",
+                requests.c.task_id == request.task_id,
+                requests.c.state.in_(("REQUESTED", "WAITING")),
+            )
+            .order_by(requests.c.operation_id.desc())
+        )
+        if existing is None:
+            operation_id = str(uuid7())
+            payload = CompletionConfirm(
+                task_id=request.task_id,
+                last_applied_plan_revision=task["plan_revision"],
+            )
+            message = await self.capabilities.wms.send(
+                session,
+                payload,
+                operation_id=operation_id,
+                scope=ScopeRef(self.roller.context.domain, "TASK", request.task_id),
+            )
+            await session.execute(
+                requests.insert().values(
+                    kind="COMPLETION_CONFIRM",
+                    operation="sorting.task.completion_confirm@v1",
+                    operation_id=operation_id,
+                    task_id=request.task_id,
+                    work_line_id=task["work_line_id"],
+                    message_id=message.message_id,
+                    request_snapshot=payload.model_dump(mode="json"),
+                    plan_revision=task["plan_revision"],
+                    basis={},
+                    state="REQUESTED",
+                )
+            )
+            await session.execute(
+                task_table.update()
+                .where(task_table.c.task_id == request.task_id)
+                .values(
+                    confirmation_operation_id=operation_id,
+                    confirmation_message_id=message.message_id,
+                )
+            )
+        await session.execute(
+            task_table.update()
+            .where(task_table.c.task_id == request.task_id)
+            .values(status="CANCELLED", cancel_reason=request.reason, pending=True)
+        )
+        return {"task_id": request.task_id, "status": "CANCELLED", "idempotent": False}
+
     def __init__(
         self,
         capabilities: Capabilities,
