@@ -23,9 +23,15 @@
 
 ## SMT 手工工作线只读快照
 
-管理员可通过 `GET /api/v1/work-lines/{workline_id}/smt-manual` 查看指定 SMT 手工工作线的只读运行快照。接口要求登录并具备工作线读取权限，工作线必须属于 `smt_manual` 业务。
+管理员可通过 `GET /api/v1/work-lines/{workline_id}/smt-manual` 查看指定 SMT 手工工作线的只读运行快照。接口要求管理员身份及 `asset:workline:read` 权限，工作线必须属于 `smt_manual` 业务。`scripts.seed_admin` 会写入 `Runtime → 人工作业` 菜单，使用同一权限。
 
-可选的 `sections` 查询参数用于部分刷新，值为逗号分隔的 `task`、`positions`、`scans`、`inlet`、`outlet`、`racks`。省略参数时返回全部区域，空值或未知区域返回参数校验错误。响应区域按同一 PostgreSQL `REPEATABLE READ`、只读事务读取，任务和货架动作查询使用有界分页。
+可选的 `sections` 查询参数用于部分刷新，值为逗号分隔的 `task`、`positions`、`scans`、`inlet`、`outlet`、`racks`。省略参数时返回全部区域，空值或未知区域返回参数校验错误。响应区域按同一 PostgreSQL `REPEATABLE READ`、只读事务读取，任务和货架动作查询使用有界分页。完整快照的空区域固定返回空数组或空对象，部分刷新未请求的区域返回 `null`。
+
+`task` 区域同时返回当前任务和最近结束任务 `recent_task`。最近结束任务只包含 `COMPLETED`、`CANCELLED`，并返回 `closed_at_ms` 与取消原因。该终态身份和时间参与 `snapshot_revision.task`。
+
+`scans` 只返回 `COMMAND`、`EVENT`、`RESULT` 交互。货架动作的 `dispatch` 支持 `failed`、`uncertain`，已到但回执时间缺失时 `arrival` 为 `time_unavailable`。货架行还返回 `actual_position` 与 `actual_face`，`callback`/`failure` 优先使用完整 Transport 回调正文，并在正文不可用时回退到持久动作结果。
+
+`outlet.return_batch` 返回当前批次成员的顺序、箱号、状态和目标槽位，并显式回显 `history_limit=10` 与 `current_batch_limit=4`。出口 `bins` 是最多 10 条回流历史，当前批次成员最多 4 箱。
 
 ```text
 GET /api/v1/work-lines/17/smt-manual?sections=task,positions,racks

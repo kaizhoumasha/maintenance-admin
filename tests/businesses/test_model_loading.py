@@ -1,8 +1,10 @@
 import os
 import subprocess
 import sys
+import warnings
 
 import pytest
+import sqlalchemy as sa
 
 from app.businesses import catalog
 from tests.helpers import business_composition
@@ -135,3 +137,13 @@ def test_formal_hosts_load_shared_dispatch_models():
             "bin_roller_rack_action",
         }
     )
+
+
+def test_smt_auto_metadata_has_no_foreign_key_sort_cycle():
+    from app.models.base import Base
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", sa.exc.SAWarning)
+        list(Base.metadata.sorted_tables)
+
+    assert not any("Cannot correctly sort tables" in str(item.message) for item in caught)

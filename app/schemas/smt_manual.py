@@ -14,6 +14,15 @@ class SmtManualTask(BaseModel):
     other_open_count_capped: bool = False
 
 
+class SmtManualRecentTask(BaseModel):
+    task_id: str
+    business_type: Literal["inbound", "outbound"]
+    status: Literal["COMPLETED", "CANCELLED"]
+    issued_timestamp: int
+    closed_at_ms: int | None
+    cancel_reason: str | None
+
+
 class SmtManualPosition(BaseModel):
     code: str
     object: Literal["bin", "rack"]
@@ -45,6 +54,8 @@ class SmtManualRackRow(BaseModel):
     enter: SmtManualRackAction
     rotate: SmtManualRackAction | None
     depart: SmtManualRackAction
+    actual_position: dict | None = None
+    actual_face: str | None = None
 
 
 class SmtManualSnapshot(BaseModel):
@@ -56,6 +67,7 @@ class SmtManualSnapshot(BaseModel):
     is_enabled: bool
     outstanding: bool | None
     task: SmtManualTask | None
+    recent_task: SmtManualRecentTask | None
     positions: list[SmtManualPosition] | None
     scans: list[SmtManualScan] | None
     inlet: dict | None

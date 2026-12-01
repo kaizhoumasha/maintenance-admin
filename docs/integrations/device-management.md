@@ -6,7 +6,7 @@
 
 部署时按既有流程执行 `uv run alembic upgrade head`，增加三张配置表：`work_lines`、`devices`、`device_routes`，不建状态观测表。基础表revision为`11e090516bf1`；本轮按用户确认的未入库、未发布前提直接精简该迁移，删除观测表DDL，不新增先建后删的revision；后续`c31f20261027`给工作线增加device_bindings/position_bindings，已有线默认为空对象；存在非空绑定时拒绝删除绑定字段的降级。已有设备或路由历史时，降级会拒绝删除这些表。
 
-通过既有权限初始化流程运行 `scripts.seed_admin`，补齐权限及 `asset/device/index`、`asset/workline/index` 标准菜单。已有菜单不覆盖；普通角色不自动获得权限。本仓库只提供后台接口和菜单定义，未包含前端页面。
+通过既有权限初始化流程运行 `scripts.seed_admin`，补齐权限及 `asset/device/index`、`asset/workline/index`、`runtime/smt-manual/index` 标准菜单。运行监控菜单名称为「人工作业」，使用 `asset:workline:read`，页面接口仍要求管理员身份。已有菜单不覆盖；普通角色不自动获得权限。本仓库只提供后台接口和菜单定义，未包含前端页面。
 
 1. 管理员调用 `POST /api/v1/devices/discovery/preview`，提交 `ecs_origin`。服务复用[通用 Status](ecs-status.md)，查询一次后返回 `NEW`、`EXISTING`、`ADDRESS_CONFLICT` 分类。预览仅在Redis保存300秒确认快照，不修改当前配置，也不作为详情状态缓存。
 2. 调用 `POST /api/v1/devices/discovery/register`，提交本人的 `preview_token`、选中的 `device_codes` 和可选 `work_line_id`。只允许确认预览中的 `NEW` 条目；设备、独立路由及审计一起提交，不复制状态、不投递任务。未选中的设备不自动登记。
