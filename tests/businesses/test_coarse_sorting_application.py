@@ -146,14 +146,13 @@ def test_coarse_integration_cannot_start_without_usable_wms_targets(
     assert "requires one STATIC target for wms-decisions" in result.stderr
 
 
-def test_worker_rejects_malformed_coarse_locations_at_startup(run_app):
+def test_worker_ignores_removed_coarse_location_environment(run_app):
     result = run_app(
         "import app.tasks.celery_app",
         COARSE_SORTING_NG_LOCATIONS='{"COARSE":" "}',
         RELIABLE_TARGETS=WMS_TARGETS,
     )
-    assert result.returncode != 0
-    assert "COARSE_SORTING_NG_LOCATIONS must map workline codes to valid locations" in result.stderr
+    assert result.returncode == 0, result.stderr
 
 
 @pytest.fixture

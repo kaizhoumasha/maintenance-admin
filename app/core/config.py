@@ -42,8 +42,6 @@ class Settings(BaseSettings):
     SMT_AUTO_WORKLINES: tuple[AutoWorklineSettings, ...] = ()
 
     SMT_MANUAL_FIRST_PLAN_WAIT_MS: int | None = Field(default=None, gt=0)
-    COARSE_SORTING_OUTPUT_LOCATIONS: dict[str, str] = Field(default_factory=dict)
-    COARSE_SORTING_NG_LOCATIONS: dict[str, str] = Field(default_factory=dict)
     XRAY_TRANSIT_TARGETS: dict[str, dict[str, dict]] = Field(default_factory=dict)
     XRAY_RETURN_RACKS: dict[str, dict] = Field(default_factory=dict)
     XRAY_WMS_MOCK_TARGETS: dict[str, dict[str, dict]] = Field(default_factory=dict)

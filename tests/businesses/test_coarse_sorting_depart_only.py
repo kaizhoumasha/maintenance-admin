@@ -84,6 +84,9 @@ async def test_normal_reel_completes_after_rack_change_while_ng_closes_independe
     flow.commands.routes = DeviceRoutes(bindings, annexes=annexes)
     enable_racks(flow)
     flow.service = replace(flow.service, ng_locations={flow.workline: ng_location})
+    async with flow.factory.begin() as session:
+        line = await session.get(WorkLine, flow.line_ids[0])
+        line.position_bindings = {**line.position_bindings, "NG_COMPLETION": ng_location}
     flow.runtime.services["coarse_sorting"] = flow.service
     sweep = flow.service.scan_pending
     flow.runtime.progressions["coarse_sorting"] = sweep

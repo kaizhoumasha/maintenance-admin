@@ -818,6 +818,10 @@ async def direct(coarse_forward, monkeypatch):
                 current_route_id=route_id,
             )
         )
+        line.position_bindings = {
+            **line.position_bindings,
+            "PUT_COMPLETION": "STATION_OUTPUT1",
+        }
         line.device_bindings = {**line.device_bindings, "OUTPUT_ARM": output}
         flow.workline = line.line_code
         session.add(
@@ -897,7 +901,6 @@ async def direct(coarse_forward, monkeypatch):
         flow.service = (
             composition.build_direct_put_service(
                 replace(capabilities, wms=wms),
-                output_locations=flow.output_locations,
                 clock=lambda: flow.now,
             )
             if enabled

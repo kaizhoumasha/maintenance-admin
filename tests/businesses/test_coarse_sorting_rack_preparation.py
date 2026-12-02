@@ -704,8 +704,8 @@ async def test_default_formal_assembly_cannot_advance_candidate_preparation(rack
     _, prep = await prepare(flow)
     formal = composition.build_service(flow.service.capabilities)
     assert await formal.scan_pending() == 2
-    assert await formal.advance_preparation(prep) == "ORIGINAL_RACK_CONFIGURATION_CHANGED"
-    assert await flow.dispatch() == 0
+    assert await formal.advance_preparation(prep) == "AWAITING_RACK_RESULT"
+    assert await flow.dispatch() == 1
 
 
 @pytest.mark.parametrize("exhaust", [False, True])

@@ -31,9 +31,10 @@ NG_MIGRATION = (
 async def ng(coarse_forward):
     flow = coarse_forward
     flow.peer.decision = NG_DECISION
-    async with flow.factory() as session:
+    async with flow.factory.begin() as session:
         line = await session.get(WorkLine, flow.line_ids[0])
         flow.ng_locations = {line.line_code: NG_PLATFORM}
+        line.position_bindings = {**line.position_bindings, "NG_COMPLETION": NG_PLATFORM}
 
     def assemble(*, enabled=False):
         if enabled:
@@ -344,6 +345,11 @@ async def test_ng_validation_retained_until_current_authorization_is_restored(ng
 
 async def test_missing_ng_platform_retains_original_decision_without_registering_move(ng):
     ng.ng_locations = {}
+    async with ng.factory.begin() as session:
+        line = await session.get(WorkLine, ng.line_ids[0])
+        line.position_bindings = {
+            key: value for key, value in line.position_bindings.items() if key != "NG_COMPLETION"
+        }
     ng.assemble(enabled=True)
     row = await accept_and_validate(ng)
     assert await ng.service.advance(row["id"]) == "NG_PLATFORM_CONFIGURATION_REQUIRED"
