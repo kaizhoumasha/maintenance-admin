@@ -4,7 +4,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from functools import cache
 
-from pydantic import TypeAdapter, ValidationError
+from pydantic import TypeAdapter
 
 from app.businesses._components.rack_dispatch.composition import COMPONENT
 
@@ -22,7 +22,6 @@ MODEL_MODULES = ("app.businesses.coarse_sorting.models",)
 COMMANDS = (MoveForward, MoveToNg, PutToBin)
 COMPONENTS = (COMPONENT,)
 PROGRESSION = "scan_pending"
-LOCATIONS = TypeAdapter(dict[Reference, Reference])
 
 
 def validate_configuration(settings) -> None:
@@ -37,11 +36,6 @@ def validate_configuration(settings) -> None:
             raise ValueError(
                 f"Coarse sorting integration requires one STATIC target for {protocol}"
             )
-    for name in ("COARSE_SORTING_OUTPUT_LOCATIONS", "COARSE_SORTING_NG_LOCATIONS"):
-        try:
-            LOCATIONS.validate_python(getattr(settings, name), strict=True)
-        except ValidationError:
-            raise ValueError(f"{name} must map workline codes to valid locations") from None
 
 
 @cache
@@ -57,29 +51,23 @@ def register_requests() -> None:
 
 
 def build_service(capabilities):
-    from app.core import get_settings
-
-    settings = get_settings()
     return replace(
         build_rack_service(
             capabilities,
-            output_locations=settings.COARSE_SORTING_OUTPUT_LOCATIONS,
             clock=lambda: datetime.now(UTC),
         ),
-        ng_locations=settings.COARSE_SORTING_NG_LOCATIONS or None,
+        ng_locations=None,
     )
 
 
-def build_direct_put_service(capabilities, *, output_locations, clock):
+def build_direct_put_service(capabilities, *, clock):
     from .request.inbound_coarse_sorting_execution_report_v1 import ExecutionReport
     from .request.inbound_coarse_sorting_storage_allocate_v1 import StorageAllocate
     from .service import DirectPutContracts
 
     return replace(
         _build_base_service(capabilities),
-        direct_put_contracts=DirectPutContracts(
-            StorageAllocate, ExecutionReport, dict(output_locations)
-        ),
+        direct_put_contracts=DirectPutContracts(StorageAllocate, ExecutionReport),
         clock=clock,
     )
 
@@ -99,13 +87,13 @@ def _build_base_service(capabilities):
     )
 
 
-def build_rack_service(capabilities, *, output_locations, clock):
+def build_rack_service(capabilities, *, clock, output_locations=None):
     from app.businesses._components.rack_dispatch.service import RackDispatch
 
     from .models import RackPreparation
 
     return replace(
-        build_direct_put_service(capabilities, output_locations=output_locations, clock=clock),
+        build_direct_put_service(capabilities, clock=clock),
         preparation_table=RackPreparation.__table__,
         rack_dispatch=RackDispatch("coarse_sorting", capabilities),
     )
