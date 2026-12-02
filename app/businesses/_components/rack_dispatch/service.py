@@ -722,7 +722,12 @@ class RackDispatch:
         return frozenset(handed_off)
 
     async def has_position_conflict(
-        self, session: AsyncSession, *, point: str, lock_xray_arrivals: bool = False
+        self,
+        session: AsyncSession,
+        *,
+        point: str,
+        lock_xray_arrivals: bool = False,
+        ignore_task_id: str | None = None,
     ) -> bool:
         # Read the transport evidence first so projecting it cannot hide the conflict between reads.
         if self.owner_domain == "xray":
@@ -740,7 +745,7 @@ class RackDispatch:
                         )
                     if not await self._storage_release_still_valid(session, job, action):
                         return True
-        return await self._position_conflict(session, point)
+        return await self._position_conflict(session, point, ignore_task_id=ignore_task_id)
 
     async def _has_late_xray_arrival(
         self, session: AsyncSession, point: str, *, lock: bool = False
@@ -860,7 +865,13 @@ class RackDispatch:
         return proof is not None and proof == job.closure_basis
 
     async def _position_conflict(
-        self, session, point, *, exclude_job_id=None, unsent_action_id=None
+        self,
+        session,
+        point,
+        *,
+        exclude_job_id=None,
+        unsent_action_id=None,
+        ignore_task_id: str | None = None,
     ):
         unconsumed = RackAction.basis["unconsumed_locations"][point].as_integer() > func.coalesce(
             RackAction.outcome_revision, 0
@@ -889,6 +900,8 @@ class RackDispatch:
         )
         if exclude_job_id is not None:
             query = query.where(RackJob.id != exclude_job_id)
+        if ignore_task_id is not None:
+            query = query.where(or_(RackJob.task_id.is_(None), RackJob.task_id == ignore_task_id))
         for job, action, unresolved in await session.execute(query):
             observation = action.position_observation or {} if action is not None else {}
             receipt = observation.get("observation_receipt_id")
@@ -1132,6 +1145,8 @@ class RackDispatch:
                 actions.append(action)
         occupied = 0
         for other, actions in grouped.values():
+            if job.task_id is not None and other.task_id not in (None, job.task_id):
+                continue
             external = self.has_external_responsibility(other, actions)
             if external and other.rack_id == job.rack_id:
                 return False
@@ -1222,7 +1237,11 @@ class RackDispatch:
             or not job.workline_code
             or not job.caller
             or job.resources is None
-            or await self.has_position_conflict(session, point=job.point)
+            or await self.has_position_conflict(
+                session,
+                point=job.point,
+                ignore_task_id=job.task_id if job.task_id is not None else None,
+            )
         ):
             return None
         if actions:

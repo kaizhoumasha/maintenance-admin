@@ -96,7 +96,6 @@ class SmtManualTaskFlow:
                 .where(task_table.c.task_id == request.task_id)
                 .values(
                     confirmation_operation_id=operation_id,
-                    confirmation_message_id=message.message_id,
                 )
             )
         await session.execute(
@@ -829,6 +828,8 @@ class SmtManualTaskFlow:
                     else None,
                 )
             )
+            if cancelled and decision.result == "COMPLETED":
+                await self.repository.save_task(session, task_id, pending=False)
             if state == "COMPLETED":
                 await self.repository.save_task(
                     session, task_id, status="COMPLETED", closed_at_ms=now_ms

@@ -1,5 +1,7 @@
 # SMT AUTO / SMT MANUAL WES 侧强制关闭任务设计
 
+> This draft is superseded by [`2026-12-03-smt-force-close-field-priority-design.md`](2026-12-03-smt-force-close-field-priority-design.md). The newer design adopts WMS-owned new-demand closure, logical task-slot handoff, asynchronous old physical responsibility, and field-priority conflict handling.
+
 ## Context
 
 WMS 可能已经强制取消 SMT 自动或人工任务，但取消回调没有到达 WES。WES 需要在保留原任务、料箱、货架、Transport、ECS 和回流事实的前提下，停止该任务继续产生新的业务意图，同时继续处理已经开始的现场责任。

@@ -255,6 +255,39 @@ async def test_terminal_task_keeps_original_production_rack_pending(
     assert (await flow.rows("rack"))[0]["task_id"] == "T1"
 
 
+async def test_force_closed_task_clears_task_pending_after_completion_confirm(
+    manual_host, manual_completion_tools
+):
+    from app.businesses._components.sorting_task.ports import ForceCloseRequest
+
+    flow = manual_host
+    await flow.ready()
+    await flow.plan(faces=(), target=dict(rack_id="TRANSFER", rack_face="B"))
+    await flow.host.advance("TASK", "T1")
+    rack = (await flow.rows("rack"))[0]
+    await flow.rack_outcome(face="B")
+    await flow.host.advance("MANUAL_RACK", rack["id"])
+    component = flow.runtime.services["smt_manual"].components["sorting_task"]
+    async with flow.factory.begin() as session:
+        result = await component.force_close_task(
+            session,
+            ForceCloseRequest(
+                task_id="T1",
+                reason="WMS_FORCE_CANCEL_SYNC",
+                source="WMS_MANUAL_CONFIRMATION",
+                operator="test",
+                evidence={},
+            ),
+        )
+    assert result == {"task_id": "T1", "status": "CANCELLED", "idempotent": False}
+    await flow.confirmation_response(dict(result="COMPLETED"))
+    assert await flow.host.advance("TASK", "T1") == "CANCELLED"
+    task = (await flow.rows("task"))[0]
+    assert task["status"] == "CANCELLED"
+    assert not task["pending"]
+    assert (await flow.rows("rack"))[0]["pending"]
+
+
 @pytest.mark.parametrize("limit", [None, True, False, 0, -1, 1.5, "1"])
 async def test_invalid_sweep_limit_opens_no_transaction(limit):
     factory = Mock(side_effect=AssertionError("invalid input must not open a transaction"))
