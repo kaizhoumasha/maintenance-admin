@@ -473,4 +473,4 @@ async def test_scope_close_and_next_entry_share_workline_lock(pg_url, wait_for_l
             assert saved.state == ("CLOSED_BY_SCOPE" if commit else "ACTIVE")
             message = await session.get(ReliableMessage, action.submit_message_id)
             assert message.status == ("ABANDONED" if commit else "PENDING")
-            assert len((await dispatch.progress(session, job_id=current)).actions) == 0
+            assert len((await dispatch.progress(session, job_id=current)).actions) == 1

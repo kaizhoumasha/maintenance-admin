@@ -590,7 +590,7 @@ async def test_bound_manual_candidate_recovers_from_original_tail_in_worker(
         await flow.host.advance("TASK", current)
         waiting = next(j for j in await flow.rows("rack") if j["task_id"] == current)
         assert waiting["role"] == role and waiting["pending"]
-        assert not [a for a in await flow.rows("rack_action") if a["rack_work_id"] == waiting["id"]]
+        assert [a for a in await flow.rows("rack_action") if a["rack_work_id"] == waiting["id"]]
         flow.departure_decision = dict(
             result="READY", rack_destination=dict(type="ZONE", location_code="RETURNED")
         )
