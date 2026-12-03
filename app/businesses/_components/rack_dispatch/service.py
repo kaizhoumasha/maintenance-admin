@@ -303,7 +303,8 @@ class RackDispatch:
             ):
                 raise ValueError("incomplete coarse rack origin")
             if origin.source_kind == "COARSE_INCOMING":
-                validate_face(origin.initial_face)
+                if origin.initial_face is not None:
+                    validate_face(origin.initial_face)
             elif origin.initial_face is not None:
                 raise ValueError("WMS presence cannot infer a face")
         if origin.source_kind in AUTO_SOURCES:
