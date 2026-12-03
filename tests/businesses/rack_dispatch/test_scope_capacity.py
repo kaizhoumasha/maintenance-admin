@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 
 import pytest
 from sqlalchemy import func, select, text
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 
 from app.businesses._components.rack_dispatch.models import RackJob
 from app.businesses._components.rack_dispatch.service import pending_message_references
@@ -444,14 +444,22 @@ async def test_scope_close_and_next_entry_share_workline_lock(pg_url, wait_for_l
 
             async def admit():
                 nonlocal waiter_pid
-                async with factory() as session, session.begin():
-                    await session.connection(execution_options={"isolation_level": "SERIALIZABLE"})
-                    waiter_pid = await session.scalar(text("SELECT pg_backend_pid()"))
-                    started.set()
-                    await session.scalar(
-                        select(WorkLine).where(WorkLine.id == 12).with_for_update()
-                    )
-                    return await entry(session, dispatch, current)
+                for attempt in range(3):
+                    try:
+                        async with factory() as session, session.begin():
+                            await session.connection(
+                                execution_options={"isolation_level": "SERIALIZABLE"}
+                            )
+                            if attempt == 0:
+                                waiter_pid = await session.scalar(text("SELECT pg_backend_pid()"))
+                                started.set()
+                            await session.scalar(
+                                select(WorkLine).where(WorkLine.id == 12).with_for_update()
+                            )
+                            return await entry(session, dispatch, current)
+                    except DBAPIError as error:
+                        if getattr(error.orig, "sqlstate", None) != "40001" or attempt == 2:
+                            raise
 
             waiting = asyncio.create_task(admit())
             try:

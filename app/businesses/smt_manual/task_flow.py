@@ -748,12 +748,16 @@ class SmtManualTaskFlow:
                     ):
                         raise ValueError("STALE must exceed the original requested revision")
                 except ValueError:
-                    if result is None or not result.delivery_terminal:
+                    if not cancelled and (result is None or not result.delivery_terminal):
                         return task["status"]
                     reason = (
                         "INVALID_COMPLETION_DECISION"
-                        if (http_status, result.response_code) == (200, "DECIDED")
-                        else "COMPLETION_DELIVERY_TERMINAL"
+                        if cancelled
+                        else (
+                            "INVALID_COMPLETION_DECISION"
+                            if (http_status, result.response_code) == (200, "DECIDED")
+                            else "COMPLETION_DELIVERY_TERMINAL"
+                        )
                     )
             if reason is not None:
                 await session.execute(
@@ -764,19 +768,27 @@ class SmtManualTaskFlow:
                         table.c.task_id == task_id,
                     )
                     .values(
-                        state="CONFLICT",
+                        state="CONSUMED" if cancelled else "CONFLICT",
                         decision_code=reason,
                         saved_at_ms=now_ms,
                         response={
                             **response,
                             "http_status": http_status,
-                            "delivery_status": result.delivery_status,
-                            "delivery_uncertain": result.delivery_uncertain,
-                            "fail_reason": result.fail_reason,
-                            "response_state": result.response_state,
+                            **(
+                                {
+                                    "delivery_status": result.delivery_status,
+                                    "delivery_uncertain": result.delivery_uncertain,
+                                    "fail_reason": result.fail_reason,
+                                    "response_state": result.response_state,
+                                }
+                                if result is not None
+                                else {}
+                            ),
                         },
                     )
                 )
+                if cancelled and response is not None:
+                    await self.repository.save_task(session, task_id, pending=False)
                 return task["status"]
             state = decision.result
             notices = self.repository.tables["input"]
