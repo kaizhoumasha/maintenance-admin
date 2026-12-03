@@ -168,7 +168,9 @@ SCAN3 按本点实际到位事实建立或识别回流，不回查父任务状�
 
 `CLOSED_BY_SCOPE` 不等于货架已离场。
 
-### 7. Manual handling and line clearing
+### 7. Manual handling and line clearing (historical boundary)
+
+本节描述现场外部责任的历史边界，不代表 WES 提供人工清线、搬回或交接公共接口。
 
 `smt_manual` 强制关闭后继续处理：
 
@@ -203,7 +205,7 @@ AND started_bin_obligations_closed
 AND return_batch_closed
 AND drain_closed
 AND rack_physical_obligations_closed
-AND manual_clearance_closed
+AND external_manual_clearance_fact_recorded
 ```
 
 资源释放必须依据明确的物理责任事实，不能只依据 `task.status == CANCELLED`。
@@ -316,7 +318,7 @@ no_claim=<绿色结果不能证明的内容>
 ## Definition of Done
 
 1. AUTO 和 MANUAL 都能通过同一公共能力完成受控强制关闭。
-2. `NO_BATCH`、`NO_WORK`、SCAN3→SCAN4、Return_batch、drain、人工清线和 ENTER/ROTATE 的责任边界都有自动化测试。
+2. `NO_BATCH`、`NO_WORK`、SCAN3→SCAN4、Return_batch、drain 和 ENTER/ROTATE 的责任边界都有自动化测试，人工清线由现场流程负责。
 3. 取消任务不会产生新的任务级生产意图，已开始责任仍能在重启、重复通知和迟到结果下恢复。
 4. 后续任务按实际资源事实独立准入，旧任务责任不会被消费或改绑。
 5. PostgreSQL 并发测试通过，且未把 SQLite 或 Mock 结果当作物理完成证据。
@@ -445,7 +447,7 @@ existing AUTO / MANUAL pending continues
 2. 强制关闭在同一事务内先登记或复用唯一 `completion_confirm`，再将任务改为 `CANCELLED` 并写入 `cancel_reason = WES_FORCE_CLOSE`。
 3. 强制关闭不调用会停止全部 TASK 投递的 `Outbox.stop_scope`，不新增替代停止器。
 4. 取消后现有 AUTO/MANUAL pending 继续消费已开始料箱、原请求和原结果。
-5. `bin.inbound_batch → NO_BATCH`、SCAN2 后 `WORK_PLAN / manual_bin.work_admission_decide → NO_WORK`、SCAN3→SCAN4、Return_batch、drain、人工清线和已发送 ENTER/ROTATE 继续沿现有合同推进。
+5. `bin.inbound_batch → NO_BATCH`、SCAN2 后 `WORK_PLAN / manual_bin.work_admission_decide → NO_WORK`、SCAN3→SCAN4、Return_batch、drain 和已发送 ENTER/ROTATE 继续沿现有合同推进，人工清线由现场流程负责。
 6. 重复强制关闭不重复发送 `completion_confirm`，已存在未决请求时复用原身份。
 7. 普通 `sorting.task.cancel@v1`、正常 completion-confirm 和公共回流行为不变。
 
