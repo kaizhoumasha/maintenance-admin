@@ -257,6 +257,19 @@ class OutboundRacks:
                 ):
                     continue
             elif (
+                preparation in (None, "REPLACE")
+                and len(target_jobs) == 1
+                and plate.target_preparation_action_id is None
+            ):
+                await self.ports.prepare(
+                    session,
+                    job_id=target_jobs[0].id,
+                    kind="ENTER",
+                    authorization=auth,
+                    face=target["rack_face"],
+                    original_binding=binding,
+                )
+            elif (
                 preparation is None
                 and any(
                     job.id == plate.target_rack_job_id and job.origin.source_ref == auth.source_ref
