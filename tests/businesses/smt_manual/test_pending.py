@@ -285,7 +285,33 @@ async def test_force_closed_task_clears_task_pending_after_completion_confirm(
     task = (await flow.rows("task"))[0]
     assert task["status"] == "CANCELLED"
     assert not task["pending"]
+    assert (await flow.rows("confirmation"))[0]["state"] == "CONSUMED"
     assert (await flow.rows("rack"))[0]["pending"]
+
+
+async def test_force_closed_task_does_not_crash_on_in_progress_completion(
+    manual_host, manual_completion_tools
+):
+    from app.businesses._components.sorting_task.ports import ForceCloseRequest
+
+    flow = manual_host
+    await flow.ready()
+    await flow.plan(faces=(), target=dict(rack_id="TRANSFER", rack_face="B"))
+    await flow.host.advance("TASK", "T1")
+    async with flow.factory.begin() as session:
+        component = flow.runtime.services["smt_manual"].components["sorting_task"]
+        await component.force_close_task(
+            session,
+            ForceCloseRequest(
+                task_id="T1",
+                reason="WMS_FORCE_CANCEL_SYNC",
+                source="WMS_MANUAL_CONFIRMATION",
+                operator="test",
+                evidence={},
+            ),
+        )
+    await flow.confirmation_response(dict(result="BUSINESS_IN_PROGRESS"))
+    assert await flow.host.advance("TASK", "T1") == "CANCELLED"
 
 
 @pytest.mark.parametrize("limit", [None, True, False, 0, -1, 1.5, "1"])

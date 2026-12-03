@@ -805,7 +805,9 @@ class SmtManualTaskFlow:
                         .values(response=response)
                     )
                 return task["status"]
-            if state == "COMPLETED" and (cancelled or not ready or basis != confirmation["basis"]):
+            if state == "COMPLETED" and (
+                not cancelled and (not ready or basis != confirmation["basis"])
+            ):
                 state = "CONFLICT"
             await session.execute(
                 table.update()
@@ -830,7 +832,7 @@ class SmtManualTaskFlow:
             )
             if cancelled and decision.result == "COMPLETED":
                 await self.repository.save_task(session, task_id, pending=False)
-            if state == "COMPLETED":
+            if state == "COMPLETED" and not cancelled:
                 await self.repository.save_task(
                     session, task_id, status="COMPLETED", closed_at_ms=now_ms
                 )
@@ -858,6 +860,7 @@ class SmtManualTaskFlow:
                 return task["status"]
             if (
                 confirmation["decision_code"] == "BUSINESS_IN_PROGRESS"
+                and confirmation["due_at_ms"] is not None
                 and now_ms < confirmation["due_at_ms"]
                 and basis == confirmation["basis"]
             ):

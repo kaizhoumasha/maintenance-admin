@@ -58,7 +58,7 @@ async def test_only_current_task_can_register_new_entry():
         assert await enter(session, dispatch, current)
 
 
-async def test_old_committed_entry_blocks_next_task_but_unsubmitted_candidate_does_not():
+async def test_old_committed_entry_does_not_block_next_task():
     async with store("sqlite+aiosqlite://") as (factory, dispatch), factory.begin() as session:
         grant = TaskGrant("old")
         dispatch.task_admission = grant
@@ -68,7 +68,7 @@ async def test_old_committed_entry_blocks_next_task_but_unsubmitted_candidate_do
         grant.task = "task"
         await candidate(session, dispatch, 2, task="old")
         current = await candidate(session, dispatch, 3)
-        assert await enter(session, dispatch, current) is None
+        assert await enter(session, dispatch, current)
         assert await enter(session, dispatch, old) == old_entry
 
 

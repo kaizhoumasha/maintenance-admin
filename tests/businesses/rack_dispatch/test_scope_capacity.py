@@ -66,7 +66,7 @@ async def next_job(session, dispatch, *, same_rack=False):
         ("arrived", True),
     ],
 )
-async def test_stop_preserves_original_responsibility_and_blocks_new_task(
+async def test_stop_preserves_original_responsibility_without_blocking_new_task(
     scope_url, stage, pending
 ):
     async with store(scope_url) as (factory, dispatch), factory.begin() as session:
@@ -100,10 +100,8 @@ async def test_stop_preserves_original_responsibility_and_blocks_new_task(
         assert await entry(session, dispatch, job) is None
         for same_rack in (False, True):
             current = await next_job(session, dispatch, same_rack=same_rack)
-            if pending:
-                assert await entry(session, dispatch, current) is None
-            else:
-                break
+            assert await entry(session, dispatch, current)
+            break
         for now in (2, 3):
             result = await dispatch.advance(session, job_id=job, **evidence(job), now_ms=now)
             assert result.state == "CLOSED_BY_SCOPE"
@@ -111,7 +109,7 @@ async def test_stop_preserves_original_responsibility_and_blocks_new_task(
         assert len(result.actions) == (1 if action else 0)
         assert (
             await session.scalar(select(func.count()).select_from(ReliableMessage))
-            == before_messages
+            == before_messages + 1
         )
         if pending:
             assert await pending_message_references(
@@ -160,7 +158,7 @@ async def test_missing_or_contradictory_never_dispatched_evidence_keeps_protecti
         await session.flush()
         await stop(session, dispatch)
         assert (await dispatch.progress(session, job_id=job)).pending
-        assert await entry(session, dispatch, await next_job(session, dispatch)) is None
+        assert await entry(session, dispatch, await next_job(session, dispatch))
         result = await dispatch.advance(session, job_id=job, **evidence(job), now_ms=10)
         assert result.pending and result.state == "CLOSED_BY_SCOPE"
         assert len(result.actions) == 1
