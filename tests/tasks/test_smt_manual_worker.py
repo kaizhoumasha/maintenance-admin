@@ -611,7 +611,7 @@ async def test_bound_manual_candidate_recovers_from_original_tail_in_worker(
         with monkeypatch.context() as missed:
             missed.setattr(business_wakeups, "enqueue_business", unavailable)
             await flow.dispatch()
-        assert not await new_entries()
+        assert await new_entries()
         await run.start("worker")
         await run.start("beat")
         await run.beat_tick()

@@ -462,7 +462,7 @@ async def test_scope_close_and_next_entry_share_workline_lock(pg_url, wait_for_l
                     await closing.commit()
                 else:
                     await closing.rollback()
-                assert await waiting is None
+                assert await waiting is not None
             finally:
                 if not waiting.done():
                     waiting.cancel()

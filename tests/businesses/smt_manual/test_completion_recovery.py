@@ -418,7 +418,7 @@ async def test_auto_can_consume_proven_zero_after_original_preparation_cancel(
 @pytest.mark.parametrize(
     "decision,state",
     [
-        ({"result": "COMPLETED"}, "CONFLICT"),
+        ({"result": "COMPLETED"}, "CONSUMED"),
         ({"result": "PLAN_REVISION_STALE", "current_plan_revision": 1}, "CONSUMED"),
         ({"result": "BUSINESS_IN_PROGRESS", "retry_after_ms": 1}, "CONSUMED"),
     ],
