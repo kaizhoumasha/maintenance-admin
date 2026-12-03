@@ -312,6 +312,9 @@ async def test_force_closed_task_does_not_crash_on_in_progress_completion(
         )
     await flow.confirmation_response(dict(result="BUSINESS_IN_PROGRESS"))
     assert await flow.host.advance("TASK", "T1") == "CANCELLED"
+    assert not (await flow.rows("task"))[0]["pending"]
+    assert await flow.host.advance("TASK", "T1") == "CANCELLED"
+    assert len(await flow.confirmations()) == 1
 
 
 async def test_force_closed_task_retries_stale_completion_confirm(

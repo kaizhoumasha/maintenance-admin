@@ -861,8 +861,7 @@ class TaskFlow:
                 original.completion_result = decision.model_dump(exclude_none=True)
                 original.consumed_at_ms = now_ms
                 original.unresolved = False
-                if decision.result in {"COMPLETED", "PLAN_REVISION_STALE"}:
-                    task.pending = False
+                task.pending = False
                 await session.flush()
                 return task.status
             original.response_snapshot = {

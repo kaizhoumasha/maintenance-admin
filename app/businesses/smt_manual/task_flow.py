@@ -832,7 +832,7 @@ class SmtManualTaskFlow:
                     else None,
                 )
             )
-            if cancelled and decision.result in {"COMPLETED", "PLAN_REVISION_STALE"}:
+            if cancelled:
                 await self.repository.save_task(session, task_id, pending=False)
             if state == "COMPLETED" and not cancelled:
                 await self.repository.save_task(
