@@ -167,19 +167,7 @@ T2 的新业务流程独立运行
 - RackJob 自己继续等待原 Transport 结果或现场处理。
 - RackJob 历史不参与新任务的业务级任务门禁。
 
-如果现场人工确认货架已经离场，允许通过受控维护事实关闭旧 RackJob：
-
-```json
-{
-  "kind": "MANUAL_STORAGE_HANDOFF",
-  "rack_id": "510012",
-  "location_code": "STORAGE",
-  "operator": "integration-admin",
-  "confirmed_at_ms": 0
-}
-```
-
-该事实用于关闭旧 RackJob 的物理责任，不用于改绑新任务，也不替代原 Transport 结果。
+现场人工搬回和清线由现场操作流程处理，不在本次 WES 公共接口范围内。WES 保留旧 RackJob 的原事实和异步责任，不伪造搬回完成，也不改绑新任务。
 
 ## Data and identity rules
 
@@ -200,7 +188,7 @@ T2 的新业务流程独立运行
 6. 旧任务结果不会改绑到后续任务。
 7. WMS `NO_BATCH` 和 `NO_WORK` 继续分别关闭新料箱批次和已存在料箱的新业务需求。
 8. RackJob 仍保留原历史和异步责任，不因任务 pending 清零而被删除。
-9. 现场人工搬回可通过 `MANUAL_STORAGE_HANDOFF` 关闭旧 RackJob，且原 Transport 和 WMS 证据仍可查询。
+9. 现场人工搬回不改变旧 RackJob 的身份，原 Transport 和 WMS 证据仍可查询。
 10. 普通 `sorting.task.cancel@v1`、正常 completion-confirm、SCAN3/SCAN4、Return_batch、drain 和 Transport 结果消费行为不回归。
 
 ## Failure handling
