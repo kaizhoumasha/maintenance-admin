@@ -259,9 +259,9 @@ async def test_terminal_task_keeps_original_production_rack_pending(manual_host,
 async def test_force_closed_task_clears_task_pending_after_completion_confirm(
     manual_host, monkeypatch
 ):
-    from app.businesses._components.sorting_task.ports import ForceCloseRequest
-
     from datetime import UTC, datetime
+
+    from app.businesses._components.sorting_task.ports import ForceCloseRequest
 
     flow = manual_host
     monkeypatch.setattr(flow.host.capabilities.wms, "clock", lambda: datetime.now(UTC))
@@ -294,9 +294,9 @@ async def test_force_closed_task_clears_task_pending_after_completion_confirm(
 
 
 async def test_force_closed_task_does_not_crash_on_in_progress_completion(manual_host, monkeypatch):
-    from app.businesses._components.sorting_task.ports import ForceCloseRequest
-
     from datetime import UTC, datetime
+
+    from app.businesses._components.sorting_task.ports import ForceCloseRequest
 
     flow = manual_host
     monkeypatch.setattr(flow.host.capabilities.wms, "clock", lambda: datetime.now(UTC))
@@ -323,9 +323,9 @@ async def test_force_closed_task_does_not_crash_on_in_progress_completion(manual
 
 
 async def test_force_closed_task_retries_stale_completion_confirm(manual_host, monkeypatch):
-    from app.businesses._components.sorting_task.ports import ForceCloseRequest
-
     from datetime import UTC, datetime
+
+    from app.businesses._components.sorting_task.ports import ForceCloseRequest
 
     flow = manual_host
     monkeypatch.setattr(flow.host.capabilities.wms, "clock", lambda: datetime.now(UTC))
