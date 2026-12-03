@@ -1989,7 +1989,13 @@ class CoarseSortingService:
             and result.availability == "FOUND"
             and result.closure == "CLOSED"
             and not result.has_pending_outcome
-            and result.arrival_face_reported
+            and (
+                target_face is None
+                or (
+                    result.arrival_face_reported
+                    and result.outcome["arrival_face"] == public.actual_face == target_face
+                )
+            )
             and original.outcome_revision == result.outcome_revision
             and original.outcome == result.outcome
             and result.outcome is not None
@@ -1998,7 +2004,6 @@ class CoarseSortingService:
             and result.outcome["final_position"]
             == public.actual_position
             == {"kind": "RACK_POSITION", "location_code": public.origin.point}
-            and result.outcome["arrival_face"] == public.actual_face == target_face
         )
 
     async def _rack_conflict(self, session, row, rack_id, latest, *, check_shared=False):
@@ -2191,7 +2196,10 @@ class CoarseSortingService:
             and arrival["rack_job_id"] == public.id
             and public.position_action_id == arrival["rack_action_id"]
             and public.actual_position == {"kind": "RACK_POSITION", "location_code": point}
-            and public.actual_face == origin_preparation["incoming_target_face"]
+            and (
+                origin_preparation["incoming_target_face"] is None
+                or public.actual_face == origin_preparation["incoming_target_face"]
+            )
             and any(
                 a.kind == "ENTER" and a.phase == "APPLIED" and a.id == public.position_action_id
                 for a in public.actions

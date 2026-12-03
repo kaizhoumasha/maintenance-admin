@@ -96,7 +96,7 @@ class CurrentRack(BaseModel):
 
 
 class IncomingRack(CurrentRack):
-    target_face: Annotated[Reference, StringConstraints(max_length=10)]
+    target_face: Annotated[Reference, StringConstraints(max_length=10)] | None = None
 
 
 class Replenish(WorklineDecision):

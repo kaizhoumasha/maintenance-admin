@@ -240,10 +240,10 @@ class RackPreparation(Base):
             name="state",
         ),
         CheckConstraint(
-            "(mode='REPLENISH' AND old_rack_id IS NULL AND incoming_rack_id IS NOT NULL "
-            "AND incoming_target_face IS NOT NULL) OR (mode='REPLACE' AND old_rack_id IS NOT NULL "
-            "AND incoming_rack_id IS NOT NULL AND incoming_rack_id <> old_rack_id "
-            "AND incoming_target_face IS NOT NULL) OR (mode='DEPART_ONLY' "
+            "(mode='REPLENISH' AND old_rack_id IS NULL AND incoming_rack_id IS NOT NULL) OR "
+            "(mode='REPLACE' AND old_rack_id IS NOT NULL "
+            "AND incoming_rack_id IS NOT NULL AND incoming_rack_id <> old_rack_id) OR "
+            "(mode='DEPART_ONLY' "
             "AND old_rack_id IS NOT NULL AND incoming_rack_id IS NULL "
             "AND incoming_target_face IS NULL)",
             name="plan",

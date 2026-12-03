@@ -42,6 +42,39 @@ async def test_two_reels_share_one_active_preparation(rack):
     assert len({row["rack_preparation_id"] for row in rows}) == 1
 
 
+async def test_replenish_without_target_face_starts_rack_preparation(rack):
+    flow = rack
+    flow.peer.allocate = {
+        "result": "REPLENISH_REQUIRED",
+        "workline_code": flow.workline,
+        "incoming_rack": {"rack_id": "NEW"},
+    }
+    row = await reach_allocate(flow)
+    enable_racks(flow)
+
+    assert await flow.service.advance(row["id"]) == "AWAITING_RACK"
+    preparation = (await flow.rows())[0]["rack_preparation_id"]
+    assert preparation
+    assert await flow.service.advance_preparation(preparation) == "AWAITING_RACK_RESULT"
+    assert await flow.dispatch() == 1
+    wire = flow.peer.transports[-1]
+    await deliver_transport_callback(
+        flow.factory,
+        "transport.task.resulted@v1",
+        {
+            "transport_task_id": wire["data"]["transport_task_id"],
+            "kind": "RACK_MOVE",
+            "outcome_revision": 1,
+            "rack_id": "NEW",
+            "status": "SUCCEEDED",
+            "final_position": wire["data"]["target"],
+        },
+    )
+    assert await flow.service.advance_preparation(preparation) == "READY"
+    flow.peer.allocate = allocated(flow, rack_id="NEW")
+    assert await flow.service.advance(row["id"]) == "AWAITING_ALLOCATION_RESULT"
+
+
 async def test_replenish_requires_original_applied_arrival(rack):
     flow = rack
     flow.peer.allocate = {
@@ -136,17 +169,28 @@ async def test_pending_sweep_rechecks_new_preparation_before_future_wait(rack):
     assert updated["rack_preparation_id"] == preparation_id
 
 
-async def prepare(flow, mode="REPLENISH_REQUIRED"):
+async def prepare(flow, mode="REPLENISH_REQUIRED", target_face="90"):
     flow.peer.allocate = {
         "result": mode,
         "workline_code": flow.workline,
-        "incoming_rack": {"rack_id": "NEW", "target_face": "90"},
+        "incoming_rack": {
+            "rack_id": "NEW",
+            **({"target_face": target_face} if target_face else {}),
+        },
         **({"current_rack": {"rack_id": "OLD"}} if mode == "REPLACE_REQUIRED" else {}),
     }
     row = await reach_allocate(flow)
     enable_racks(flow)
     assert await flow.service.advance(row["id"]) == "AWAITING_RACK"
     return row, (await flow.rows())[0]["rack_preparation_id"]
+
+
+async def test_replace_without_target_face_starts_rack_preparation(rack):
+    flow = rack
+    row, preparation = await prepare(flow, "REPLACE_REQUIRED", target_face=None)
+
+    assert preparation
+    assert await flow.service.advance_preparation(preparation) == "AWAITING_DEPARTURE_RESULT"
 
 
 @pytest.mark.parametrize("face", [None, "270"])
