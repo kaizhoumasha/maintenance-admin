@@ -34,7 +34,9 @@ def downgrade() -> None:
         schema=schema,
     )
     if bind.execute(
-        sa.select(sa.func.count()).select_from(table).where(
+        sa.select(sa.func.count())
+        .select_from(table)
+        .where(
             table.c.mode.in_(("REPLENISH", "REPLACE")),
             table.c.incoming_target_face.is_(None),
         )
