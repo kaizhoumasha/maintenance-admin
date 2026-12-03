@@ -248,9 +248,10 @@ async def test_force_closed_task_closes_stale_completion_confirm(s5_roller):
     async with host.factory.begin() as session:
         assert await flow.advance(session, task_id="t", now_ms=201) == "CANCELLED"
         assert not await session.scalar(
-            select(AutoTaskRequest.unresolved).where(AutoTaskRequest.task_id == "t").order_by(
-                AutoTaskRequest.id.desc()
-            ).limit(1)
+            select(AutoTaskRequest.unresolved)
+            .where(AutoTaskRequest.task_id == "t")
+            .order_by(AutoTaskRequest.id.desc())
+            .limit(1)
         )
 
 
