@@ -231,8 +231,11 @@ async def test_terminal_task_stops_original_scheduling_pending(
     ]
 
 
-async def test_terminal_task_keeps_original_production_rack_pending(manual_completion_tools):
-    flow = manual_completion_tools
+async def test_terminal_task_keeps_original_production_rack_pending(manual_host, monkeypatch):
+    from datetime import UTC, datetime
+
+    flow = manual_host
+    monkeypatch.setattr(flow.host.capabilities.wms, "clock", lambda: datetime.now(UTC))
     await flow.ready()
     await flow.plan(faces=(), target=dict(rack_id="TRANSFER", rack_face="B"))
     await flow.host.advance("TASK", "T1")
@@ -254,11 +257,14 @@ async def test_terminal_task_keeps_original_production_rack_pending(manual_compl
 
 
 async def test_force_closed_task_clears_task_pending_after_completion_confirm(
-    manual_completion_tools,
+    manual_host, monkeypatch
 ):
     from app.businesses._components.sorting_task.ports import ForceCloseRequest
 
-    flow = manual_completion_tools
+    from datetime import UTC, datetime
+
+    flow = manual_host
+    monkeypatch.setattr(flow.host.capabilities.wms, "clock", lambda: datetime.now(UTC))
     await flow.ready()
     await flow.plan(faces=(), target=dict(rack_id="TRANSFER", rack_face="B"))
     await flow.host.advance("TASK", "T1")
@@ -287,10 +293,13 @@ async def test_force_closed_task_clears_task_pending_after_completion_confirm(
     assert (await flow.rows("rack"))[0]["pending"]
 
 
-async def test_force_closed_task_does_not_crash_on_in_progress_completion(manual_completion_tools):
+async def test_force_closed_task_does_not_crash_on_in_progress_completion(manual_host, monkeypatch):
     from app.businesses._components.sorting_task.ports import ForceCloseRequest
 
-    flow = manual_completion_tools
+    from datetime import UTC, datetime
+
+    flow = manual_host
+    monkeypatch.setattr(flow.host.capabilities.wms, "clock", lambda: datetime.now(UTC))
     await flow.ready()
     await flow.plan(faces=(), target=dict(rack_id="TRANSFER", rack_face="B"))
     await flow.host.advance("TASK", "T1")
@@ -313,12 +322,13 @@ async def test_force_closed_task_does_not_crash_on_in_progress_completion(manual
     assert len(await flow.confirmations()) == 1
 
 
-async def test_force_closed_task_retries_stale_completion_confirm(
-    manual_host, manual_completion_tools
-):
+async def test_force_closed_task_retries_stale_completion_confirm(manual_host, monkeypatch):
     from app.businesses._components.sorting_task.ports import ForceCloseRequest
 
+    from datetime import UTC, datetime
+
     flow = manual_host
+    monkeypatch.setattr(flow.host.capabilities.wms, "clock", lambda: datetime.now(UTC))
     await flow.ready()
     await flow.plan(faces=(), target=dict(rack_id="TRANSFER", rack_face="B"))
     await flow.host.advance("TASK", "T1")
