@@ -270,7 +270,7 @@ async def test_force_closed_task_clears_task_pending_after_completion_confirm(
 
     flow = manual_completion_tools
     await flow.ready()
-    await flow.bin_plan(faces=(), target=dict(rack_id="TRANSFER", rack_face="B"))
+    await flow.bin_plan(cancel=True)
     await flow.confirm()
     component = flow.runtime.services["smt_manual"].components["sorting_task"]
     async with flow.factory.begin() as session:
@@ -300,7 +300,7 @@ async def test_force_closed_task_does_not_crash_on_in_progress_completion(
 
     flow = manual_completion_tools
     await flow.ready()
-    await flow.bin_plan(faces=(), target=dict(rack_id="TRANSFER", rack_face="B"))
+    await flow.bin_plan(cancel=True)
     await flow.confirm()
     async with flow.factory.begin() as session:
         component = flow.runtime.services["smt_manual"].components["sorting_task"]
@@ -328,7 +328,7 @@ async def test_force_closed_task_retries_stale_completion_confirm(
 
     flow = manual_completion_tools
     await flow.ready()
-    await flow.bin_plan(faces=(), target=dict(rack_id="TRANSFER", rack_face="B"))
+    await flow.bin_plan(cancel=True)
     await flow.confirm()
     async with flow.factory.begin() as session:
         component = flow.runtime.services["smt_manual"].components["sorting_task"]
