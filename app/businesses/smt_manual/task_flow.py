@@ -104,7 +104,7 @@ class SmtManualTaskFlow:
             .values(
                 status="CANCELLED",
                 cancel_reason=request.reason,
-                closed_at_ms=unix_ms(),
+                closed_at_ms=unix_ms(self.capabilities.wms.clock()),
                 pending=True,
             )
         )
