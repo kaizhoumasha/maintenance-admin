@@ -264,22 +264,14 @@ async def test_terminal_task_keeps_original_production_rack_pending(
 
 
 async def test_force_closed_task_clears_task_pending_after_completion_confirm(
-    manual_host, manual_completion_tools, monkeypatch
+    manual_completion_tools,
 ):
-    from datetime import UTC, datetime
-
     from app.businesses._components.sorting_task.ports import ForceCloseRequest
 
-    flow = manual_host
-
-    def clock():
-        return datetime.now(UTC)
-
-    monkeypatch.setattr(flow.host.capabilities.wms, "clock", clock)
-    monkeypatch.setattr(flow.task.capabilities.wms, "clock", clock)
+    flow = manual_completion_tools
     await flow.ready()
     await flow.plan(faces=(), target=dict(rack_id="TRANSFER", rack_face="B"))
-    await flow.host.advance("TASK", "T1")
+    await flow.confirm()
     rack = (await flow.rows("rack"))[0]
     await flow.rack_outcome(face="B")
     await flow.host.advance("MANUAL_RACK", rack["id"])
@@ -297,7 +289,7 @@ async def test_force_closed_task_clears_task_pending_after_completion_confirm(
         )
     assert result == {"task_id": "T1", "status": "CANCELLED", "idempotent": False}
     await flow.confirmation_response(dict(result="COMPLETED"))
-    assert await flow.host.advance("TASK", "T1") == "CANCELLED"
+    assert await flow.confirm() == "CANCELLED"
     task = (await flow.rows("task"))[0]
     assert task["status"] == "CANCELLED"
     assert not task["pending"]
@@ -306,22 +298,14 @@ async def test_force_closed_task_clears_task_pending_after_completion_confirm(
 
 
 async def test_force_closed_task_does_not_crash_on_in_progress_completion(
-    manual_host, manual_completion_tools, monkeypatch
+    manual_completion_tools,
 ):
-    from datetime import UTC, datetime
-
     from app.businesses._components.sorting_task.ports import ForceCloseRequest
 
-    flow = manual_host
-
-    def clock():
-        return datetime.now(UTC)
-
-    monkeypatch.setattr(flow.host.capabilities.wms, "clock", clock)
-    monkeypatch.setattr(flow.task.capabilities.wms, "clock", clock)
+    flow = manual_completion_tools
     await flow.ready()
     await flow.plan(faces=(), target=dict(rack_id="TRANSFER", rack_face="B"))
-    await flow.host.advance("TASK", "T1")
+    await flow.confirm()
     async with flow.factory.begin() as session:
         component = flow.runtime.services["smt_manual"].components["sorting_task"]
         await component.force_close_task(
@@ -335,29 +319,21 @@ async def test_force_closed_task_does_not_crash_on_in_progress_completion(
             ),
         )
     await flow.confirmation_response(dict(result="BUSINESS_IN_PROGRESS"))
-    assert await flow.host.advance("TASK", "T1") == "CANCELLED"
+    assert await flow.confirm() == "CANCELLED"
     assert not (await flow.rows("task"))[0]["pending"]
-    assert await flow.host.advance("TASK", "T1") == "CANCELLED"
+    assert await flow.confirm() == "CANCELLED"
     assert len(await flow.confirmations()) == 1
 
 
 async def test_force_closed_task_retries_stale_completion_confirm(
-    manual_host, manual_completion_tools, monkeypatch
+    manual_completion_tools,
 ):
-    from datetime import UTC, datetime
-
     from app.businesses._components.sorting_task.ports import ForceCloseRequest
 
-    flow = manual_host
-
-    def clock():
-        return datetime.now(UTC)
-
-    monkeypatch.setattr(flow.host.capabilities.wms, "clock", clock)
-    monkeypatch.setattr(flow.task.capabilities.wms, "clock", clock)
+    flow = manual_completion_tools
     await flow.ready()
     await flow.plan(faces=(), target=dict(rack_id="TRANSFER", rack_face="B"))
-    await flow.host.advance("TASK", "T1")
+    await flow.confirm()
     async with flow.factory.begin() as session:
         component = flow.runtime.services["smt_manual"].components["sorting_task"]
         await component.force_close_task(
@@ -371,9 +347,9 @@ async def test_force_closed_task_retries_stale_completion_confirm(
             ),
         )
     await flow.confirmation_response(dict(result="PLAN_REVISION_STALE", current_plan_revision=1))
-    assert await flow.host.advance("TASK", "T1") == "CANCELLED"
+    assert await flow.confirm() == "CANCELLED"
     assert not (await flow.rows("task"))[0]["pending"]
-    assert await flow.host.advance("TASK", "T1") == "CANCELLED"
+    assert await flow.confirm() == "CANCELLED"
     assert len(await flow.confirmations()) == 1
 
 
