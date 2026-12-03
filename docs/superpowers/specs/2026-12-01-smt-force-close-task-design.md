@@ -1,6 +1,6 @@
 # SMT AUTO / SMT MANUAL WES 侧强制关闭任务设计
 
-> This draft is superseded by [`2026-12-03-smt-force-close-field-priority-design.md`](2026-12-03-smt-force-close-field-priority-design.md). The newer design adopts WMS-owned new-demand closure, logical task-slot handoff, asynchronous old physical responsibility, and field-priority conflict handling.
+> This draft is superseded by [`2026-12-03-smt-force-close-field-priority-design.md`](2026-12-03-smt-force-close-field-priority-design.md). The newer design adopts WMS-owned new-demand closure, logical task-slot handoff, asynchronous old physical responsibility, and field-priority conflict handling. Manual clearing, rack return, and handoff remain external field facts and do not imply a WES public maintenance endpoint.
 
 ## Context
 
