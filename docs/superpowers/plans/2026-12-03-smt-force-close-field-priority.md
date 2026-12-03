@@ -213,7 +213,7 @@ Search `app/controllers/maintenance.py`, `app/services/`, and the RackDispatch s
 
 - [x] **Step 2: Add the contract regression or documentation rule**
 
-Document that `sorting_task.pending=false` may coexist with `RackJob.pending=true`, and that manual storage handoff closes RackJob responsibility while preserving original Transport and WMS identities.
+Document that `sorting_task.pending=false` may coexist with `RackJob.pending=true`, while manual storage handoff remains an external field procedure and preserves original Transport and WMS identities.
 
 - [x] **Step 3: Run lint and focused tests**
 
