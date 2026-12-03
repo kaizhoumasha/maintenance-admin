@@ -272,9 +272,8 @@ async def test_force_closed_task_clears_task_pending_after_completion_confirm(
     await flow.ready()
     await flow.bin_plan(cancel=True)
     await flow.confirm()
-    component = flow.runtime.services["smt_manual"].components["sorting_task"]
     async with flow.factory.begin() as session:
-        result = await component.force_close_task(
+        result = await flow.task.force_close_task(
             session,
             ForceCloseRequest(
                 task_id="T1",
@@ -303,8 +302,7 @@ async def test_force_closed_task_does_not_crash_on_in_progress_completion(
     await flow.bin_plan(cancel=True)
     await flow.confirm()
     async with flow.factory.begin() as session:
-        component = flow.runtime.services["smt_manual"].components["sorting_task"]
-        await component.force_close_task(
+        await flow.task.force_close_task(
             session,
             ForceCloseRequest(
                 task_id="T1",
@@ -331,8 +329,7 @@ async def test_force_closed_task_retries_stale_completion_confirm(
     await flow.bin_plan(cancel=True)
     await flow.confirm()
     async with flow.factory.begin() as session:
-        component = flow.runtime.services["smt_manual"].components["sorting_task"]
-        await component.force_close_task(
+        await flow.task.force_close_task(
             session,
             ForceCloseRequest(
                 task_id="T1",
