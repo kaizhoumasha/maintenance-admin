@@ -661,6 +661,8 @@ class Outbound:
         )
         handoff = None
         for original in outstanding:
+            if original.task_id != plate.task_id:
+                continue
             put = (original.source_arrival_snapshot or {}).get("put_command", {})
             if put.get("params", {}).get("source") == SCAN and await self._result(
                 session, original, "put"
