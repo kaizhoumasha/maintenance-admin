@@ -803,6 +803,8 @@ class TaskFlow:
         await session.refresh(task)
         if task.status == "COMPLETED":
             return task.status
+        if task.status == "CANCELLED" and not task.pending:
+            return task.status
         confirmations = tuple(
             await session.scalars(
                 select(AutoTaskRequest)
@@ -846,6 +848,7 @@ class TaskFlow:
             if (
                 decision.result == "PLAN_REVISION_STALE"
                 and decision.current_plan_revision <= original.requested_plan_revision
+                and task.status != "CANCELLED"
             ):
                 return "CONFIRMING"
             if task.status == "CANCELLED":
@@ -858,7 +861,7 @@ class TaskFlow:
                 original.completion_result = decision.model_dump(exclude_none=True)
                 original.consumed_at_ms = now_ms
                 original.unresolved = False
-                if decision.result == "COMPLETED":
+                if decision.result in {"COMPLETED", "PLAN_REVISION_STALE"}:
                     task.pending = False
                 await session.flush()
                 return task.status

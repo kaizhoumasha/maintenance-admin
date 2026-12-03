@@ -590,6 +590,8 @@ class SmtManualTaskFlow:
             return "NOT_FOUND"
         if task["status"] not in {"PREPARING", "EXECUTING", "CANCELLED"}:
             return task["status"]
+        if task["status"] == "CANCELLED" and not task["pending"]:
+            return task["status"]
         cancelled = task["status"] == "CANCELLED"
         now_ms = unix_ms(self.capabilities.wms.clock())
         if not task["prepare_accepted"]:
@@ -830,7 +832,7 @@ class SmtManualTaskFlow:
                     else None,
                 )
             )
-            if cancelled and decision.result == "COMPLETED":
+            if cancelled and decision.result in {"COMPLETED", "PLAN_REVISION_STALE"}:
                 await self.repository.save_task(session, task_id, pending=False)
             if state == "COMPLETED" and not cancelled:
                 await self.repository.save_task(
@@ -856,6 +858,7 @@ class SmtManualTaskFlow:
                 confirmation["decision_code"] == "PLAN_REVISION_STALE"
                 and task["plan_revision"]
                 < confirmation["response"]["data"]["current_plan_revision"]
+                and not cancelled
             ):
                 return task["status"]
             if (

@@ -314,6 +314,34 @@ async def test_force_closed_task_does_not_crash_on_in_progress_completion(
     assert await flow.host.advance("TASK", "T1") == "CANCELLED"
 
 
+async def test_force_closed_task_retries_stale_completion_confirm(
+    manual_host, manual_completion_tools
+):
+    from app.businesses._components.sorting_task.ports import ForceCloseRequest
+
+    flow = manual_host
+    await flow.ready()
+    await flow.plan(faces=(), target=dict(rack_id="TRANSFER", rack_face="B"))
+    await flow.host.advance("TASK", "T1")
+    async with flow.factory.begin() as session:
+        component = flow.runtime.services["smt_manual"].components["sorting_task"]
+        await component.force_close_task(
+            session,
+            ForceCloseRequest(
+                task_id="T1",
+                reason="WMS_FORCE_CANCEL_SYNC",
+                source="WMS_MANUAL_CONFIRMATION",
+                operator="test",
+                evidence={},
+            ),
+        )
+    await flow.confirmation_response(dict(result="PLAN_REVISION_STALE", current_plan_revision=1))
+    assert await flow.host.advance("TASK", "T1") == "CANCELLED"
+    assert not (await flow.rows("task"))[0]["pending"]
+    assert await flow.host.advance("TASK", "T1") == "CANCELLED"
+    assert len(await flow.confirmations()) == 1
+
+
 @pytest.mark.parametrize("limit", [None, True, False, 0, -1, 1.5, "1"])
 async def test_invalid_sweep_limit_opens_no_transaction(limit):
     factory = Mock(side_effect=AssertionError("invalid input must not open a transaction"))
