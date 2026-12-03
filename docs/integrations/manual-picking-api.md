@@ -305,6 +305,8 @@ WMS → WES 均为 `POST {{WES_BASE_URL}}/api/v1/wms/events`；WES → WMS 的�
 <a id="manual-cancel"></a>
 ### 2.5 任务取消与计划成员撤销
 
+WES 侧强制关闭只结束任务级 WMS 业务需求。任务可先进入 `CANCELLED` 并清除任务级 pending，已提交的 RackJob、Transport、ECS、SCAN3/SCAN4、Return_batch 和 drain 责任继续沿原身份异步收口。后续任务复用逻辑执行槽，旧任务历史业务状态不作为新任务门禁，现场物理冲突由人工处理。
+
 | 项目 | 值 |
 | --- | --- |
 | 方向 / 端点 | WMS → WES，`POST /api/v1/wms/events` |

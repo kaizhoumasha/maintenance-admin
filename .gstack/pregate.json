@@ -1,0 +1,19 @@
+{
+  "$schema": "https://github.com/garrytan/gstack/blob/main/docs/pregate.md#pregate-v1",
+  "runner": "uv run pytest {files}",
+  "timeout_s": 1200,
+  "stall_timeout_s": 300,
+  "run_profiles": {
+    "ci/pytest": {
+      "workflow": "ci.yml",
+      "events": ["pull_request", "workflow_dispatch"],
+      "jobs": ["lint", "pytest", "test-summary"],
+      "artifact": "tested-tree",
+      "os": "Linux"
+    }
+  },
+  "remote_gate_runs": {
+    "profiles": ["ci/pytest"],
+    "inventory": "git ls-files 'tests/**/*.py'"
+  }
+}

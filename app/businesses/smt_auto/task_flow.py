@@ -801,7 +801,9 @@ class TaskFlow:
             return "NOT_FOUND"
         await lock_line(session, self.dispatch, task.work_line_id)
         await session.refresh(task)
-        if task.status in {"COMPLETED", "CANCELLED"}:
+        if task.status == "COMPLETED":
+            return task.status
+        if task.status == "CANCELLED" and not task.pending:
             return task.status
         confirmations = tuple(
             await session.scalars(
@@ -846,8 +848,22 @@ class TaskFlow:
             if (
                 decision.result == "PLAN_REVISION_STALE"
                 and decision.current_plan_revision <= original.requested_plan_revision
+                and task.status != "CANCELLED"
             ):
                 return "CONFIRMING"
+            if task.status == "CANCELLED":
+                original.response_snapshot = {
+                    "http_status": result.http_status,
+                    "code": result.response_code,
+                    "timestamp": result.response_timestamp,
+                    "data": result.response_data,
+                }
+                original.completion_result = decision.model_dump(exclude_none=True)
+                original.consumed_at_ms = now_ms
+                original.unresolved = False
+                task.pending = False
+                await session.flush()
+                return task.status
             original.response_snapshot = {
                 "http_status": result.http_status,
                 "code": result.response_code,

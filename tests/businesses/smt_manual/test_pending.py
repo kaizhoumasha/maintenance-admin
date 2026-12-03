@@ -232,9 +232,17 @@ async def test_terminal_task_stops_original_scheduling_pending(
 
 
 async def test_terminal_task_keeps_original_production_rack_pending(
-    manual_host, manual_completion_tools
+    manual_host, manual_completion_tools, monkeypatch
 ):
+    from datetime import UTC, datetime
+
     flow = manual_host
+
+    def clock():
+        return datetime.now(UTC)
+
+    monkeypatch.setattr(flow.host.capabilities.wms, "clock", clock)
+    monkeypatch.setattr(flow.task.capabilities.wms, "clock", clock)
     await flow.ready()
     await flow.plan(faces=(), target=dict(rack_id="TRANSFER", rack_face="B"))
     await flow.host.advance("TASK", "T1")
@@ -253,6 +261,86 @@ async def test_terminal_task_keeps_original_production_rack_pending(
         original["operation_id"]
     ]
     assert (await flow.rows("rack"))[0]["task_id"] == "T1"
+
+
+async def test_force_closed_task_clears_task_pending_after_completion_confirm(
+    manual_completion_tools,
+):
+    from app.businesses._components.sorting_task.ports import ForceCloseRequest
+
+    flow = manual_completion_tools
+    await flow.ready()
+    await flow.bin_plan(cancel=True)
+    async with flow.factory.begin() as session:
+        result = await flow.task.force_close_task(
+            session,
+            ForceCloseRequest(
+                task_id="T1",
+                reason="WMS_FORCE_CANCEL_SYNC",
+                source="WMS_MANUAL_CONFIRMATION",
+                operator="test",
+                evidence={},
+            ),
+        )
+    assert result == {"task_id": "T1", "status": "CANCELLED", "idempotent": False}
+    await flow.confirmation_response(dict(result="COMPLETED"))
+    assert await flow.confirm() == "CANCELLED"
+    task = (await flow.rows("task"))[0]
+    assert task["status"] == "CANCELLED"
+    assert not task["pending"]
+    assert (await flow.rows("confirmation"))[0]["state"] == "CONSUMED"
+
+
+async def test_force_closed_task_does_not_crash_on_in_progress_completion(
+    manual_completion_tools,
+):
+    from app.businesses._components.sorting_task.ports import ForceCloseRequest
+
+    flow = manual_completion_tools
+    await flow.ready()
+    await flow.bin_plan(cancel=True)
+    async with flow.factory.begin() as session:
+        await flow.task.force_close_task(
+            session,
+            ForceCloseRequest(
+                task_id="T1",
+                reason="WMS_FORCE_CANCEL_SYNC",
+                source="WMS_MANUAL_CONFIRMATION",
+                operator="test",
+                evidence={},
+            ),
+        )
+    await flow.confirmation_response(dict(result="BUSINESS_IN_PROGRESS"))
+    assert await flow.confirm() == "CANCELLED"
+    assert not (await flow.rows("task"))[0]["pending"]
+    assert await flow.confirm() == "CANCELLED"
+    assert len(await flow.confirmations()) == 1
+
+
+async def test_force_closed_task_retries_stale_completion_confirm(
+    manual_completion_tools,
+):
+    from app.businesses._components.sorting_task.ports import ForceCloseRequest
+
+    flow = manual_completion_tools
+    await flow.ready()
+    await flow.bin_plan(cancel=True)
+    async with flow.factory.begin() as session:
+        await flow.task.force_close_task(
+            session,
+            ForceCloseRequest(
+                task_id="T1",
+                reason="WMS_FORCE_CANCEL_SYNC",
+                source="WMS_MANUAL_CONFIRMATION",
+                operator="test",
+                evidence={},
+            ),
+        )
+    await flow.confirmation_response(dict(result="PLAN_REVISION_STALE", current_plan_revision=1))
+    assert await flow.confirm() == "CANCELLED"
+    assert not (await flow.rows("task"))[0]["pending"]
+    assert await flow.confirm() == "CANCELLED"
+    assert len(await flow.confirmations()) == 1
 
 
 @pytest.mark.parametrize("limit", [None, True, False, 0, -1, 1.5, "1"])

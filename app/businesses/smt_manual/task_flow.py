@@ -96,7 +96,6 @@ class SmtManualTaskFlow:
                 .where(task_table.c.task_id == request.task_id)
                 .values(
                     confirmation_operation_id=operation_id,
-                    confirmation_message_id=message.message_id,
                 )
             )
         await session.execute(
@@ -105,7 +104,7 @@ class SmtManualTaskFlow:
             .values(
                 status="CANCELLED",
                 cancel_reason=request.reason,
-                closed_at_ms=unix_ms(),
+                closed_at_ms=unix_ms(self.capabilities.wms.clock()),
                 pending=True,
             )
         )
@@ -591,6 +590,8 @@ class SmtManualTaskFlow:
             return "NOT_FOUND"
         if task["status"] not in {"PREPARING", "EXECUTING", "CANCELLED"}:
             return task["status"]
+        if task["status"] == "CANCELLED" and not task["pending"]:
+            return task["status"]
         cancelled = task["status"] == "CANCELLED"
         now_ms = unix_ms(self.capabilities.wms.clock())
         if not task["prepare_accepted"]:
@@ -708,6 +709,7 @@ class SmtManualTaskFlow:
             response = confirmation["response"]
             result = None
             reason = None
+            received_decision = response is not None
             http_status = 200
             if response is None:
                 result = await self.capabilities.wms.get_result(
@@ -736,6 +738,7 @@ class SmtManualTaskFlow:
                         else {}
                     ),
                 )
+                received_decision = result.response_data is not None
             if reason is None:
                 try:
                     decision = CompletionDecision.parse(
@@ -747,12 +750,16 @@ class SmtManualTaskFlow:
                     ):
                         raise ValueError("STALE must exceed the original requested revision")
                 except ValueError:
-                    if result is None or not result.delivery_terminal:
+                    if not cancelled and (result is None or not result.delivery_terminal):
                         return task["status"]
                     reason = (
                         "INVALID_COMPLETION_DECISION"
-                        if (http_status, result.response_code) == (200, "DECIDED")
-                        else "COMPLETION_DELIVERY_TERMINAL"
+                        if cancelled
+                        else (
+                            "INVALID_COMPLETION_DECISION"
+                            if (http_status, result.response_code) == (200, "DECIDED")
+                            else "COMPLETION_DELIVERY_TERMINAL"
+                        )
                     )
             if reason is not None:
                 await session.execute(
@@ -763,19 +770,27 @@ class SmtManualTaskFlow:
                         table.c.task_id == task_id,
                     )
                     .values(
-                        state="CONFLICT",
+                        state="CONSUMED" if cancelled and received_decision else "CONFLICT",
                         decision_code=reason,
                         saved_at_ms=now_ms,
                         response={
                             **response,
                             "http_status": http_status,
-                            "delivery_status": result.delivery_status,
-                            "delivery_uncertain": result.delivery_uncertain,
-                            "fail_reason": result.fail_reason,
-                            "response_state": result.response_state,
+                            **(
+                                {
+                                    "delivery_status": result.delivery_status,
+                                    "delivery_uncertain": result.delivery_uncertain,
+                                    "fail_reason": result.fail_reason,
+                                    "response_state": result.response_state,
+                                }
+                                if result is not None
+                                else {}
+                            ),
                         },
                     )
                 )
+                if cancelled and received_decision:
+                    await self.repository.save_task(session, task_id, pending=False)
                 return task["status"]
             state = decision.result
             notices = self.repository.tables["input"]
@@ -806,7 +821,9 @@ class SmtManualTaskFlow:
                         .values(response=response)
                     )
                 return task["status"]
-            if state == "COMPLETED" and (cancelled or not ready or basis != confirmation["basis"]):
+            if state == "COMPLETED" and (
+                not cancelled and (not ready or basis != confirmation["basis"])
+            ):
                 state = "CONFLICT"
             await session.execute(
                 table.update()
@@ -829,7 +846,9 @@ class SmtManualTaskFlow:
                     else None,
                 )
             )
-            if state == "COMPLETED":
+            if cancelled:
+                await self.repository.save_task(session, task_id, pending=False)
+            if state == "COMPLETED" and not cancelled:
                 await self.repository.save_task(
                     session, task_id, status="COMPLETED", closed_at_ms=now_ms
                 )
@@ -853,10 +872,12 @@ class SmtManualTaskFlow:
                 confirmation["decision_code"] == "PLAN_REVISION_STALE"
                 and task["plan_revision"]
                 < confirmation["response"]["data"]["current_plan_revision"]
+                and not cancelled
             ):
                 return task["status"]
             if (
                 confirmation["decision_code"] == "BUSINESS_IN_PROGRESS"
+                and confirmation["due_at_ms"] is not None
                 and now_ms < confirmation["due_at_ms"]
                 and basis == confirmation["basis"]
             ):

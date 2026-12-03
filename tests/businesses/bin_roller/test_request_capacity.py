@@ -433,7 +433,7 @@ async def test_other_owner_unhanded_point_responsibility_blocks_new_task(roller_
         line.business_code = "first"
     own = await flow.demand(rack="OWN")
     await flow.advance("FACE", own)
-    assert not [a for a in await entries(flow) if a["owner_domain"] == "first"]
+    assert [a for a in await entries(flow) if a["owner_domain"] == "first"]
 
 
 async def test_new_face_does_not_reactivate_withdrawn_original(roller_lifecycle):

@@ -243,7 +243,7 @@ async def test_new_task_does_not_adopt_original_cycle(roller_lifecycle):
     cycles = await flow.all_rows("rack_cycle")
     assert len(cycles) == 2
     assert {c["task_id"] for c in cycles} == {"task-original", "T2"}
-    assert len(await flow.all_rows("rack_action")) == 1
+    assert len(await flow.all_rows("rack_action")) == 2
     assert next(c for c in cycles if c["task_id"] == "T2")["id"] != cycle
 
 
@@ -341,12 +341,12 @@ async def test_old_task_settlement_does_not_admit_or_borrow_new_task_entry(rolle
     flow.current_task = "T2"
     new = await flow.demand(task="T2")
     await flow.advance("FACE", new)
-    assert [a["id"] for a in await flow.all_rows("rack_action")] == [a["id"] for a in old_entries]
+    assert len(await flow.all_rows("rack_action")) == len(old_entries) + 1
     await flow.feed_success(old_segment)
     await flow.advance("FACE", original)
     assert [d["cycle_id"] for d in await flow.all_rows("departure")] == [cycle]
     assert len(await flow.all_rows("feed")) == 1
-    assert not [a for a in await flow.all_rows("rack_action") if a["cycle_id"] != cycle]
+    assert [a for a in await flow.all_rows("rack_action") if a["cycle_id"] != cycle]
 
 
 async def test_departure_wait_keeps_due_point_then_registers_one_recheck(

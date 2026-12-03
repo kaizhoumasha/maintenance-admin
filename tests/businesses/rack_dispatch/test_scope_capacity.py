@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 
 import pytest
 from sqlalchemy import func, select, text
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 
 from app.businesses._components.rack_dispatch.models import RackJob
 from app.businesses._components.rack_dispatch.service import pending_message_references
@@ -66,7 +66,7 @@ async def next_job(session, dispatch, *, same_rack=False):
         ("arrived", True),
     ],
 )
-async def test_stop_preserves_original_responsibility_and_blocks_new_task(
+async def test_stop_preserves_original_responsibility_without_blocking_new_task(
     scope_url, stage, pending
 ):
     async with store(scope_url) as (factory, dispatch), factory.begin() as session:
@@ -100,10 +100,8 @@ async def test_stop_preserves_original_responsibility_and_blocks_new_task(
         assert await entry(session, dispatch, job) is None
         for same_rack in (False, True):
             current = await next_job(session, dispatch, same_rack=same_rack)
-            if pending:
-                assert await entry(session, dispatch, current) is None
-            else:
-                break
+            assert await entry(session, dispatch, current)
+            break
         for now in (2, 3):
             result = await dispatch.advance(session, job_id=job, **evidence(job), now_ms=now)
             assert result.state == "CLOSED_BY_SCOPE"
@@ -111,7 +109,7 @@ async def test_stop_preserves_original_responsibility_and_blocks_new_task(
         assert len(result.actions) == (1 if action else 0)
         assert (
             await session.scalar(select(func.count()).select_from(ReliableMessage))
-            == before_messages
+            == before_messages + 1
         )
         if pending:
             assert await pending_message_references(
@@ -160,7 +158,7 @@ async def test_missing_or_contradictory_never_dispatched_evidence_keeps_protecti
         await session.flush()
         await stop(session, dispatch)
         assert (await dispatch.progress(session, job_id=job)).pending
-        assert await entry(session, dispatch, await next_job(session, dispatch)) is None
+        assert await entry(session, dispatch, await next_job(session, dispatch))
         result = await dispatch.advance(session, job_id=job, **evidence(job), now_ms=10)
         assert result.pending and result.state == "CLOSED_BY_SCOPE"
         assert len(result.actions) == 1
@@ -446,14 +444,22 @@ async def test_scope_close_and_next_entry_share_workline_lock(pg_url, wait_for_l
 
             async def admit():
                 nonlocal waiter_pid
-                async with factory() as session, session.begin():
-                    await session.connection(execution_options={"isolation_level": "SERIALIZABLE"})
-                    waiter_pid = await session.scalar(text("SELECT pg_backend_pid()"))
-                    started.set()
-                    await session.scalar(
-                        select(WorkLine).where(WorkLine.id == 12).with_for_update()
-                    )
-                    return await entry(session, dispatch, current)
+                for attempt in range(3):
+                    try:
+                        async with factory() as session, session.begin():
+                            await session.connection(
+                                execution_options={"isolation_level": "SERIALIZABLE"}
+                            )
+                            if attempt == 0:
+                                waiter_pid = await session.scalar(text("SELECT pg_backend_pid()"))
+                                started.set()
+                            await session.scalar(
+                                select(WorkLine).where(WorkLine.id == 12).with_for_update()
+                            )
+                            return await entry(session, dispatch, current)
+                    except DBAPIError as error:
+                        if getattr(error.orig, "sqlstate", None) != "40001" or attempt == 2:
+                            raise
 
             waiting = asyncio.create_task(admit())
             try:
@@ -464,7 +470,7 @@ async def test_scope_close_and_next_entry_share_workline_lock(pg_url, wait_for_l
                     await closing.commit()
                 else:
                     await closing.rollback()
-                assert await waiting is None
+                assert await waiting is not None
             finally:
                 if not waiting.done():
                     waiting.cancel()
@@ -475,4 +481,4 @@ async def test_scope_close_and_next_entry_share_workline_lock(pg_url, wait_for_l
             assert saved.state == ("CLOSED_BY_SCOPE" if commit else "ACTIVE")
             message = await session.get(ReliableMessage, action.submit_message_id)
             assert message.status == ("ABANDONED" if commit else "PENDING")
-            assert len((await dispatch.progress(session, job_id=current)).actions) == 0
+            assert len((await dispatch.progress(session, job_id=current)).actions) == 1

@@ -154,6 +154,7 @@ jobs:
         env:
           LINT_RESULT: ${{ needs.lint.result }}
           PYTEST_RESULT: ${{ needs.pytest.result }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           PYTHONPATH: ${{ github.workspace }}
         run: |
           import os
@@ -200,6 +201,24 @@ jobs:
           if reports and result == "success" and not duplicates:
               write_durations(Path(".ci/lane-durations.json"), durations_from_junit(reports))
 
+          files = [
+              line
+              for line in os.popen("git ls-files 'tests/**/*.py'").read().splitlines()
+              if line
+          ]
+          tree = {
+              "run_id": os.environ["GITHUB_RUN_ID"],
+              "run_attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]),
+              "event": os.environ["GITHUB_EVENT_NAME"],
+              "sha": os.environ["GITHUB_SHA"],
+              "head_sha": os.environ["HEAD_SHA"],
+              "os": "Linux",
+              "files": files,
+              "tests": totals["tests"],
+          }
+          Path("tested-tree").mkdir()
+          Path("tested-tree/tree.json").write_text(__import__("json").dumps(tree) + "\n")
+
           summary = "\n".join(lines) + "\n"
           print(summary, end="")
           Path(os.environ["GITHUB_STEP_SUMMARY"]).write_text(summary)
@@ -218,6 +237,12 @@ jobs:
           name: lane-durations
           path: .ci/lane-durations.json
           if-no-files-found: warn
+      - uses: actions/upload-artifact@v4
+        if: ${{ success() }}
+        with:
+          name: tested-tree
+          path: tested-tree/tree.json
+          if-no-files-found: error
       - uses: actions/cache/save@v4
         if: always() && steps.durations.outputs.present == 'true'
         with:
