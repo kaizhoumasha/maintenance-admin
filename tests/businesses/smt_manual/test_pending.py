@@ -237,7 +237,12 @@ async def test_terminal_task_keeps_original_production_rack_pending(
     from datetime import UTC, datetime
 
     flow = manual_host
-    monkeypatch.setattr(flow.host.capabilities.wms, "clock", lambda: datetime.now(UTC))
+
+    def clock():
+        return datetime.now(UTC)
+
+    monkeypatch.setattr(flow.host.capabilities.wms, "clock", clock)
+    monkeypatch.setattr(flow.task.capabilities.wms, "clock", clock)
     await flow.ready()
     await flow.plan(faces=(), target=dict(rack_id="TRANSFER", rack_face="B"))
     await flow.host.advance("TASK", "T1")
@@ -266,7 +271,12 @@ async def test_force_closed_task_clears_task_pending_after_completion_confirm(
     from app.businesses._components.sorting_task.ports import ForceCloseRequest
 
     flow = manual_host
-    monkeypatch.setattr(flow.host.capabilities.wms, "clock", lambda: datetime.now(UTC))
+
+    def clock():
+        return datetime.now(UTC)
+
+    monkeypatch.setattr(flow.host.capabilities.wms, "clock", clock)
+    monkeypatch.setattr(flow.task.capabilities.wms, "clock", clock)
     await flow.ready()
     await flow.plan(faces=(), target=dict(rack_id="TRANSFER", rack_face="B"))
     await flow.host.advance("TASK", "T1")
@@ -303,7 +313,12 @@ async def test_force_closed_task_does_not_crash_on_in_progress_completion(
     from app.businesses._components.sorting_task.ports import ForceCloseRequest
 
     flow = manual_host
-    monkeypatch.setattr(flow.host.capabilities.wms, "clock", lambda: datetime.now(UTC))
+
+    def clock():
+        return datetime.now(UTC)
+
+    monkeypatch.setattr(flow.host.capabilities.wms, "clock", clock)
+    monkeypatch.setattr(flow.task.capabilities.wms, "clock", clock)
     await flow.ready()
     await flow.plan(faces=(), target=dict(rack_id="TRANSFER", rack_face="B"))
     await flow.host.advance("TASK", "T1")
@@ -334,7 +349,12 @@ async def test_force_closed_task_retries_stale_completion_confirm(
     from app.businesses._components.sorting_task.ports import ForceCloseRequest
 
     flow = manual_host
-    monkeypatch.setattr(flow.host.capabilities.wms, "clock", lambda: datetime.now(UTC))
+
+    def clock():
+        return datetime.now(UTC)
+
+    monkeypatch.setattr(flow.host.capabilities.wms, "clock", clock)
+    monkeypatch.setattr(flow.task.capabilities.wms, "clock", clock)
     await flow.ready()
     await flow.plan(faces=(), target=dict(rack_id="TRANSFER", rack_face="B"))
     await flow.host.advance("TASK", "T1")

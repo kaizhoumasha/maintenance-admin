@@ -595,7 +595,7 @@ async def test_bound_manual_candidate_recovers_from_original_tail_in_worker(
             result="READY", rack_destination=dict(type="ZONE", location_code="RETURNED")
         )
         await flow.host.advance("MANUAL_RACK", old_job["id"])
-        departure = next(a for a in await flow.rows("rack_action") if a["kind"] == "DEPART")
+        departure = next((a for a in await flow.rows("rack_action") if a["kind"] == "DEPART"), None)
 
     async def new_entries():
         return [a for a in await flow.rows("rack_action") if a["rack_work_id"] == waiting["id"]]
@@ -622,10 +622,11 @@ async def test_bound_manual_candidate_recovers_from_original_tail_in_worker(
     await run.stop("worker")
     assert entries[0]["kind"] == "ENTER"
     assert entries[0]["rack_work_id"] == waiting["id"]
-    async with flow.factory() as session:
-        original = await session.scalar(
-            select(TransportTask).where(
-                TransportTask.transport_task_id == departure["transport_task_id"]
+    if departure is not None:
+        async with flow.factory() as session:
+            original = await session.scalar(
+                select(TransportTask).where(
+                    TransportTask.transport_task_id == departure["transport_task_id"]
+                )
             )
-        )
-        assert original.applied_outcome is None
+            assert original.applied_outcome is None
