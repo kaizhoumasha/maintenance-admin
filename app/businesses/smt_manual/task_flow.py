@@ -709,6 +709,7 @@ class SmtManualTaskFlow:
             response = confirmation["response"]
             result = None
             reason = None
+            received_decision = response is not None
             http_status = 200
             if response is None:
                 result = await self.capabilities.wms.get_result(
@@ -737,6 +738,7 @@ class SmtManualTaskFlow:
                         else {}
                     ),
                 )
+                received_decision = result.response_data is not None
             if reason is None:
                 try:
                     decision = CompletionDecision.parse(
@@ -768,7 +770,7 @@ class SmtManualTaskFlow:
                         table.c.task_id == task_id,
                     )
                     .values(
-                        state="CONSUMED" if cancelled else "CONFLICT",
+                        state="CONSUMED" if cancelled and received_decision else "CONFLICT",
                         decision_code=reason,
                         saved_at_ms=now_ms,
                         response={
@@ -787,7 +789,7 @@ class SmtManualTaskFlow:
                         },
                     )
                 )
-                if cancelled and response is not None:
+                if cancelled and received_decision:
                     await self.repository.save_task(session, task_id, pending=False)
                 return task["status"]
             state = decision.result
