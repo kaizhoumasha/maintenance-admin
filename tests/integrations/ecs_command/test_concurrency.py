@@ -11,7 +11,7 @@ from app.integrations.ecs_command.protocol import PROTOCOL
 from app.integrations.ecs_command.result import receive_ecs_result
 from app.models import IntegrationExchange, IntegrationRecord, ReliableMessage
 from app.reliable.store import MessageStore
-from tests.helpers import EcsMove
+from tests.helpers import EcsMove, clear_integration_history
 
 
 async def create(ecs, session):
@@ -113,15 +113,14 @@ async def test_projection_failure_rolls_back_both_records_and_maintenance_contin
 async def test_missing_command_quarantines_snapshot_without_repeated_error(
     ecs, caplog, monkeypatch
 ):
-    from sqlalchemy import delete
-
     from app.core import get_settings
 
     async with ecs.factory.begin() as session:
         await create(ecs, session)
-        await session.execute(
-            delete(IntegrationExchange).where(IntegrationExchange.role == "ECS_COMMAND")
+        exchange_ids = await session.scalars(
+            select(IntegrationExchange.id).where(IntegrationExchange.role == "ECS_COMMAND")
         )
+        await clear_integration_history(session, exchange_ids)
     monkeypatch.setattr(get_settings(), "INTEGRATION_RUNTIME_AUTHORITY", True)
 
     store = MessageStore(
@@ -151,8 +150,6 @@ async def test_missing_command_quarantines_snapshot_without_repeated_error(
 async def test_missing_command_does_not_clear_started_send(ecs, caplog, monkeypatch):
     from datetime import UTC, datetime, timedelta
 
-    from sqlalchemy import delete
-
     from app.core import get_settings
 
     async with ecs.factory.begin() as session:
@@ -165,9 +162,10 @@ async def test_missing_command_does_not_clear_started_send(ecs, caplog, monkeypa
         message.lease_not_started = False
         message.dispatch_started_at = now - timedelta(seconds=2)
         message.delivery_uncertain = True
-        await session.execute(
-            delete(IntegrationExchange).where(IntegrationExchange.role == "ECS_COMMAND")
+        exchange_ids = await session.scalars(
+            select(IntegrationExchange.id).where(IntegrationExchange.role == "ECS_COMMAND")
         )
+        await clear_integration_history(session, exchange_ids)
     monkeypatch.setattr(get_settings(), "INTEGRATION_RUNTIME_AUTHORITY", True)
 
     store = MessageStore(
