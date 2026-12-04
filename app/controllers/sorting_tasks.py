@@ -8,6 +8,7 @@ from app.core.errors import AppError, ErrorCode
 from app.core.routing import new_router
 from app.models import AuditLog
 from app.schemas.sorting_task import SortingTaskForceCloseIn, SortingTaskForceCloseOut
+from app.services.asset_audit import mutation
 
 router = new_router(prefix="/sorting-tasks", tags=["sorting-tasks"])
 
@@ -30,7 +31,7 @@ async def force_close_task(
         component = getattr(service, "components", {}).get("sorting_task")
         if component is None:
             continue
-        async with session.begin():
+        async with mutation(session):
             owner = await component.read_task_owner(session, task_id=task_id)
             if owner is None:
                 continue
