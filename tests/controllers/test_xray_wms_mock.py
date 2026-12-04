@@ -134,6 +134,7 @@ async def test_count_and_ccd_use_measured_quantity_and_this_reels_label(mock_pee
         label = response.json()["data"]["label_variables"]
         assert label["QQTYPC"] == str(qty)
         assert label["PHHPN"] == barcode.split(",")[0][1:]
+        assert label["QrCode"] == label["SPKG"]
         labels.append(label["SPKG"])
         verified = await decide(
             "verify",

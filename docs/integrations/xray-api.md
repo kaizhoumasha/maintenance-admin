@@ -161,7 +161,7 @@ WMS 决定和事实沿用现有公共信封，请求使用 `operation_id/operati
 
 示例的身份、时间和位置为开发样例，正式绑定和目标映射由工作线配置提供。ECS 示例描述下划线版合同，现场切换条件见 [6.1](#xray-ecs-cutover)。HTTP 信封、投递及错误分类沿用公共能力；各节字段表定义完整业务 DTO。
 
-WMS 与 ECS 的接口字段统一使用下划线分隔（`snake_case`），涵盖信封、`data`、`params` 及其嵌套对象。标签模板的十个变量名是既有模板内容，按原键原值透传。CCD 复核前的 `barcode` 取入口实读原码，`new_barcode` 取 CCD 实读新码。复核 OK 后，正常出料、到料、选位和搬运使用已复核的实读新码作为 `barcode`。免清点继续使用入口实读码。WMS 授权目标用 `target_locator`，实际去向用 `to_locator`。WES 保存两侧原报文和关联。ECS 原事件统一写作 `event_id`，ECS 命令引用统一写作 `source_event_id`，本次进机身份统一写作 `reel_id`。WES 在内部将这些设备事实与 `operation_id` 关联，WMS 请求 `data` 仅发送各 Operation 所需的业务字段。映射见下表，WMS 字段命名参考 [SMT 自动线选位](../../app/businesses/smt_auto/outbound_contracts.py)和[物料移动报告](../../app/businesses/smt_auto/request/outbound_material_movement_report_v1.py)。
+WMS 与 ECS 的接口字段统一使用下划线分隔（`snake_case`），涵盖信封、`data`、`params` 及其嵌套对象。标签模板包含十个必填变量名及可选的 QrCode，按原键原值透传。CCD 复核前的 `barcode` 取入口实读原码，`new_barcode` 取 CCD 实读新码。复核 OK 后，正常出料、到料、选位和搬运使用已复核的实读新码作为 `barcode`。免清点继续使用入口实读码。WMS 授权目标用 `target_locator`，实际去向用 `to_locator`。WES 保存两侧原报文和关联。ECS 原事件统一写作 `event_id`，ECS 命令引用统一写作 `source_event_id`，本次进机身份统一写作 `reel_id`。WES 在内部将这些设备事实与 `operation_id` 关联，WMS 请求 `data` 仅发送各 Operation 所需的业务字段。映射见下表，WMS 字段命名参考 [SMT 自动线选位](../../app/businesses/smt_auto/outbound_contracts.py)和[物料移动报告](../../app/businesses/smt_auto/request/outbound_material_movement_report_v1.py)。
 
 | WMS 业务字段 | ECS 字段 | 映射要求 |
 | --- | --- | --- |
@@ -533,16 +533,17 @@ WMS 根据原码、实测数量及原模板返回业务决定。本次清点请�
 | 200 / DECIDED | `{"result":"NG","reason_code":"MATERIAL_REJECTED","reason_message":"WMS 判定本盘不能贴标"}` | 登记原排料动作。 |
 | 200 / DECIDED | `{"result":"WAIT","retry_after_ms":1000}` | 按公共 WAIT 规则保持本盘。 |
 
-`label_variables` 固定包含十个键，大小写固定，全部必填且为字符串。除 `Location` 可为空字符串外，其余须非空，所有变量均禁止 NUL。`ID` 须等于原请求的 `template_id`，`SPKG` 采用 Barcode 约束。`QQTYPC` 为数字字符串，`DateTime` 格式为 `yyyy-MM-dd HH:mm:ss`。变量的设备长度约束随模板配置明确，WES 保留原值交付。
+`label_variables` 包含十个必填键及可选的 `QrCode`，大小写固定，全部为字符串。除 `Location` 可为空字符串外，其余已提供变量须非空，所有变量均禁止 NUL。`ID` 须等于原请求的 `template_id`，`SPKG` 采用 Barcode 约束。`QQTYPC` 为数字字符串，`DateTime` 格式为 `yyyy-MM-dd HH:mm:ss`。变量的设备长度约束随模板配置明确，WES 保留原值交付。
 
 | 变量 | 含义与处理 |
 | --- | --- |
-| `ID` | 本地固定模板的标识。使用 2.0.4 的固定标识，与本盘 template_id 一致。 |
+| `ID` | 本盘模板标识。与本盘 `template_id` 一致。 |
 | `PHHPN` / `MMfrPN` / `VVendor` | 客户料号、制造商料号和供应商编号。保留 WMS 原字符串。 |
 | `SPKG` | WMS 给出的新标签码。保存本盘旧码及后续 CCD 实际读到的新码。 |
 | `QQTYPC` | 标签显示数量，保留字符串。它与实测 `actual_qty` 的关系由 WMS 定义。 |
 | `Location` | 标签显示库位，允许空字符串。 |
 | `DDC` / `DateTime` / `LLC` | 日期码、标签日期和批次。业务含义和时区归 WMS，沿用原值。 |
+| `QrCode` | 可选的标签二维码内容，提供时须为非空字符串。 |
 
 <a id="xray-ecs-print"></a>
 #### 2.4.1 APPLY_COUNT_DECISION（OK）命令
