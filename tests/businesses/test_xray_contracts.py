@@ -13,7 +13,7 @@ def scan_data(**overrides):
         "reel_id": "b8fc8936-8c1f-44e4-8196-4b570d0a904d",
         "scan_stage": "ENTRY",
         "scan_status": "OK",
-        "barcode": "PKG-OLD-A",
+        "old_barcode": "PKG-OLD-A",
         "template_id": "CUSTOM-TEMPLATE",
     }
     payload.update(overrides)
@@ -75,7 +75,7 @@ def test_count_data_accepts_custom_template():
         {
             "event_id": "e8b902a0-18c6-4ec5-9715-2a2d237393d4",
             "reel_id": "b8fc8936-8c1f-44e4-8196-4b570d0a904d",
-            "barcode": "PKG-OLD-A",
+            "old_barcode": "PKG-OLD-A",
             "template_id": "CUSTOM-TEMPLATE",
             "count_status": "OK",
             "qty": 1,
