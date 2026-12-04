@@ -1,6 +1,6 @@
 """Correlate physical evidence with this reel's original actions."""
 
-from .contracts import BinActual, LegacyBinActual, RackActual
+from .contracts import BinActual, RackActual
 
 
 def select_events(events):
@@ -34,18 +34,20 @@ def command_evidence(reel, actions, views):
         if data["reel_id"] != reel.reel_id:
             return "RESULT_REEL_CONFLICT"
         params = action["params"]
-        if "barcode" in params and data.get("barcode") != params["barcode"]:
+        result_barcodes = {data.get("old_barcode"), data.get("new_barcode")} - {None}
+        if "barcode" in params and params["barcode"] not in result_barcodes:
             return "RESULT_BARCODE_CONFLICT"
         if view.result["result"] != "SUCCESS":
             continue
         if "decision" in params and data.get("decision") != params["decision"]:
             return "RESULT_DECISION_CONFLICT"
         if stage == "OUTLET":
-            if "rack_locator" in action:
-                model = RackActual
-            else:
-                model = LegacyBinActual if "rack_id" in params["target"] else BinActual
-            target = {key: params["target"][key] for key in model.model_fields}
+            model = (
+                RackActual if params["target"].get("location_type") == "RETURN_RACK" else BinActual
+            )
+            target = {
+                key: params["target"][key] for key in model.model_fields if key in params["target"]
+            }
             if any(data["actual_target"].get(key) != value for key, value in target.items()):
                 return "RESULT_TARGET_CONFLICT"
     return None

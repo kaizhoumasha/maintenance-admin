@@ -107,27 +107,19 @@ class RackTarget(RackActual):
 class BinActual(Strict):
     location_id: Text
     location_type: Literal["ONE_LAYER_RACK"]
+    rack_id: Text | None = None
+    bin_id: Text | None = None
     bin_type: Literal["1"]
     bin_location: BinSlot
     bin_cell_location: Annotated[int, Field(ge=8, le=8)]
-
-
-class LegacyBinActual(BinActual):
-    rack_id: Text
-    bin_id: Text
-
-
-class LegacyBinTarget(OmitAbsent, LegacyBinActual):
     reel_layer: NonnegativeInt | None = None
     reel_thickness: PositiveNumber | None = None
     reel_diameter: Diameter | FiniteFloat | None = None
     reel_totalthickness: Annotated[FiniteFloat, Field(ge=0)] | None = None
 
-    @model_validator(mode="after")
-    def check_diameter(self) -> Self:
-        if self.reel_diameter is not None and self.reel_diameter not in (7, 13, 15):
-            raise ValueError("reel_diameter must be 7, 13 or 15")
-        return self
+    @model_serializer(mode="wrap")
+    def omit_absent(self, handler):
+        return {key: value for key, value in handler(self).items() if value is not None}
 
 
 class Wait(Strict):

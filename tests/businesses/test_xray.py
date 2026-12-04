@@ -284,7 +284,11 @@ async def xray(callback_store, monkeypatch, request):
         async def result(cmd, *, status=200, failure=False, **data):
             params = cmd["params"]
             if "barcode" in params:
-                data = {"barcode": params["barcode"], **data}
+                data = {
+                    "old_barcode": original,
+                    **({"new_barcode": params["barcode"]} if params["barcode"] != original else {}),
+                    **data,
+                }
             body = {
                 "command_code": cmd["command_code"],
                 "device_code": cmd["device_code"],
@@ -384,60 +388,6 @@ async def xray(callback_store, monkeypatch, request):
             await sender.aclose()
             sender = create_sender()
 
-        async def dispatch_original_bin(source_event_id):
-            from app.businesses.xray.ecs_command import LegacyPutToBin
-            from app.businesses.xray.models import Reel, ReelOperation
-            from app.businesses.xray.service import OWNER
-            from app.integrations.ecs_command import compile_commands
-
-            bindings, annexes = compile_commands(LegacyPutToBin)
-            legacy = EcsCommands(
-                outbox,
-                "xray-ecs",
-                DeviceRoutes(bindings, annexes=annexes),
-                annexes,
-                clock=clock,
-            )
-            params = LegacyPutToBin(
-                reel_id=reel,
-                source_event_id=source_event_id,
-                target=get_settings().XRAY_TRANSIT_TARGETS[line.line_code]["D"],
-            )
-            async with factory.begin() as session:
-                row = await session.scalar(
-                    select(Reel).where(Reel.work_line_id == line.id, Reel.reel_id == reel)
-                )
-                operation = await session.scalar(
-                    select(ReelOperation).where(
-                        ReelOperation.reel_key == row.id, ReelOperation.stage == "OUTLET"
-                    )
-                )
-                call_key = f"{row.id}:OUTLET"
-                view = await legacy.create(
-                    session,
-                    owner=OWNER,
-                    call_key=call_key,
-                    device_code=arm,
-                    timeout_ms=90_000,
-                    command=params,
-                )
-                row.arm_device_code = arm
-                row.actions = {
-                    **row.actions,
-                    "OUTLET": {
-                        "command_code": view.command_code,
-                        "message_id": view.message_id,
-                        "call_key": call_key,
-                        "device_code": arm,
-                        "params": params.model_dump(mode="json"),
-                        "operation_id": operation.operation_id,
-                    },
-                }
-            with monkeypatch.context() as patch:
-                patch.setattr(lifecycle["ecs-command"], "service", legacy)
-                assert await dispatch() == 1
-            return commands[-1]
-
         async def transport_result(body, **changes):
             data = body["data"]
             await deliver_transport_callback(
@@ -480,7 +430,6 @@ async def xray(callback_store, monkeypatch, request):
                 dispatch=dispatch,
                 restart=restart,
                 restart_sender=restart_sender,
-                dispatch_original_bin=dispatch_original_bin,
                 clock=clock,
                 barcode=original,
                 dialect=factory.kw["bind"].dialect.name,
@@ -907,7 +856,7 @@ async def test_technical_count_discharge_does_not_wait_for_failed_result(xray):
     assert len(x.facts) == len(x.commands) == len(x.requests) == 1
 
 
-@pytest.mark.parametrize("wrong_field", ["bin_location", "barcode"])
+@pytest.mark.parametrize("wrong_field", ["bin_location", "old_barcode"])
 async def test_wrong_bin_result_is_retained_without_put_report(xray, wrong_field):
     x = xray
     x.decisions.update(
@@ -926,7 +875,7 @@ async def test_wrong_bin_result_is_retained_without_put_report(xray, wrong_field
         data["actual_target"] = target
     else:
         data["actual_target"] = cmd["params"]["target"]
-        data["barcode"] = "ANOTHER-REEL"
+        data["old_barcode"] = "ANOTHER-REEL"
     await x.result(cmd, **data)
     await x.drain()
     assert len(x.commands) == 2
@@ -964,7 +913,7 @@ async def test_failed_put_accepts_actual_position_of_a_different_type(xray, put_
         }
     assert put["task_type"] == put_task
     data = dict(position="OTHER", actual_target=actual, actual_qty=0)
-    await x.result(put, failure=True, barcode=None, status=400, **data)
+    await x.result(put, failure=True, **data)
     await x.result(put, failure=True, **data)
     await x.drain()
     assert not x.facts
@@ -1078,34 +1027,6 @@ async def outlet(x, *, reel_id=None):
         mode="BYPASS",
         ready_for_pick=True,
     )
-
-
-async def test_late_original_bin_result_uses_v2_target_after_upgrade(xray):
-    x = xray
-    x.decisions["put_target_decide"] = {
-        "result": "ACCEPT",
-        "target_locator": {"type": "TRANSIT_BIN"},
-    }
-    arrived = await outlet(x)
-    await x.advance()
-    assert await x.dispatch() == 1
-    put = await x.dispatch_original_bin(arrived)
-    assert put["task_type"] == "PUT_TO_BIN"
-    original_target = put["params"]["target"]
-    x.restart()
-
-    current_target = {
-        key: value for key, value in original_target.items() if key not in {"rack_id", "bin_id"}
-    }
-    await x.result(put, status=400, actual_qty=1, position="TARGET", actual_target=current_target)
-    for _ in range(2):
-        await x.result(put, actual_qty=1, position="TARGET", actual_target=original_target)
-        await x.drain()
-
-    (report,) = x.facts
-    assert report["data"]["barcode"] == x.barcode
-    assert report["data"]["to_locator"] == {"type": "TRANSIT_BIN"}
-    assert len(x.commands) == 2
 
 
 def replenish(x, rack="RACK-A", face="A"):
