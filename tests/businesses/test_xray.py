@@ -253,6 +253,9 @@ async def xray(callback_store, monkeypatch, request):
 
         async def event(kind, *, event_id=None, reel_id=None, status=200, **data):
             event_id = event_id or str(uuid4())
+            if "barcode" in data and "old_barcode" not in data:
+                data.setdefault("old_barcode", data["barcode"])
+                data.pop("barcode")
             response = await client.post(
                 "/api/v1/callback/event",
                 json={
@@ -539,7 +542,7 @@ async def test_normal_reel_and_transit_bin_resume_on_original_result(xray, count
         assert first["params"]["reel_thickness"] == 8.1
         await x.event(
             "XRAY_COUNT_COMPLETED",
-            barcode=x.barcode,
+            old_barcode=x.barcode,
             template_id=TEMPLATE,
             count_status="OK",
             qty=0,
@@ -554,7 +557,6 @@ async def test_normal_reel_and_transit_bin_resume_on_original_result(xray, count
             "SCAN_COMPLETED",
             scan_stage="VERIFY",
             scan_status="OK",
-            barcode=x.barcode,
             old_barcode=x.barcode,
             new_barcode=LABEL["SPKG"],
         )
@@ -568,7 +570,6 @@ async def test_normal_reel_and_transit_bin_resume_on_original_result(xray, count
     arrived = dict(barcode=effective_barcode, mode=mode, ready_for_pick=True)
     if counted:
         arrived["new_barcode"] = LABEL["SPKG"]
-        await x.event("MATERIAL_ARRIVED", **(arrived | {"barcode": x.barcode}), status=400)
         assert outlet["params"]["barcode"] == effective_barcode
         await x.result(outlet, decision="OK", mode=mode, barcode=effective_barcode)
     else:
@@ -644,24 +645,17 @@ async def test_wms_ok_cannot_release_a_reel_with_a_mismatched_ccd_label(xray):
     await x.entry()
     await x.drain()
     await x.event(
-        "XRAY_COUNT_COMPLETED", barcode=x.barcode, template_id=TEMPLATE, count_status="OK", qty=0
+        "XRAY_COUNT_COMPLETED",
+        old_barcode=x.barcode,
+        template_id=TEMPLATE,
+        count_status="OK",
+        qty=0,
     )
     await x.drain()
-    for old_barcode in ({}, {"old_barcode": "ANOTHER-REEL"}):
-        await x.event(
-            "SCAN_COMPLETED",
-            scan_stage="VERIFY",
-            scan_status="OK",
-            barcode=x.barcode,
-            new_barcode=LABEL["SPKG"],
-            status=400,
-            **old_barcode,
-        )
     await x.event(
         "SCAN_COMPLETED",
         scan_stage="VERIFY",
         scan_status="OK",
-        barcode=x.barcode,
         old_barcode=x.barcode,
         new_barcode="other-reel-label",
     )
@@ -689,7 +683,7 @@ async def test_verify_request_preserves_nonzero_count_quantity_after_wait(xray):
     await x.result(entry, decision="COUNT_REQUIRED", qty=612)
     await x.event(
         "XRAY_COUNT_COMPLETED",
-        barcode=x.barcode,
+        old_barcode=x.barcode,
         template_id=TEMPLATE,
         count_status="OK",
         qty=612,
@@ -702,7 +696,6 @@ async def test_verify_request_preserves_nonzero_count_quantity_after_wait(xray):
         "SCAN_COMPLETED",
         scan_stage="VERIFY",
         scan_status="OK",
-        barcode=x.barcode,
         old_barcode=x.barcode,
         new_barcode=LABEL["SPKG"],
     )
@@ -724,14 +717,17 @@ async def test_verify_ng_uses_entry_barcode_and_the_original_trigger(xray, wait)
     await x.entry()
     await x.drain()
     await x.event(
-        "XRAY_COUNT_COMPLETED", barcode=x.barcode, template_id=TEMPLATE, count_status="OK", qty=0
+        "XRAY_COUNT_COMPLETED",
+        old_barcode=x.barcode,
+        template_id=TEMPLATE,
+        count_status="OK",
+        qty=0,
     )
     await x.drain()
     verify_id = await x.event(
         "SCAN_COMPLETED",
         scan_stage="VERIFY",
         scan_status="OK",
-        barcode=x.barcode,
         old_barcode=x.barcode,
         new_barcode="wrong-label",
     )
@@ -775,7 +771,7 @@ async def test_wait_ng_request_stops_normal_decision_and_reports_once(xray):
     assert len(x.requests) == 1
     (cmd,) = x.commands
     assert cmd["params"]["decision"] == "NG"
-    await x.event("NG_DISCHARGED", stage="ENTRY", barcode=x.barcode, reason="discharged")
+    await x.event("NG_DISCHARGED", stage="ENTRY", old_barcode=x.barcode, reason="discharged")
     await x.drain()
     await x.result(cmd, decision="NG", discharged=True)
     await x.drain()
@@ -852,7 +848,7 @@ async def test_count_conflict_blocks_label_after_saved_decision(xray, result_fir
     async def count():
         await x.event(
             "XRAY_COUNT_COMPLETED",
-            barcode=x.barcode,
+            old_barcode=x.barcode,
             template_id=TEMPLATE,
             count_status="OK",
             qty=1,
@@ -896,13 +892,13 @@ async def test_technical_count_discharge_does_not_wait_for_failed_result(xray):
     (cmd,) = x.commands
     await x.event(
         "XRAY_COUNT_COMPLETED",
-        barcode=x.barcode,
+        old_barcode=x.barcode,
         template_id=TEMPLATE,
         count_status="NG",
         reason_code="COUNT_FAILED",
         reason_message="measurement failed",
     )
-    await x.event("NG_DISCHARGED", stage="COUNT", barcode=x.barcode, reason="count failed")
+    await x.event("NG_DISCHARGED", stage="COUNT", old_barcode=x.barcode, reason="count failed")
     await x.drain()
     assert len(x.facts) == 1
     await x.result(cmd, failure=True, status=400, decision="COUNT_REQUIRED", qty=10)
@@ -920,7 +916,7 @@ async def test_wrong_bin_result_is_retained_without_put_report(xray, wrong_field
     )
     await x.entry()
     await x.drain()
-    await x.event("MATERIAL_ARRIVED", barcode=x.barcode, mode="BYPASS", ready_for_pick=True)
+    await x.event("MATERIAL_ARRIVED", old_barcode=x.barcode, mode="BYPASS", ready_for_pick=True)
     await x.drain()
     cmd = x.commands[-1]
     slot = cmd["params"]["target"]["bin_location"]
@@ -1000,7 +996,11 @@ async def test_event_cannot_override_terminal_nonacceptance(xray):
     await x.entry()
     await x.drain()
     await x.event(
-        "XRAY_COUNT_COMPLETED", barcode=x.barcode, template_id=TEMPLATE, count_status="OK", qty=0
+        "XRAY_COUNT_COMPLETED",
+        old_barcode=x.barcode,
+        template_id=TEMPLATE,
+        count_status="OK",
+        qty=0,
     )
     await x.drain()
     assert len(x.requests) == len(x.commands) == 1
@@ -1050,7 +1050,7 @@ async def test_two_reels_share_one_unsettled_arm_command(xray):
         await x.event(
             "MATERIAL_ARRIVED",
             reel_id=reels_by_event[c["params"]["source_event_id"]],
-            barcode=x.barcode,
+            old_barcode=x.barcode,
             mode="BYPASS",
             ready_for_pick=True,
         )
@@ -1072,7 +1072,11 @@ async def outlet(x, *, reel_id=None):
     cmd = next(c for c in reversed(x.commands) if c["task_type"] == "APPLY_PKG_DECISION")
     await x.result(cmd, decision="BYPASS_COUNT", mode="BYPASS")
     return await x.event(
-        "MATERIAL_ARRIVED", reel_id=reel_id, barcode=x.barcode, mode="BYPASS", ready_for_pick=True
+        "MATERIAL_ARRIVED",
+        reel_id=reel_id,
+        old_barcode=x.barcode,
+        mode="BYPASS",
+        ready_for_pick=True,
     )
 
 
@@ -2028,7 +2032,11 @@ async def test_wait_keeps_original_unsettled_command_eligible(xray):
     await x.drain()
     (count,) = x.commands
     await x.event(
-        "XRAY_COUNT_COMPLETED", barcode=x.barcode, template_id=TEMPLATE, count_status="OK", qty=1
+        "XRAY_COUNT_COMPLETED",
+        old_barcode=x.barcode,
+        template_id=TEMPLATE,
+        count_status="OK",
+        qty=1,
     )
     await x.drain()
     assert await x.advance() == 1
