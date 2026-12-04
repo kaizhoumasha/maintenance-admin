@@ -4,7 +4,7 @@ from pydantic import ConfigDict, model_validator
 
 from app.integrations.wms_callback.operation import CallbackPayload
 
-from .contracts import Incoming, Mode, NgStage, NonnegativeInt, Text, UUIDText
+from .contracts import Identifier, Incoming, Mode, NgStage, NonnegativeInt, Text, UUIDText
 
 
 class ReelEventData(Incoming, CallbackPayload):
@@ -33,7 +33,7 @@ class ScanData(DeviceOutcome):
     barcode: Text | None = None
     new_barcode: Text | None = None
     old_barcode: Text | None = None
-    template_id: Literal["XX123456789"] | None = None
+    template_id: Identifier | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -64,7 +64,7 @@ class ScanData(DeviceOutcome):
 
 class CountData(DeviceOutcome):
     barcode: Text
-    template_id: Literal["XX123456789"]
+    template_id: Identifier
     count_status: Literal["OK", "NG"]
     qty: NonnegativeInt | None = None
 

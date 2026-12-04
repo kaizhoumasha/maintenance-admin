@@ -2384,3 +2384,23 @@ async def test_ctu03_gate_locks_original_after_point_reassignment(
     assert sent
     assert not late_committed_before_send
     await late_result()
+
+
+async def test_count_decision_template_mismatch_is_not_sent_to_ecs(xray):
+    xray.decisions.update(
+        pkg_decide={"result": "COUNT_REQUIRED", "reel_thickness": 8.1},
+        count_decide={"result": "OK", "label_variables": {**LABEL, "ID": "OTHER-TEMPLATE"}},
+    )
+
+    await xray.entry()
+    await xray.drain()
+    await xray.event(
+        "XRAY_COUNT_COMPLETED",
+        barcode=xray.barcode,
+        template_id=TEMPLATE,
+        count_status="OK",
+        qty=1,
+    )
+    await xray.drain()
+
+    assert len(xray.commands) == 1
