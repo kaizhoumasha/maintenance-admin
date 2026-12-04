@@ -15,7 +15,7 @@ os.environ.setdefault("REDIS_URL", "redis://localhost:26379/0")
 os.environ.setdefault("CORS_ORIGINS", "http://localhost:5173")
 os.environ.setdefault(
     "RELIABLE_TARGETS",
-    '{"targets":{"test-decisions":{"base_url":"http://127.0.0.1:1","protocol":"wms-decisions"},"test-facts":{"base_url":"http://127.0.0.1:1","protocol":"wms-facts"},"test-transport":{"base_url":"http://127.0.0.1:1","protocol":"wms-transport"}}}',
+    '{"targets":{"test-decisions":{"base_url":"http://127.0.0.1:1","protocol":"wms-decisions","address_mode":"STATIC"},"test-facts":{"base_url":"http://127.0.0.1:1","protocol":"wms-facts","address_mode":"STATIC"},"test-transport":{"base_url":"http://127.0.0.1:1","protocol":"wms-transport","address_mode":"STATIC"}}}',
 )
 
 import aiosqlite  # noqa: E402
