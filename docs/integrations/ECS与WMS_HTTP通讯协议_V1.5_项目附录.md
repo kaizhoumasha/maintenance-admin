@@ -5,20 +5,25 @@
 本稿沿用《仓库执行系统（WES）第三方设备统一接口白皮书》V1.1的四个固定HTTP接口、公共包络、ACK、结果及错误语义；本项目动作和params/data业务字段在此细化，须双方评审冻结。
 
 
-本版替代V1.4中的HTTP字段定义和示例。ECS上传WMS的事件与结果data保留reel_id（原料盘周期UUID）和本阶段的barcode；WMS下发命令params继续使用barcode + source_event_id，不要求回传reel_id。机械臂设备编号为XRAY-ARM01。CCD复核使用old_barcode/new_barcode，复核OK后的正常出料与搬运统一以新码作为barcode。设备TCP内的reelId/pkg/oldPkg/newPkg保持原约定；第13节中的TCP恢复示例仍使用这些设备字段。
+本版替代V1.4中的HTTP字段定义和示例。ECS上传WMS的事件与结果data保留reel_id（原料盘周期UUID），并使用 old_barcode / new_barcode 表示实际读码；WMS下发命令params继续使用barcode + source_event_id，不要求回传reel_id。机械臂设备编号为XRAY-ARM01；复核使用old_barcode/new_barcode，出料的新标签条码使用new_barcode。设备TCP内的reelId/pkg/oldPkg/newPkg保持原约定；第13节中的TCP恢复示例仍使用这些设备字段。
 
 WCS说明：当前项目没有独立WCS接口合同和实现，出料到位MATERIAL_ARRIVED统一上报WMS/WES；本文不新增独立WCS服务。若WCS承担调度，由上层系统内部协调，ECS当前仍按本协议对接WMS。
 
-扫码失败且没有有效条码时，HTTP事件data.barcode为null。复核前的barcode使用实际进料条码。WMS对CCD双码复核通过后，从APPLY_VERIFY_DECISION（OK）开始，正常出料、到料、搬运和放料结果的barcode使用同一盘CCD实际读到且复核通过的新码。复核NG和免清点分支沿用进料条码。相同条码可能出现在不同周期，ECS通过source_event_id定位原事件并核对该阶段的barcode。
+最终扫码失败且无码时，data.old_barcode 为 null，不传 new_barcode。
 
 升级说明：旧HTTP回调保留原正文、event_id和时间并暂停待对账，不用同一event_id发送改名后的正文；新产生消息按本版发送。机械臂HELLO.device必须为XRAY-ARM01，设备编号由ECS约定校验，HELLO.version仍为3.4。
 
 
 命名修订（2026-11-13，程序0.3.7）：ECS与WMS所有协议JSON字段统一snake_case，包括event_id、reel_id、scan_stage、scan_status、barcode、template_id、source_event_id、old_barcode、new_barcode、count_status、ready_for_pick、reason_code、reason_message、failure_stage、actual_qty、actual_target等。原有device_code、command_code、finish_time等不变。枚举值（如SCAN_COMPLETED、BYPASS_COUNT）保持原值。
 
-范围例外：label.variables中的ID、PHHPN、SPKG、MMfrPN、VVendor、QQTYPC、Location、DDC、DateTime、LLC为已确认的标签模板绑定名称，必须原样保留；它们不是通信包络字段。XRAY与机械臂TCP继续使用原reelId/pkg/oldPkg/newPkg等命名，不随HTTP协议改名。
+范围例外：label.variables中的ID、PHHPN、SPKG、MMfrPN、VVendor、QQTYPC、Location、DDC、DateTime、LLC 及选填 QrCode 为已确认的标签模板绑定名称，必须原样保留；它们不是通信包络字段。XRAY与机械臂TCP继续使用原reelId/pkg/oldPkg/newPkg等命名，不随HTTP协议改名。
 
-下发指令的params使用barcode + source_event_id，上传事件/结果data同时保留reel_id + barcode。首次升级时，已保存的旧驼峰HTTP回调保留原文、原事件号与时间并暂停待对账，不用同一事件号改写正文后发送；原已接纳命令的完全相同请求仍幂等响应，新命令严格按本版字段校验。普通V1.5消息重启后继续按原事件号补报。
+下发指令的params使用barcode + source_event_id，上传事件/结果 data 保留 reel_id 和 old_barcode，有 CCD 实读新码时附 new_barcode。首次升级时，已保存的旧驼峰或带 data.barcode 的待发 HTTP 回调保留原文、原事件号与时间并暂停待对账，不用同一事件号改写正文后发送；原已接纳命令的完全相同请求仍幂等响应，新命令严格按本版字段校验。普通V1.5消息重启后继续按原事件号补报。
+
+
+本次修订优先规则：ECS 上传事件和结果的 data 不再发送 barcode，统一使用 old_barcode（入口实读旧码，无码时为 null）和 new_barcode（CCD 实读新码，无码时省略）。WMS 下发仍使用 params.barcode + source_event_id：进料和点料判定使用旧码；复核判定接受同一复核事件的旧码或 CCD 实读新码；搬运仍优先使用新码，无码时用旧码。
+
+PUT_TO_BIN 的 location_id、location_type、bin_type、bin_location、bin_cell_location 必填；rack_id、bin_id 选填；reel_layer、reel_thickness、reel_diameter、reel_totalthickness选填。bin_cell_location固定8。贴标后barcode使用新码的规则保留。
 
 ## 1. 通信双方、接口及共同规则
 
@@ -33,7 +38,7 @@ WCS说明：当前项目没有独立WCS接口合同和实现，出料到位MATER
 
 - Content-Type: application/json，正文UTF-8，最大256KiB。时间字段使用整数纪元毫秒，耗时整数毫秒。
 - 命令顶层严格为device_code、command_code、task_type、priority、timeout、timestamp、params。业务输入必须在params，不新增顶层template_id/barcode等字段。
-- 命令业务参数放在 `params`，事件与结果的业务数据放在 `data`。按 2026-11-13 修订，HTTP JSON 的公共包络和业务字段统一使用 `snake_case`。`label.variables` 内的模板绑定键保留原名，设备 TCP 字段沿用原协议。新版 HTTP 报文不混用旧字段名。
+- 结果和事件的业务数据放data；本项目业务键按下文约定使用 snake_case；本版target位置字段及本盘厚度reel_thickness使用明确列出的snake_case，公共包络原snake_case保持不变。不同时混发历史草稿中的同义键。
 - 同步ACK只确认接纳/持久接收，不代表业务判定或物理完成；事件ACK中不得附带下一步指令或标签变量。WMS另行调用command接口发送判定/变量。
 - 本项目不增加取消接口、私有认证字段或私有路径；网络与访问配置按双方部署合同确认。
 - 生产事件is_debug省略或false，禁止true；ESTOP_PRESSED不发到WMS事件接口，设备安全及原命令恢复独立处理。
@@ -43,7 +48,7 @@ WCS说明：当前项目没有独立WCS接口合同和实现，出料到位MATER
 1. XRAY自行扫码，ECS上报进料PKG及预先固定template_id，等待WMS检查仓库发料及未使用记录。
 2. WMS以APPLY_PKG_DECISION返回BYPASS_COUNT、COUNT_REQUIRED或NG；仅COUNT_REQUIRED分支返回本盘reel_thickness，ECS持久保存后随COUNT转发XRAY。免清点直接到正常出口，不点料、不贴标、不做本次CCD；需要清点才执行COUNT；明确NG直接排NG。
 3. 需要清点的盘实际点料结束，ECS上报原清点许可命令终态，并独立上报XRAY_COUNT_COMPLETED，包含PKG、数量及固定template_id。
-4. WMS按template_id的变量定义及业务结果，另发APPLY_COUNT_DECISION。OK时带完整十个变量；NG时要求XRAY排NG。
+4. WMS按template_id的变量定义及业务结果，另发APPLY_COUNT_DECISION。OK 时带原十个必填变量，可另传 QrCode；NG时要求XRAY排NG。
 5. ECS转发变量及同盘已保存的reel_thickness，XRAY使用预先部署的本地模板打印，并按本盘厚度执行贴标。LABEL_RESULT形成原打印贴标命令的结果回调；随后XRAY自动CCD，ECS将旧PKG和实际新PKG一起上报WMS复核。
 6. WMS另发APPLY_VERIFY_DECISION。OK正常出料，NG由XRAY自行排入NG位。
 7. 正常出口实际到位、停稳、自动保持且可取后，ECS上报MATERIAL_ARRIVED，并完成对应正常出料命令；WMS只据一次到料事实派一次搬运，不因结果和事件各派一次。
@@ -52,7 +57,7 @@ WCS说明：当前项目没有独立WCS接口合同和实现，出料到位MATER
 ### 2.1 模板与标签职责
 
 - template_id是事先约定的固定配置；ECS向WMS上传，WMS据此取变量定义。本次固定值为XX123456789，与返回变量ID一致。
-- ECS上传的固定template_id与WMS返回的label.variables.ID是同一模板标识，本次值均为XX123456789。WMS下发十个变量时包含ID，但不下发模板文件/路径，也不靠ID临时选择其他模板。ECS及XRAY均核对该值与原周期固定配置一致。
+- ECS上传的固定template_id与WMS返回的label.variables.ID是同一模板标识，本次值均为XX123456789。WMS 下发的必填变量包含 ID，选填 QrCode，但不下发模板文件/路径，也不靠ID临时选择其他模板。ECS及XRAY均核对该值与原周期固定配置一致。
 - 固定template_id在本盘周期中不改变；有未结盘时不静默替换模板或字段定义。物理模板和打印内容由XRAY本地生成。
 - 外部事件收件ACK不是变量响应。ECS未收到完整有效变量前不打印、不正常放行，也不使用上一盘变量补缺。
 
@@ -60,7 +65,7 @@ WCS说明：当前项目没有独立WCS接口合同和实现，出料到位MATER
 
 | 触发 | ECS → WMS原事实/结果 | 设备下一步 | 实际排出后ECS → WMS |
 | --- | --- | --- | --- |
-| 进料最终扫码NG | SCAN_COMPLETED，scan_stage=ENTRY、scan_status=NG；barcode填实际已知条码，无码时为null | XRAY自主排NG，不等WMS指令；不COUNT、不BYPASS | NG_DISCHARGED，stage=ENTRY |
+| 进料最终扫码NG | SCAN_COMPLETED，scan_stage=ENTRY、scan_status=NG；old_barcode 填实际已知条码，无码时为null | XRAY自主排NG，不等WMS指令；不COUNT、不BYPASS | NG_DISCHARGED，stage=ENTRY |
 | 进料业务明确拒收 | WMS下APPLY_PKG_DECISION，decision=NG、reason必填 | ECS下ROUTE NG，不反复请求同一个拒收判定 | 原业务命令SUCCESS、decision=NG、discharged=true；另报NG_DISCHARGED，stage=ENTRY |
 | COUNT已确认失败且动作已结束 | 原APPLY_PKG_DECISION命令FAILED；XRAY_COUNT_COMPLETED、count_status=NG，省略qty并填原因 | XRAY自主排NG，不等待APPLY_COUNT_DECISION | NG_DISCHARGED，stage=COUNT；原清点命令仍FAILED |
 | PRINT_LABEL已确认打印或贴标失败且动作已结束 | 原APPLY_COUNT_DECISION命令FAILED，error_detail说明真实失败，data可附failure_stage | XRAY自主排NG，不自动补打、不继续正常CCD复核 | NG_DISCHARGED，stage=LABEL；原打印贴标命令仍FAILED |
@@ -79,19 +84,19 @@ WCS说明：当前项目没有独立WCS接口合同和实现，出料到位MATER
 | --- | --- | --- |
 | command_code | WMS命令顶层，WMS生成 | 全局唯一命令身份，建议UUID；结果必须回原值。重提不换号，不与设备任务id混用 |
 | reel_id | 事件/结果data，ECS沿用设备生成值 | 一次料盘处理周期UUID；仅上传WMS保留，WMS下发仍使用barcode + source_event_id |
-| barcode | 业务params/data，本阶段有效条码 | 复核通过前、复核NG及免清点使用实读进料条码。复核OK放行及后续正常流程使用该盘已复核的实读新码。命令按source_event_id定位原事件并核对条码 |
+| barcode | 命令 params，料盘条码 | 按事件或命令阶段取旧码或 CCD 实读新码；不是 UUID，不用待打印 SPKG 冒充实读新码。命令与 source_event_id 联合关联 |
 | event_id | 事件data，ECS生成并持久保存 | 一次北向事实事件唯一号；同一设备事实重报映射同一event_id、原timestamp及原data，不新建第二件业务 |
-| source_event_id | 命令params，WMS回填 | 原事件data.event_id。复核OK命令的barcode对照原VERIFY.new_barcode，搬运命令的barcode对照原MATERIAL_ARRIVED.barcode |
+| source_event_id | 命令params，WMS回填 | 该决策针对的原事件data.event_id；与barcode同时核对，不能把迟到A盘的判定作用于B盘 |
 | template_id | 进料和点料事件data，ECS固定配置 | 预先约定模板ID，不是文件路径；由ECS上传WMS，WMS在打印变量ID中回传同值，不能临时改变 |
-| old_barcode / new_barcode | CCD复核事件data | 同一消息的旧条码和实际读到新条码；正常复核均必填，不能要求WMS自行查历史补齐旧码 |
+| old_barcode / new_barcode | 事件/结果 data | 同一消息的旧条码和实际读到新条码；正常复核均必填，不能要求WMS自行查历史补齐旧码 |
 
-event_id、command_code建议UUIDv4、36字符、不带大括号。barcode使用本阶段实读条码字符串。source_event_id原样复制，不解析编号内容。ACK/查询不创建新的物理业务身份。
+event_id、command_code建议UUIDv4、36字符、不带大括号；命令 params.barcode 为相应阶段的实际条码字符串，不是UUID。source_event_id原样复制，不解析编号内容。ACK/查询不创建新的物理业务身份。
 
 A盘复核时B盘进料，两盘分别用barcode、event_id和command_code处理，允许消息交错。状态查询仅诊断，不能以XRAY整机RUNNING或有另一个未终态命令就阻止WMS发另一盘请求；ECS在接纳时按逐盘阶段、物理工位、共享路径/打印/曝光资源及容量原子裁决。机械臂首版单任务，忙时明确未接纳，不隐式无限排队。
 
 ### 3.1 事件重报稳定性
 
-同一真实事实固定event_id、timestamp和业务data（包括barcode、数量、条码、template_id、原因）。首次生成后持久保存，网络重试、WMS重试判定、ECS重启不得重建身份或刷新时间。相同身份改内容返回409并停止自动处理；不能换event_id绕过冲突。扫码事件与实际排NG事件是两个不同事实，各有自己的固定event_id和真实发生时刻。
+同一真实事实固定event_id、timestamp和业务data（包括旧码、新码、数量、template_id、原因）。首次生成后持久保存，网络重试、WMS重试判定、ECS重启不得重建身份或刷新时间。相同身份改内容返回409并停止自动处理；不能换event_id绕过冲突。扫码事件与实际排NG事件是两个不同事实，各有自己的固定event_id和真实发生时刻。
 
 ## 4. 公共包络字段
 
@@ -175,7 +180,7 @@ GET <ECS_BASE_URL>/api/v1/device/status[?device_code=XRAY01]
 
 ## 5. 每类事件的独立业务字段表
 
-以下每张表的字段均在data内，公共包络仍按4.2节。正常事件按第3节使用本阶段有效条码。通过reel_id区分处理周期，通过event_id区分事件；barcode不作为单独的唯一身份。
+以下每张表的字段均在data内，公共包络仍按4.2节。所有事件使用 old_barcode，有 CCD 实读新码时附 new_barcode，并通过event_id/source_event_id区分处理周期；barcode不作为单独的唯一身份。
 
 ### 5.1 SCAN_COMPLETED，scan_stage=ENTRY：进料PKG检查
 
@@ -185,7 +190,7 @@ GET <ECS_BASE_URL>/api/v1/device/status[?device_code=XRAY01]
 | --- | --- | --- | --- | --- |
 | event_id | 本次事实号 | string | 是 | 唯一UUID，补报不变 |
 | reel_id | 料盘处理周期ID | string | 是 | 原设备料盘UUID，同一次处理周期保持不变 |
-| barcode | 原进料条码 | string或null | 是 | 成功时为实际进料条码；最终扫码失败且无码时为null |
+| old_barcode | 入口条码 | string 或 null | 是 | 入口实读旧码，无码时为 null |
 | scan_stage | 扫码阶段 | string | 是 | ENTRY |
 | scan_status | 设备读码状态 | string | 是 | OK/NG，不代表业务放行 |
 | template_id | 固定模板ID | string | 是 | 双方预先确认的配置值 |
@@ -202,7 +207,7 @@ WMS对OK检查仓库发料及未使用记录，另发APPLY_PKG_DECISION。扫码
 | --- | --- | --- | --- | --- |
 | event_id | 本次事实事件号 | string | 是 | UUID，补报不变 |
 | reel_id | 料盘处理周期ID | string | 是 | 原设备料盘UUID，同一次处理周期保持不变 |
-| barcode | 本盘处理身份 | string | 是 | 原周期非空进料条码，不随消息类型改变 |
+| old_barcode | 入口条码 | string 或 null | 是 | 入口实读旧码，无码时为 null |
 | template_id | 固定模板ID | string | 是 | 同该周期配置，WMS据此获取变量定义 |
 | count_status | 点料技术结果 | string | 是 | OK/NG；与下一步WMS业务判定区分 |
 | qty | 实际元件数量 | integer | OK必填，NG省略 | >=0，单位固定PCS；0须为真实测量结果 |
@@ -219,10 +224,9 @@ WMS仅对有效OK点料事实生成正常标签业务判定。原清点许可命
 | --- | --- | --- | --- | --- |
 | event_id | 本次事实事件号 | string | 是 | 原事件UUID，补报不变 |
 | reel_id | 料盘处理周期ID | string | 是 | 原设备料盘UUID，同一次处理周期保持不变 |
-| barcode | 本盘处理身份 | string | 是 | 原周期非空进料条码 |
 | scan_stage | 扫码阶段 | string | 是 | VERIFY |
 | scan_status | 实际CCD读码结果 | string | 是 | OK/NG，不等于WMS复核OK |
-| old_barcode | 同盘进料旧码 | string | 是 | 与原ENTRY.barcode一致 |
+| old_barcode | 同盘进料旧码 | string | 是 | 必须与原 ENTRY.old_barcode 一致 |
 | new_barcode | CCD实际新码 | string | OK必填，NG无读码省略 | 非空实际读取值，不用待打印variables.SPKG冒充 |
 | template_id | 本周期模板追溯 | string | 可选 | 如填写，必须为原固定ID |
 | reason_code | 读码错误码 | string | NG必填 | 非空稳定码，如SCAN_NO_READ/CCD_NO_READ |
@@ -238,10 +242,10 @@ WMS仅对有效OK点料事实生成正常标签业务判定。原清点许可命
 | --- | --- | --- | --- | --- |
 | event_id | 本次事实事件号 | string | 是 | 稳定UUID |
 | reel_id | 料盘处理周期ID | string | 是 | 原设备料盘UUID，同一次处理周期保持不变 |
-| barcode | 本盘有效条码 | string | 是 | COUNTED使用已复核的实读新码，BYPASS使用实读进料条码 |
+| old_barcode | 入口条码 | string 或 null | 是 | 入口实读旧码，无码时为 null |
 | mode | 处理路径 | string | 是 | BYPASS/COUNTED |
 | ready_for_pick | 已满足到料条件 | boolean | 是 | 固定true，实际到位、停稳、保持且可取才发送 |
-| new_barcode | 已确认标签新码 | string | COUNTED正常分支必填；BYPASS省略 | COUNTED时与barcode相等，均为已复核的CCD实读新码 |
+| new_barcode | 已确认标签新码 | string | COUNTED正常分支必填；BYPASS省略 | 使用已复核的CCD实际新码；免清点不构造新码 |
 
 WMS依据该事件安排一次PUT_TO_BIN / PUT_TO_RACK；持续占位只补报原事件，不新建业务。mode=BYPASS不代表执行过CCD，不上报虚构数量或复核OK。历史到位不能代替机械臂实时安全许可。
 
@@ -253,7 +257,8 @@ WMS依据该事件安排一次PUT_TO_BIN / PUT_TO_RACK；持续占位只补报�
 | --- | --- | --- | --- | --- |
 | event_id | 本次事实事件号 | string | 是 | 稳定UUID |
 | reel_id | 料盘处理周期ID | string | 是 | 原设备料盘UUID，同一次处理周期保持不变 |
-| barcode | 原进料条码 | string或null | 是 | 原进料条码；最终扫码失败且无码时为null |
+| old_barcode | 入口条码 | string 或 null | 是 | 入口实读旧码，无码时为 null |
+| new_barcode | CCD 实读新码 | string | 有实读新码时必填 | 无新码时省略 |
 | stage | NG所属阶段 | string | 是 | ENTRY/COUNT/LABEL/VERIFY |
 | reason_code | 排NG原因码 | string | 可选，建议填 | SCAN_FAILED / BUSINESS_REJECTED / COUNT_FAILED / LABEL_FAILED等稳定码；WMS_DECISION_TIMEOUT仅兼容旧实际排出记录 |
 | reason | 排NG原因 | string | 是 | 非空文本，业务/技术原因区分 |
@@ -270,7 +275,7 @@ WMS依据该事件安排一次PUT_TO_BIN / PUT_TO_RACK；持续占位只补报�
 
 | params字段 | 中文含义 | 类型 | 必填 | 可选值/规则 |
 | --- | --- | --- | --- | --- |
-| barcode | 原料盘周期 | string | 是 | 复制原事件barcode |
+| barcode | 原料盘周期 | string | 是 | 复制原事件 old_barcode |
 | source_event_id | 被判定事件 | string | 是 | 原ENTRY事件event_id |
 | decision | 清点前业务判定 | string | 是 | COUNT_REQUIRED / BYPASS_COUNT / NG |
 | reel_thickness | 本盘厚度 | number | COUNT_REQUIRED必填；BYPASS_COUNT/NG省略 | >0，毫米，可为15.3等小数；必须在XRAY已确认能力范围内 |
@@ -288,11 +293,11 @@ SPKG不存在等明确业务拒收使用decision=NG、reason非空；临时无�
 
 | params字段 | 中文含义 | 类型 | 必填条件 | 可选值/规则 |
 | --- | --- | --- | --- | --- |
-| barcode | 原料盘周期 | string | 是 | 原点料事件barcode |
+| barcode | 原料盘周期 | string | 是 | 原点料事件 old_barcode |
 | source_event_id | 被判定点料事实 | string | 是 | 原点料事件event_id |
 | decision | 业务判定 | string | 是 | OK/NG，不是技术动作结果 |
 | label | 标签输入 | object | OK必填；NG省略 | 仅variables，包含固定模板标识ID，不另加template_id或模板路径 |
-| label.variables | 本盘完整变量 | object | OK必填 | 十个业务变量，全部string |
+| label.variables | 本盘完整变量 | object | OK必填 | 原十个必填变量及选填 QrCode，全部为 string |
 | reason | 业务拒绝原因 | string | NG必填 | 非空文本 |
 
 | label.variables键 | 中文含义 | 类型 | 必填/范围 |
@@ -303,14 +308,15 @@ SPKG不存在等明确业务拒收使用decision=NG、reason非空；临时无�
 | MMfrPN | 制造商料号 | string | 必填非空，示例PZ2012S601AT000 |
 | VVendor | 供应商编号 | string | 必填非空，示例M000002870，保留原内容 |
 | QQTYPC | 标签元件数量 | string | 必填非空数字字符串，示例"4000"，单位PCS |
-| Location | 标签显示库位 | string | 键必填，允许""，独立于物理位置字段 `location_id` |
+| QrCode | 标签二维码内容 | string | 选填；提供时非空 | 大小写固定，ECS 原样转发到 PRINT_LABEL.variables，不重新拼接 |
+| Location | 标签显示库位 | string | 键必填，允许""，不等于物理locationId |
 | DDC | 日期码 | string | 必填非空，示例2623，按业务编码原样填写 |
 | DateTime | 标签显示日期时间 | string | 必填非空，格式yyyy-MM-dd HH:mm:ss，示例2026-10-29 14:43:50 |
 | LLC | 批次码 | string | 必填非空，示例1T3330022677，保留字母/前导零 |
 
 PRINT_LABEL另携本盘已冻结的数值reel_thickness，由ECS从6.1保存的同盘判定取得；WMS此处不必重复发送，不能放入label.variables。缺少可恢复的同盘厚度时不驱动贴标，保持核对。
 
-十个键大小写固定，全部string；Location可空，其余不得为空。ID是固定模板标识，不是命令command_code/id，也不是料盘barcode。最大长度由实际模板冻结，不自动截断。QQTYPC由WMS业务输出；若业务要求与实测qty一致，需明确规则，不允许ECS偷偷改写WMS值。
+十个必填键及选填 QrCode 大小写固定，全部为 string；Location可空，其余不得为空。ID是固定模板标识，不是命令command_code/id，也不是料盘barcode。最大长度由实际模板冻结，不自动截断。QQTYPC由WMS业务输出；若业务要求与实测qty一致，需明确规则，不允许ECS偷偷改写WMS值。
 
 
 OK分支完成边界是实际贴标完成（设备LABEL_RESULT），不是CCD读码成功或WMS复核通过。NG分支完成边界是XRAY实际排入NG位。
@@ -321,7 +327,7 @@ OK分支完成边界是实际贴标完成（设备LABEL_RESULT），不是CCD读
 
 | params字段 | 中文含义 | 类型 | 必填条件 | 可选值/规则 |
 | --- | --- | --- | --- | --- |
-| barcode | 本盘有效条码 | string | 是 | OK取原VERIFY事件的new_barcode，NG取原VERIFY事件的barcode |
+| barcode | 原料盘周期 | string | 是 | 同一 VERIFY 事件的 old_barcode 或有效 new_barcode；必须与 source_event_id 一起匹配本盘 |
 | source_event_id | 被判定复核事实 | string | 是 | 原VERIFY事件event_id |
 | decision | 双码业务判定 | string | 是 | OK/NG |
 | reason | 复核不通过原因 | string | NG必填 | 非空文本 |
@@ -334,9 +340,9 @@ OK待正常出口真实到位才成功；NG待实际排NG才成功。没有合�
 
 | params字段 | 中文含义 | 类型 | 必填条件 |
 | --- | --- | --- | --- |
-| barcode | 待搬料盘的有效条码 | string | 必填，原到料事件barcode。COUNTED为已复核的实读新码，BYPASS为实读进料条码 |
+| barcode | 待搬料盘周期 | string | 必填，原到料事件 new_barcode，无新码时取 old_barcode |
 | source_event_id | 本次到料事件 | string | 必填，原MATERIAL_ARRIVED.event_id |
-| target | 目标位置，五层架另含本盘尺寸 | object | 必填，按下表区分 |
+| target | 目标位置及本盘控制上下文 | object | 必填，按下表区分 |
 
 params不再单独包含reel对象。target内部按本版snake_case字段命名，公共包络和barcode/source_event_id不变。WMS按目标类型选择task_type；ECS按同一类型生成设备命令，不根据可疑字段猜分支。
 
@@ -344,13 +350,21 @@ params不再单独包含reel对象。target内部按本版snake_case字段命名
 
 | target字段 | 中文含义 | 类型 | 必填条件 | 规则 |
 | --- | --- | --- | --- | --- |
-| location_id | 目标对接站 | string | 必填 | 已配置站点，示例为STATION_B |
-| location_type | 目标位置类型 | string | 必填 | 固定ONE_LAYER_RACK，与PUT_TO_BIN对应 |
-| bin_type | 料箱类型 | string | 必填 | 固定字符串"1" |
-| bin_location | 本次选中的箱位 | string | 必填 | 按本次任务取A、B、C、D之一，重发沿用原箱位 |
-| bin_cell_location | 箱内放料位编号 | integer | 必填 | 固定JSON整数8 |
+| location_id | 目标对接站 | string | 必填 | 已配置站点，示例STATION_B，不固定所有现场均为B |
+| location_type | 目标位置类型 | string | 必填 | 固定ONE_LAYER_RACK，必须与PUT_TO_BIN对应 |
+| rack_id | 目标料架编号 | string | 选填 | 提供时非空，且location_id+location_type+rack_id唯一映射已标定料架 |
+| bin_id | 目标料箱身份 | string | 选填 | 如A000001568；必须与该站点箱位实物配置一致，不与D箱位互代 |
+| bin_type | 料箱类型 | string | 必填 | 当前固定"1"；不能发JSON整数1 |
+| bin_location | 料箱箱位 | string | 必填 | A / B / C / D |
+| bin_cell_location | 箱内放料位编号 | integer | 必填 | 固定JSON整数8；每个料箱位置只有一个放料位，其他值明确拒绝 |
+| reel_layer | 本次放入前已有料盘层数 | integer | 可选 | >=0，空箱可为0；不是五层货架rack_layer |
+| reel_thickness | 本次料盘厚度 | number | 可选 | >0，毫米，允许15.3等小数 |
+| reel_diameter | 本次料盘直径 | number | 可选 | 7 / 13 / 15，单位英寸 |
+| reel_totalthickness | 本次放入前已有物料总高度 | number | 可选 | >=0，毫米；不是放入后总高度 |
 
-单层料箱由人工管理。WMS命令省略rack_id、bin_id、reel_layer、reel_thickness、reel_diameter、reel_totalthickness。ECS按站点及箱位映射定位，执行前核对实物就绪与安全条件。所需控制参数由ECS依据已标定的设备配置或现场检测取得，条件无法确认时按未接纳规则处理。
+本例已有层数1、已有总高度20mm，本盘厚度20mm。不能将reel_totalthickness偷偷改成40；如需要预计放入后高度，可在本地按明确控制口径计算20+20，不改变输入。不同厚度混放时不能用层数×当前盘厚度推算已有高度。
+
+四个reel_*字段按协议为可选，分别校验，不强制层数和厚度乘积相等。不提供时设备只能使用双方已冻结的配方、传感器或点位控制参数，不拿上一盘缓存补齐、不猜值；实际控制所需参数无法确定时接纳前ACK REJECTED、INVALID_PARAMS/NOT_READY，不驱动。
 
 #### 6.4.2 PUT_TO_RACK字段
 
@@ -370,35 +384,35 @@ slot_id与rack_face/rack_layer/rack_column须同时匹配同一储位映射，�
 
 #### 6.4.3 唯一定位及实际结果
 
-PUT_TO_BIN按location_id、location_type和bin_location定位站点箱位。PUT_TO_RACK须提供rack_id，按location_id、location_type和rack_id唯一匹配已配置料架，再核对架面和储位。ECS在接纳前校验对应分支的必填字段和位置映射。
+PUT_TO_BIN 可省略 rack_id 和 bin_id。ECS 不要求目标在 site.json 中唯一匹配，编号按来报原样转发，不补齐。PUT_TO_RACK 仍必须提供 rack_id 并匹配现场储位。
 
 actual_target只回传实际位置身份字段：
 
-- PUT_TO_BIN回传location_id、location_type、bin_type、bin_location、bin_cell_location。
+- PUT_TO_BIN：location_id、location_type、rack_id、bin_id、bin_type、bin_location、bin_cell_location。
 - PUT_TO_RACK：location_id、location_type、rack_id、rack_face、slot_id、rack_layer、rack_column。
 
-actual_target仅包含对应分支的实际位置字段。单层箱位回传实际放入的A、B、C或D。五层架回传实际rack_id和储位。实际位置不同于原目标时保留真实位置和诊断，按原任务失败或对账规则处理。失败且实际位置未知时省略actual_target。
+不把reel_*上下文放进actual_target，不将“放入前已有高度”当成放入后实测值上报。成功结果actual_target同样必须包含rack_id，并核对及返回对应实际编号；失败时若实际料架未知，不伪造actual_target。实际位置不等于原目标时不得报期望目标成功，须保留真实位置和诊断，由ECS按原任务失败/对账规则处理。
 
-目标源位仍固定，一条任务固定一盘，不增加source或qty。target.location_id是本次目标站点；不得按旧版规则省略该字段。新增命令、站点、料箱/储位映射、格号及尺寸必须按双方同一配置校验。
+目标源位仍固定，一条任务固定一盘，不增加source或qty。target.location_id是本次目标站点；不得沿用旧“无需locationId”的结论省略该字段。新增命令、站点、料箱/储位映射、格号及尺寸必须按双方同一配置校验。
 
 WMS指令接纳后HTTP200 ACK只表示接纳；实际取放结束后才Result。实际源位未就绪、抓手持盘、忙碌及安全许可不满足仍按原503/429规则处理，结构/类型/映射不合法按HTTP422 ANNEX_VALIDATION_FAILED明确未接纳。
 
 ## 7. 按动作区分的结果data字段
 
-公共Result包络按4.3节，每条结果都含data.barcode。下面是不同命令分支的独立字段定义。
+公共Result包络按4.3节，每条结果都含 data.old_barcode，有实读新码时附 data.new_barcode。下面是不同命令分支的独立字段定义。
 
 | 原命令及分支 | data必填字段 | 可选值/意义 | 物理完成证据 |
 | --- | --- | --- | --- |
-| APPLY_PKG_DECISION COUNT_REQUIRED成功 | barcode、decision=COUNT_REQUIRED、qty | qty为实际PCS整数≥0 | 原COUNT设备任务成功终态 |
-| APPLY_PKG_DECISION BYPASS_COUNT成功 | barcode、decision=BYPASS_COUNT、mode=BYPASS | 不含虚构qty/CCD复核值 | XRAY OUTLET_ARRIVED |
-| APPLY_PKG_DECISION NG成功 | barcode、decision=NG、discharged=true | 进料业务拒收已实际排出，非业务合格 | 已确认实际排NG |
-| APPLY_COUNT_DECISION OK成功 | barcode、decision=OK、label_status=APPLIED | 只证明贴标已完成 | XRAY LABEL_RESULT SUCCESS |
-| APPLY_COUNT_DECISION NG成功 | barcode、decision=NG、discharged=true | 排NG动作成功，业务仍NG | 已确认实际排出 |
-| APPLY_VERIFY_DECISION OK成功 | barcode、decision=OK、mode=COUNTED | 到位后等待WMS搬运 | XRAY OUTLET_ARRIVED |
-| APPLY_VERIFY_DECISION NG成功 | barcode、decision=NG、discharged=true | 不是合格入库 | 已确认实际排NG |
-| PUT_TO_BIN / PUT_TO_RACK成功 | barcode、actual_qty=1、position=TARGET、actual_target | actual_qty单位盘；actual_target仅含6.4.3定义的实际位置身份字段，不含reel_*上下文 | 机械臂实际放料且目标核对一致 |
+| APPLY_PKG_DECISION COUNT_REQUIRED成功 | old_barcode / new_barcode、decision=COUNT_REQUIRED、qty | qty为实际PCS整数≥0 | 原COUNT设备任务成功终态 |
+| APPLY_PKG_DECISION BYPASS_COUNT成功 | old_barcode / new_barcode、decision=BYPASS_COUNT、mode=BYPASS | 不含虚构qty/CCD复核值 | XRAY OUTLET_ARRIVED |
+| APPLY_PKG_DECISION NG成功 | old_barcode / new_barcode、decision=NG、discharged=true | 进料业务拒收已实际排出，非业务合格 | 已确认实际排NG |
+| APPLY_COUNT_DECISION OK成功 | old_barcode / new_barcode、decision=OK、labelStatus=APPLIED | 只证明贴标已完成 | XRAY LABEL_RESULT SUCCESS |
+| APPLY_COUNT_DECISION NG成功 | old_barcode / new_barcode、decision=NG、discharged=true | 排NG动作成功，业务仍NG | 已确认实际排出 |
+| APPLY_VERIFY_DECISION OK成功 | old_barcode / new_barcode、decision=OK、mode=COUNTED | 到位后等待WMS搬运 | XRAY OUTLET_ARRIVED |
+| APPLY_VERIFY_DECISION NG成功 | old_barcode / new_barcode、decision=NG、discharged=true | 不是合格入库 | 已确认实际排NG |
+| PUT_TO_BIN / PUT_TO_RACK成功 | old_barcode / new_barcode、actual_qty=1、position=TARGET、actual_target | actual_qty单位盘；actual_target仅含6.4.3定义的实际位置身份字段，不含reel_*上下文 | 机械臂实际放料且目标核对一致 |
 
-所有失败Result.data至少包含原命令的barcode；有可靠位置时附position=SOURCE/GRIPPER/TARGET/OTHER/UNKNOWN及可选failure_stage。搬运失败建议actual_qty=0仅在可证实未放入预期目标时填写；不确定数量不虚填0。顶层FAILED必须error_detail={code,msg}。
+所有失败 Result.data 至少包含 old_barcode，有实读新码时附 new_barcode；有可靠位置时附position=SOURCE/GRIPPER/TARGET/OTHER/UNKNOWN及可选failure_stage。搬运失败建议actual_qty=0仅在可证实未放入预期目标时填写；不确定数量不虚填0。顶层FAILED必须error_detail={code,msg}。
 
 原设备COUNT/PRINT_LABEL等id和LABEL_RESULT type不强制对WMS暴露；WMS依command_code、barcode与event_id关联即可。finish_time使用原物理终态时刻，不因发送延迟更新。
 
@@ -409,7 +423,8 @@ WMS指令接纳后HTTP200 ACK只表示接纳；实际取放结束后才Result。
 | data字段 | 类型 | 必填条件 | 可选值/含义 |
 | --- | --- | --- | --- |
 | reel_id | string | 是 | 原设备料盘UUID，同一次处理周期保持不变 |
-| barcode | string | 是 | 原周期非空进料条码 |
+| old_barcode | string 或 null | 是 | 入口实读旧码，无码时为 null |
+| new_barcode | string | 有 CCD 实读新码时必填 | CCD 实读新码，无新码时省略 |
 | decision | string | 是 | COUNT_REQUIRED |
 | qty | integer | 是 | 实际元件数量>=0，PCS |
 
@@ -420,7 +435,8 @@ WMS指令接纳后HTTP200 ACK只表示接纳；实际取放结束后才Result。
 | data字段 | 类型 | 必填条件 | 可选值/含义 |
 | --- | --- | --- | --- |
 | reel_id | string | 是 | 原设备料盘UUID，同一次处理周期保持不变 |
-| barcode | string | 是 | 原周期非空进料条码 |
+| old_barcode | string 或 null | 是 | 入口实读旧码，无码时为 null |
+| new_barcode | string | 有 CCD 实读新码时必填 | CCD 实读新码，无新码时省略 |
 | decision | string | 是 | BYPASS_COUNT |
 | mode | string | 是 | BYPASS，未执行本次点料/贴标/CCD |
 
@@ -431,9 +447,10 @@ WMS指令接纳后HTTP200 ACK只表示接纳；实际取放结束后才Result。
 | data字段 | 类型 | 必填条件 | 可选值/含义 |
 | --- | --- | --- | --- |
 | reel_id | string | 是 | 原设备料盘UUID，同一次处理周期保持不变 |
-| barcode | string | 是 | 原周期非空进料条码 |
+| old_barcode | string 或 null | 是 | 入口实读旧码，无码时为 null |
+| new_barcode | string | 有 CCD 实读新码时必填 | CCD 实读新码，无新码时省略 |
 | decision | string | 是 | OK |
-| label_status | string | 是 | APPLIED，实际已贴标，不代表复核通过 |
+| labelStatus | string | 是 | APPLIED，实际已贴标，不代表复核通过 |
 
 ### 7.4 APPLY_PKG_DECISION / APPLY_COUNT_DECISION / APPLY_VERIFY_DECISION：业务NG且排出成功
 
@@ -442,7 +459,8 @@ WMS指令接纳后HTTP200 ACK只表示接纳；实际取放结束后才Result。
 | data字段 | 类型 | 必填条件 | 可选值/含义 |
 | --- | --- | --- | --- |
 | reel_id | string | 是 | 原设备料盘UUID，同一次处理周期保持不变 |
-| barcode | string | 是 | 原周期非空进料条码 |
+| old_barcode | string 或 null | 是 | 入口实读旧码，无码时为 null |
+| new_barcode | string | 有 CCD 实读新码时必填 | CCD 实读新码，无新码时省略 |
 | decision | string | 是 | NG，业务仍不合格 |
 | discharged | boolean | 是 | 固定true，表示该原命令要求的排NG已实际完成；不是仅收到命令或准备排出 |
 
@@ -455,7 +473,8 @@ discharged仅用于对应原WMS排NG命令的成功完成结果。未实际排�
 | data字段 | 类型 | 必填条件 | 可选值/含义 |
 | --- | --- | --- | --- |
 | reel_id | string | 是 | 原设备料盘UUID，同一次处理周期保持不变 |
-| barcode | string | 是 | 原出料许可命令中的已复核实读新码 |
+| old_barcode | string 或 null | 是 | 入口实读旧码，无码时为 null |
+| new_barcode | string | 有 CCD 实读新码时必填 | CCD 实读新码，无新码时省略 |
 | decision | string | 是 | OK |
 | mode | string | 是 | COUNTED，实际正常出口到位 |
 
@@ -466,7 +485,8 @@ discharged仅用于对应原WMS排NG命令的成功完成结果。未实际排�
 | data字段 | 类型 | 必填条件 | 可选值/含义 |
 | --- | --- | --- | --- |
 | reel_id | string | 是 | 原设备料盘UUID，同一次处理周期保持不变 |
-| barcode | string | 是 | 原搬运命令的barcode。COUNTED为已复核的实读新码，BYPASS为实读进料条码 |
+| old_barcode | string 或 null | 是 | 入口实读旧码，无码时为 null |
+| new_barcode | string | 有 CCD 实读新码时必填 | CCD 实读新码，无新码时省略 |
 | actual_qty | integer | 是 | 固定1，单位盘，不是元件数量 |
 | position | string | 是 | TARGET |
 | actual_target | object | 是 | 真实已核实位置，子字段及条件按6.4.3，只报实际位置身份，不回填已有高度/层数，不得抄期望目标冒充 |
@@ -478,7 +498,8 @@ discharged仅用于对应原WMS排NG命令的成功完成结果。未实际排�
 | data字段 | 类型 | 必填条件 | 可选值/含义 |
 | --- | --- | --- | --- |
 | reel_id | string | 是 | 原设备料盘UUID，同一次处理周期保持不变 |
-| barcode | string | 是 | 原命令的barcode。正常放行和搬运失败也沿用原命令冻结的条码 |
+| old_barcode | string 或 null | 是 | 入口实读旧码，无码时为 null |
+| new_barcode | string | 有 CCD 实读新码时必填 | CCD 实读新码，无新码时省略 |
 | position | string | 可选，物料位置可信时提供 | SOURCE/GRIPPER/TARGET/OTHER/UNKNOWN |
 | failure_stage | string | 可选 | COUNT/TEMPLATE/PRINT/LABEL/TRANSPORT/PICK/MOVE/PUT等对应真实环节 |
 | actual_qty | integer | 搬运失败且能证明未完成目标放料时可附 | 0，未知时省略，不虚报 |
@@ -581,7 +602,7 @@ ECS在回复WMS接纳ACK前，须持久保存完整原请求、command_code、ba
 
 ### 9.2 物理完成至WMS ACK之间重启
 
-设备在给出完成事实前持久保存原实际结果，包括原设备任务id、设备侧reelId、time和完整业务数据；原事实未获ECS收件确认则补报。ECS将终态、命令完成关联及待发送Result/事件作为一致的持久提交，提交成功才确认设备收件。HTTP上传同时保留reel_id和本阶段的barcode。设备原始事实仍保留原TCP字段。
+设备在给出完成事实前持久保存原实际结果，包括原设备任务id、设备侧reelId、time和完整业务数据；原事实未获ECS收件确认则补报。ECS将终态、命令完成关联及待发送Result/事件作为一致的持久提交，提交成功才确认设备收件。HTTP 上传保留 reel_id、old_barcode，有实读新码时附 new_barcode，设备原始事实仍保留原TCP字段。
 
 ECS在WMS回调ACK前重启，继续补报原command_code的原Result，不新建finish_time或修改data/error_detail。WMS已收件但ACK丢失时仍对相同回调200 ACK，只应用业务一次。ECS尚未保存设备事实时，通过设备原任务查询/补报恢复；双方记录均缺失则对账，不假定成功。
 
@@ -635,7 +656,7 @@ ECS、WMS、XRAY及机械臂均遵守各自记录的上述最低恢复/去重窗
   "data": {
     "event_id": "1b2daf25-09b1-4734-ab69-57f40524e3be",
     "reel_id": "18520712-e29b-4197-b145-1aefa4c14cca",
-    "barcode": "PKG-OLD-A",
+    "old_barcode": "PKG-OLD-A",
     "scan_stage": "ENTRY",
     "scan_status": "OK",
     "template_id": "XX123456789"
@@ -692,7 +713,7 @@ ECS、WMS、XRAY及机械臂均遵守各自记录的上述最低恢复/去重窗
   "finish_time": 1793413808000,
   "data": {
     "reel_id": "18520712-e29b-4197-b145-1aefa4c14cca",
-    "barcode": "PKG-OLD-A",
+    "old_barcode": "PKG-OLD-A",
     "decision": "COUNT_REQUIRED",
     "qty": 4000
   }
@@ -714,7 +735,7 @@ ECS、WMS、XRAY及机械臂均遵守各自记录的上述最低恢复/去重窗
   "data": {
     "event_id": "5ad0f02e-e98d-456d-bb52-dff0d8706865",
     "reel_id": "18520712-e29b-4197-b145-1aefa4c14cca",
-    "barcode": "PKG-OLD-A",
+    "old_barcode": "PKG-OLD-A",
     "template_id": "XX123456789",
     "count_status": "OK",
     "qty": 4000
@@ -749,6 +770,7 @@ ECS、WMS、XRAY及机械臂均遵守各自记录的上述最低恢复/去重窗
         "MMfrPN": "PZ2012S601AT000",
         "VVendor": "M000002870",
         "QQTYPC": "4000",
+        "QrCode": "P100-0277-000HF,Q4000,MPZ2012S601AT000,D2623,L1T3330022677,SSXCN0031482261000009NVD",
         "Location": "",
         "DDC": "2623",
         "DateTime": "2026-10-29 14:43:50",
@@ -774,7 +796,7 @@ ECS、WMS、XRAY及机械臂均遵守各自记录的上述最低恢复/去重窗
   "finish_time": 1793413813000,
   "data": {
     "reel_id": "18520712-e29b-4197-b145-1aefa4c14cca",
-    "barcode": "PKG-OLD-A",
+    "old_barcode": "PKG-OLD-A",
     "decision": "OK",
     "label_status": "APPLIED"
   }
@@ -794,7 +816,6 @@ ECS、WMS、XRAY及机械臂均遵守各自记录的上述最低恢复/去重窗
   "data": {
     "event_id": "daf9008f-8d39-4b8f-9d53-3c0d2e7e3ce1",
     "reel_id": "18520712-e29b-4197-b145-1aefa4c14cca",
-    "barcode": "PKG-OLD-A",
     "scan_stage": "VERIFY",
     "scan_status": "OK",
     "old_barcode": "PKG-OLD-A",
@@ -806,6 +827,8 @@ ECS、WMS、XRAY及机械臂均遵守各自记录的上述最低恢复/去重窗
 
 
 ### 11.9 WMS复核OK，许可正常出料
+
+本例的 params.barcode 取自 11.8 的 data.new_barcode（SXCN0031482261000009NVD），也可使用该事件的 data.old_barcode；source_event_id 取自同一事件的 data.event_id。
 
 **通信方向：WMS → ECS。接口：`POST /api/v1/device/command`。**
 
@@ -840,7 +863,8 @@ ECS、WMS、XRAY及机械臂均遵守各自记录的上述最低恢复/去重窗
   "finish_time": 1793413818000,
   "data": {
     "reel_id": "18520712-e29b-4197-b145-1aefa4c14cca",
-    "barcode": "SXCN0031482261000009NVD",
+    "old_barcode": "PKG-OLD-A",
+    "new_barcode": "SXCN0031482261000009NVD",
     "decision": "OK",
     "mode": "COUNTED"
   }
@@ -860,7 +884,7 @@ ECS、WMS、XRAY及机械臂均遵守各自记录的上述最低恢复/去重窗
   "data": {
     "event_id": "b9cf825f-2fcf-4f4e-b5d1-4275808dc832",
     "reel_id": "18520712-e29b-4197-b145-1aefa4c14cca",
-    "barcode": "SXCN0031482261000009NVD",
+    "old_barcode": "PKG-OLD-A",
     "mode": "COUNTED",
     "ready_for_pick": true,
     "new_barcode": "SXCN0031482261000009NVD"
@@ -887,9 +911,15 @@ ECS、WMS、XRAY及机械臂均遵守各自记录的上述最低恢复/去重窗
     "target": {
       "location_id": "STATION_B",
       "location_type": "ONE_LAYER_RACK",
+      "rack_id": "110014",
+      "bin_id": "A000001568",
       "bin_type": "1",
       "bin_location": "D",
-      "bin_cell_location": 8
+      "bin_cell_location": 8,
+      "reel_layer": 1,
+      "reel_thickness": 20,
+      "reel_diameter": 15,
+      "reel_totalthickness": 20
     }
   }
 }
@@ -908,12 +938,15 @@ ECS、WMS、XRAY及机械臂均遵守各自记录的上述最低恢复/去重窗
   "finish_time": 1793413828000,
   "data": {
     "reel_id": "18520712-e29b-4197-b145-1aefa4c14cca",
-    "barcode": "SXCN0031482261000009NVD",
+    "old_barcode": "PKG-OLD-A",
+    "new_barcode": "SXCN0031482261000009NVD",
     "actual_qty": 1,
     "position": "TARGET",
     "actual_target": {
       "location_id": "STATION_B",
       "location_type": "ONE_LAYER_RACK",
+      "rack_id": "110014",
+      "bin_id": "A000001568",
       "bin_type": "1",
       "bin_location": "D",
       "bin_cell_location": 8
@@ -968,7 +1001,7 @@ ECS、WMS、XRAY及机械臂均遵守各自记录的上述最低恢复/去重窗
   "data": {
     "event_id": "765f35e6-5650-49fd-b027-6e917a5893ac",
     "reel_id": "1342c68c-4574-45a9-babf-878d2e735301",
-    "barcode": "PKG-OLD-B",
+    "old_barcode": "PKG-OLD-B",
     "scan_stage": "ENTRY",
     "scan_status": "OK",
     "template_id": "XX123456789"
@@ -1010,7 +1043,7 @@ ECS、WMS、XRAY及机械臂均遵守各自记录的上述最低恢复/去重窗
   "finish_time": 1793413829000,
   "data": {
     "reel_id": "1342c68c-4574-45a9-babf-878d2e735301",
-    "barcode": "PKG-OLD-B",
+    "old_barcode": "PKG-OLD-B",
     "decision": "BYPASS_COUNT",
     "mode": "BYPASS"
   }
@@ -1030,7 +1063,7 @@ ECS、WMS、XRAY及机械臂均遵守各自记录的上述最低恢复/去重窗
   "data": {
     "event_id": "f7d8497f-e237-462f-8430-ac78d44de73e",
     "reel_id": "1342c68c-4574-45a9-babf-878d2e735301",
-    "barcode": "PKG-OLD-B",
+    "old_barcode": "PKG-OLD-B",
     "mode": "BYPASS",
     "ready_for_pick": true
   }
@@ -1051,7 +1084,7 @@ ECS、WMS、XRAY及机械臂均遵守各自记录的上述最低恢复/去重窗
   "timeout": 20000,
   "timestamp": 1793413816000,
   "params": {
-    "barcode": "PKG-OLD-A",
+    "barcode": "SXCN0031482261000009NVD",
     "source_event_id": "daf9008f-8d39-4b8f-9d53-3c0d2e7e3ce1",
     "decision": "NG",
     "reason": "新旧PKG业务关系不匹配"
@@ -1072,7 +1105,7 @@ ECS、WMS、XRAY及机械臂均遵守各自记录的上述最低恢复/去重窗
   "finish_time": 1793413818000,
   "data": {
     "reel_id": "18520712-e29b-4197-b145-1aefa4c14cca",
-    "barcode": "PKG-OLD-A",
+    "old_barcode": "PKG-OLD-A",
     "decision": "NG",
     "discharged": true
   }
@@ -1092,7 +1125,7 @@ ECS、WMS、XRAY及机械臂均遵守各自记录的上述最低恢复/去重窗
   "data": {
     "event_id": "53cb2274-48eb-44d2-9818-95045e0a684d",
     "reel_id": "18520712-e29b-4197-b145-1aefa4c14cca",
-    "barcode": "PKG-OLD-A",
+    "old_barcode": "PKG-OLD-A",
     "stage": "VERIFY",
     "reason": "新旧PKG业务关系不匹配"
   }
@@ -1138,7 +1171,7 @@ ECS、WMS、XRAY及机械臂均遵守各自记录的上述最低恢复/去重窗
   "finish_time": 1793413813000,
   "data": {
     "reel_id": "18520712-e29b-4197-b145-1aefa4c14cca",
-    "barcode": "PKG-OLD-A",
+    "old_barcode": "PKG-OLD-A",
     "decision": "OK",
     "label_status": "NOT_APPLIED",
     "failure_stage": "LABEL"
@@ -1165,7 +1198,6 @@ ECS、WMS、XRAY及机械臂均遵守各自记录的上述最低恢复/去重窗
   "data": {
     "event_id": "36d762ce-edad-43ab-94db-e96333f6b0a1",
     "reel_id": "aa320965-7d9d-40f5-975a-0a4beabde511",
-    "barcode": "PKG-OLD-C",
     "scan_stage": "VERIFY",
     "scan_status": "NG",
     "old_barcode": "PKG-OLD-C",
@@ -1190,7 +1222,7 @@ ECS、WMS、XRAY及机械臂均遵守各自记录的上述最低恢复/去重窗
   "finish_time": 1793413831000,
   "data": {
     "reel_id": "aa320965-7d9d-40f5-975a-0a4beabde511",
-    "barcode": "PKG-OLD-C",
+    "old_barcode": "PKG-OLD-C",
     "actual_qty": 0,
     "position": "SOURCE",
     "failure_stage": "PICK"
@@ -1392,7 +1424,7 @@ ECS、WMS、XRAY及机械臂均遵守各自记录的上述最低恢复/去重窗
 
 ## 12. 双方交付及验收清单
 
-- 确认四个端点、设备编码、固定template_id及十个变量定义，模板文件不由WMS任务下发。
+- 确认四个端点、设备编码、固定template_id及十个必填变量和选填 QrCode 的定义，模板文件不由WMS任务下发。
 - 确认barcode、source_event_id、command_code关联和幂等保存期；事件ACK、命令ACK、物理Result和业务入账分别记录。
 - 真机/模拟分别覆盖免清点、需清点→变量→贴标→双码复核→上架、单层/五层目标、业务NG、CCD无读码、贴标失败、机械臂失败、出口保持/安全离区及多盘并行。
 - 覆盖ACK丢失、相同消息重报、同号改载荷、不同命令试图重复消费同盘事实、原结果恢复、消息乱序、回调409及进程重启。
@@ -1453,7 +1485,7 @@ ECS等待本附录APPLY_PKG_DECISION、APPLY_COUNT_DECISION或APPLY_VERIFY_DECIS
 
 通信方向：ECS → WMS。HTTP POST /api/v1/callback/event。
 
-此盘无码，barcode为null。XRAY自主排NG，不等待WMS发COUNT或BYPASS。
+此盘无码，old_barcode 为 null。XRAY自主排NG，不等待WMS发COUNT或BYPASS。
 
 ```json
 {
@@ -1463,7 +1495,7 @@ ECS等待本附录APPLY_PKG_DECISION、APPLY_COUNT_DECISION或APPLY_VERIFY_DECIS
   "data": {
     "event_id": "70fca40d-a78a-4c79-9b64-cac165242c2e",
     "reel_id": "2e368e46-073b-4381-851d-a3b740082575",
-    "barcode": null,
+    "old_barcode": null,
     "scan_stage": "ENTRY",
     "scan_status": "NG",
     "template_id": "XX123456789",
@@ -1477,7 +1509,7 @@ ECS等待本附录APPLY_PKG_DECISION、APPLY_COUNT_DECISION或APPLY_VERIFY_DECIS
 
 通信方向：ECS → WMS。HTTP POST /api/v1/callback/event。
 
-沿用13.10.1的barcode，排出是新事实，使用独立event_id及实际排出时间。没有WMS原命令，不额外编造Result。
+沿用 13.10.1 的 old_barcode，排出是新事实，使用独立event_id及实际排出时间。没有WMS原命令，不额外编造Result。
 
 ```json
 {
@@ -1487,7 +1519,7 @@ ECS等待本附录APPLY_PKG_DECISION、APPLY_COUNT_DECISION或APPLY_VERIFY_DECIS
   "data": {
     "event_id": "3b11af55-2e69-44ee-b099-67f5547f1eb8",
     "reel_id": "2e368e46-073b-4381-851d-a3b740082575",
-    "barcode": null,
+    "old_barcode": null,
     "stage": "ENTRY",
     "reason_code": "SCAN_FAILED",
     "reason": "最终扫码失败，已实际排入NG位"
@@ -1545,7 +1577,7 @@ ECS等待本附录APPLY_PKG_DECISION、APPLY_COUNT_DECISION或APPLY_VERIFY_DECIS
   "finish_time": 1793664006000,
   "data": {
     "reel_id": "180c0e35-1634-4e20-a102-b182c1628528",
-    "barcode": "PKG-REJECT-001",
+    "old_barcode": "PKG-REJECT-001",
     "decision": "NG",
     "discharged": true
   }
@@ -1564,7 +1596,7 @@ ECS等待本附录APPLY_PKG_DECISION、APPLY_COUNT_DECISION或APPLY_VERIFY_DECIS
   "data": {
     "event_id": "93f4dbba-bc7b-43d6-9368-4ac7fac0e0bd",
     "reel_id": "180c0e35-1634-4e20-a102-b182c1628528",
-    "barcode": "PKG-REJECT-001",
+    "old_barcode": "PKG-REJECT-001",
     "stage": "ENTRY",
     "reason_code": "BUSINESS_REJECTED",
     "reason": "该PKG不在允许入库记录内，已实际排NG"
@@ -1586,7 +1618,7 @@ command_code指此前已接纳并下发COUNT的APPLY_PKG_DECISION命令，不能
   "finish_time": 1793664008000,
   "data": {
     "reel_id": "5e259bce-1630-48d6-b4e2-ad84680ad310",
-    "barcode": "PKG-COUNT-001",
+    "old_barcode": "PKG-COUNT-001",
     "failure_stage": "COUNT"
   },
   "error_detail": {
@@ -1608,7 +1640,7 @@ command_code指此前已接纳并下发COUNT的APPLY_PKG_DECISION命令，不能
   "data": {
     "event_id": "1ec0a780-7283-442a-851b-51ba21109ade",
     "reel_id": "5e259bce-1630-48d6-b4e2-ad84680ad310",
-    "barcode": "PKG-COUNT-001",
+    "old_barcode": "PKG-COUNT-001",
     "template_id": "XX123456789",
     "count_status": "NG",
     "reason_code": "COUNT_FAILED",
@@ -1631,7 +1663,7 @@ command_code指此前已接纳并下发COUNT的APPLY_PKG_DECISION命令，不能
   "data": {
     "event_id": "02875582-439b-4a3e-948a-5c004862a5ed",
     "reel_id": "5e259bce-1630-48d6-b4e2-ad84680ad310",
-    "barcode": "PKG-COUNT-001",
+    "old_barcode": "PKG-COUNT-001",
     "stage": "COUNT",
     "reason_code": "COUNT_FAILED",
     "reason": "清点确认失败，已实际排NG"
@@ -1653,7 +1685,7 @@ command_code指此前已接纳并下发COUNT的APPLY_PKG_DECISION命令，不能
   "finish_time": 1793664008000,
   "data": {
     "reel_id": "fa69bfd5-9f09-4df8-a78b-7b9659773bda",
-    "barcode": "PKG-LABEL-001",
+    "old_barcode": "PKG-LABEL-001",
     "failure_stage": "LABEL"
   },
   "error_detail": {
@@ -1675,7 +1707,7 @@ command_code指此前已接纳并下发COUNT的APPLY_PKG_DECISION命令，不能
   "data": {
     "event_id": "c6b9e705-e0d6-452a-8c80-1657c03366a9",
     "reel_id": "fa69bfd5-9f09-4df8-a78b-7b9659773bda",
-    "barcode": "PKG-LABEL-001",
+    "old_barcode": "PKG-LABEL-001",
     "stage": "LABEL",
     "reason_code": "LABEL_FAILED",
     "reason": "贴标确认失败，已实际排NG"
@@ -1706,7 +1738,6 @@ command_code指此前已接纳并下发COUNT的APPLY_PKG_DECISION命令，不能
   "data": {
     "event_id": "2197be95-9dbb-4cac-9a29-443b79094796",
     "reel_id": "74a36c27-9c6d-4b1a-9bd0-6846b636a04d",
-    "barcode": "PKG-OLD-001",
     "scan_stage": "VERIFY",
     "scan_status": "OK",
     "old_barcode": "PKG-OLD-001",
@@ -1729,7 +1760,6 @@ command_code指此前已接纳并下发COUNT的APPLY_PKG_DECISION命令，不能
   "data": {
     "event_id": "2197be95-9dbb-4cac-9a29-443b79094796",
     "reel_id": "74a36c27-9c6d-4b1a-9bd0-6846b636a04d",
-    "barcode": "PKG-OLD-001",
     "scan_stage": "VERIFY",
     "scan_status": "OK",
     "old_barcode": "PKG-OLD-001",
@@ -1752,7 +1782,6 @@ command_code指此前已接纳并下发COUNT的APPLY_PKG_DECISION命令，不能
   "data": {
     "event_id": "2197be95-9dbb-4cac-9a29-443b79094796",
     "reel_id": "74a36c27-9c6d-4b1a-9bd0-6846b636a04d",
-    "barcode": "PKG-OLD-001",
     "scan_stage": "VERIFY",
     "scan_status": "OK",
     "old_barcode": "PKG-OLD-001",
@@ -1804,7 +1833,7 @@ command_code指此前已接纳并下发COUNT的APPLY_PKG_DECISION命令，不能
 
 #### 13.10.16 ECS接纳命令后重启恢复时序
 
-前提：ECS已持久接纳一条APPLY_PKG_DECISION COUNT_REQUIRED，其 HTTP 命令的 `command_code`、`params.source_event_id` 与原料盘 `reel_id`（设备 TCP 中为 `reelId`）、设备 `COUNT.id` 的关联未丢失；下发可能已经发生。重启恢复先QUERY_TASK，不新建COUNT任务id。下面13.10.17～13.10.20为同一恢复案例。
+前提：ECS已持久接纳一条APPLY_PKG_DECISION COUNT_REQUIRED，其command_code、reelId、sourceEventId及设备COUNT.id关联未丢失；下发可能已经发生。重启恢复先QUERY_TASK，不新建COUNT任务id。下面13.10.17～13.10.20为同一恢复案例。
 
 #### 13.10.17 查询原COUNT任务
 
@@ -1853,7 +1882,7 @@ command_code为重启前原命令号，与设备QUERY_TASK.id不是同一个字�
   "finish_time": 1793664008000,
   "data": {
     "reel_id": "a0e6edef-5b15-40a7-bd4c-26633e2ca6cc",
-    "barcode": "PKG-RECOVER-001",
+    "old_barcode": "PKG-RECOVER-001",
     "decision": "COUNT_REQUIRED",
     "qty": 4000
   }
@@ -1874,7 +1903,7 @@ command_code为重启前原命令号，与设备QUERY_TASK.id不是同一个字�
   "finish_time": 1793664008000,
   "data": {
     "reel_id": "a0e6edef-5b15-40a7-bd4c-26633e2ca6cc",
-    "barcode": "PKG-RECOVER-001",
+    "old_barcode": "PKG-RECOVER-001",
     "decision": "COUNT_REQUIRED",
     "qty": 4000
   }
@@ -1906,7 +1935,7 @@ command_code为重启前原命令号，与设备QUERY_TASK.id不是同一个字�
   "data": {
     "event_id": "5310ee43-1dcc-476f-9dfe-62215b9e2b60",
     "reel_id": "a0e6edef-5b15-40a7-bd4c-26633e2ca6cc",
-    "barcode": "PKG-RECOVER-001",
+    "old_barcode": "PKG-RECOVER-001",
     "template_id": "XX123456789",
     "count_status": "OK",
     "qty": 4000
@@ -1928,7 +1957,7 @@ command_code为重启前原命令号，与设备QUERY_TASK.id不是同一个字�
   "data": {
     "event_id": "5310ee43-1dcc-476f-9dfe-62215b9e2b60",
     "reel_id": "a0e6edef-5b15-40a7-bd4c-26633e2ca6cc",
-    "barcode": "PKG-RECOVER-001",
+    "old_barcode": "PKG-RECOVER-001",
     "template_id": "XX123456789",
     "count_status": "OK",
     "qty": 4000
@@ -1946,11 +1975,11 @@ command_code为重启前原命令号，与设备QUERY_TASK.id不是同一个字�
 | PICK_AND_PUT + target.type=BIN/RACK | PUT_TO_BIN + ONE_LAYER_RACK，或PUT_TO_RACK + RETURN_RACK |
 | target.binType整数1 | target.bin_type字符串"1" |
 | cell固定8 | bin_cell_location仍固定整数8，仅字段名称改变 |
-| stackHeightMm为放入后总高度 | PUT_TO_BIN的HTTP命令和结果均省略堆叠高度 |
-| target/reel分开 | PUT_TO_BIN的target包含站点和箱位字段，PUT_TO_RACK的target另含本盘尺寸 |
-| BIN四个尺寸/高度均必填 | PUT_TO_BIN省略reel_layer、reel_thickness、reel_diameter、reel_totalthickness |
+| stackHeightMm为放入后总高度 | reel_totalthickness为放入前已有总高度，BIN选填 |
+| target/reel分开 | 全部目标及本盘尺寸上下文在target；不再有params.reel |
+| BIN四个尺寸/高度均必填 | reel_layer/reel_thickness/reel_diameter/reel_totalthickness按BIN字段表选填 |
 | RACK面/层/列 | RETURN_RACK增加目标站点、slot_id，面字段为rack_face；厚度/直径必填 |
-| 料架和料箱按实物编号定位 | PUT_TO_BIN按已配置站点和箱位定位，省略rack_id及bin_id。PUT_TO_RACK仍须提供rack_id |
+| rackId选填 | rack_id改为始终必填，单架和多架均按location_id+location_type+rack_id唯一定位 |
 
 旧字段与新字段不并存；不能同时传type、binType、cell、stackHeightMm和新snake_case目标字段。以下新增完整会话示例与前文例子均为字段演示，不能当作同盘重复搬运。
 
@@ -1967,14 +1996,20 @@ command_code为重启前原命令号，与设备QUERY_TASK.id不是同一个字�
   "timeout": 90000,
   "timestamp": 1793664000000,
   "params": {
-    "barcode": "PKG-NEW-001",
+    "barcode": "PKG-OLD-001",
     "source_event_id": "ae674c2d-635a-471e-bb2e-0dfa924c8a04",
     "target": {
       "location_id": "STATION_B",
       "location_type": "ONE_LAYER_RACK",
+      "rack_id": "110014",
+      "bin_id": "A000001568",
       "bin_type": "1",
       "bin_location": "D",
-      "bin_cell_location": 8
+      "bin_cell_location": 8,
+      "reel_layer": 1,
+      "reel_thickness": 20,
+      "reel_diameter": 15,
+      "reel_totalthickness": 20
     }
   }
 }
@@ -2003,12 +2038,14 @@ command_code为重启前原命令号，与设备QUERY_TASK.id不是同一个字�
   "finish_time": 1793664020000,
   "data": {
     "reel_id": "61089566-df14-4130-962c-373bef5d809f",
-    "barcode": "PKG-NEW-001",
+    "old_barcode": "PKG-OLD-001",
     "actual_qty": 1,
     "position": "TARGET",
     "actual_target": {
       "location_id": "STATION_B",
       "location_type": "ONE_LAYER_RACK",
+      "rack_id": "110014",
+      "bin_id": "A000001568",
       "bin_type": "1",
       "bin_location": "D",
       "bin_cell_location": 8
@@ -2030,7 +2067,7 @@ command_code为重启前原命令号，与设备QUERY_TASK.id不是同一个字�
   "timeout": 90000,
   "timestamp": 1793664000000,
   "params": {
-    "barcode": "PKG-NEW-001",
+    "barcode": "PKG-OLD-001",
     "source_event_id": "446b8d6d-13c5-4583-ab8b-a50e99898649",
     "target": {
       "location_id": "STATION_A",
@@ -2070,7 +2107,7 @@ command_code为重启前原命令号，与设备QUERY_TASK.id不是同一个字�
   "finish_time": 1793664020000,
   "data": {
     "reel_id": "dec43959-c4ab-4b9f-8245-adfb2f1fa6c6",
-    "barcode": "PKG-NEW-001",
+    "old_barcode": "PKG-OLD-001",
     "actual_qty": 1,
     "position": "TARGET",
     "actual_target": {
@@ -2091,11 +2128,11 @@ command_code为重启前原命令号，与设备QUERY_TASK.id不是同一个字�
 
 1. XRAY自主进料扫码，SCAN_RESULT仅按原规则提供原pkg和reelId，不要求设备在此时已知道WMS厚度。
 2. ECS转发ENTRY事件，WMS在对应APPLY_PKG_DECISION的params中提供number类型reel_thickness，单位毫米；仅COUNT_REQUIRED必填，BYPASS_COUNT及NG省略。
-3. ECS 持久保存该厚度及其与原料盘 `reel_id`、HTTP 命令 `params.source_event_id` 和 `command_code` 的关联，再随原设备 `COUNT` 命令转发；不新建“厚度设置”独立指令，不把ACK当成业务回复。
-4. 点料成功、WMS返回原十个标签变量后，ECS在PRINT_LABEL顶层再次携带同一reel_thickness，使贴标命令参数完整。XRAY保存并核对同盘厚度，据实际标定控制贴标高度/行程；不是ECS猜测机械坐标。
+3. ECS持久保存该厚度及reelId、sourceEventId、command_code关联，再随COUNT原设备命令转发；不新建“厚度设置”独立指令，不把ACK当成业务回复。
+4. 点料成功、WMS 返回标签变量（可带 QrCode）后，ECS在PRINT_LABEL顶层再次携带同一reel_thickness，使贴标命令参数完整。XRAY保存并核对同盘厚度，据实际标定控制贴标高度/行程；不是ECS猜测机械坐标。
 5. BYPASS不传厚度、不点料、不贴标、不CCD，直接正常出料。NG分支不因缺少厚度阻塞已授权异常处置。
 
-厚度为WMS提供的本次料盘参数，不宣称XRAY已实测。字段是单盘厚度，不是reel_totalthickness已有堆叠高度，也不是reel_layer层数。十个标签变量不增减，不把reel_thickness塞进variables。五层料架搬运仍由WMS按6.4.2提供本盘厚度，单位与口径保持一致。单层料箱搬运按6.4.1省略厚度。
+厚度为WMS提供的本次料盘参数，不宣称XRAY已实测。字段是单盘厚度，不是reel_totalthickness已有堆叠高度，也不是reel_layer层数。原十个必填标签变量不变，另支持选填 QrCode，不把reel_thickness塞进variables。需要返给机械臂的任务厚度仍按机械臂合同由WMS提供，同盘单位/口径须一致，不拿别盘缓存补齐。
 
 同盘从进料判定至贴标使用同一冻结值。缺失、格式错误、越界接纳前明确拒绝；PRINT_LABEL厚度与原同盘厚度不一致时ACK REJECTED、code=INVALID_PARAMS，说明原因，不驱动、不覆盖原记录。已接纳原id改厚度属于同号改载荷冲突；不以新命令id绕过同盘冻结。确需修正时先保持并受控核对，不静默改参数。
 
@@ -2167,6 +2204,7 @@ command_code为重启前原命令号，与设备QUERY_TASK.id不是同一个字�
     "MMfrPN": "PZ2012S601AT000",
     "VVendor": "M000002870",
     "QQTYPC": "4000",
+    "QrCode": "P100-0277-000HF,Q4000,MPZ2012S601AT000,D2623,L1T3330022677,SSXCN0031482261000009NVD",
     "Location": "",
     "DDC": "2623",
     "DateTime": "2026-11-04 10:00:00",
@@ -2181,3 +2219,5 @@ command_code为重启前原命令号，与设备QUERY_TASK.id不是同一个字�
 
 
 2026-11-06修订：三轮业务请求无判定后改为WMS_TIMEOUT报警并保持，取消旧自动ROUTE NG和时间封锁。明确业务NG和已确认技术失败的处置规则不变。
+
+CCD 复核异常排料补充：当前盘 VERIFY 回调首次有效收件前被 WMS 以 HTTP 400/422 拒收，且仍在等待复核判定时，ECS 封锁后续判定，待原贴标成功闭环、排料资源可用且 XRAY 快照确认源位后，下发 ROUTE NG（ngStage=VERIFY）。reason 以 WMS_CALLBACK_REJECTED 开头，并注明 HTTP 状态；这是接口拒收导致的异常排料，不是业务复核 NG。网络超时及认证失败不触发此分支。
