@@ -117,7 +117,7 @@ jobs:
           echo "migration_stores_seconds=$(( $(date +%s) - start ))" >> ci-timing.txt
       - name: Start pytest timer
         run: date +%s > ci-timing-start.txt
-      - run: uv run pytest --test-lane=${{ matrix.lane }}/${{ strategy.job-total }} -ra --durations=30 --junitxml=test-results.xml
+      - run: uv run pytest -n 0 --test-lane=${{ matrix.lane }}/${{ strategy.job-total }} -ra --durations=30 --junitxml=test-results.xml
       - name: Record pytest elapsed seconds
         if: ${{ always() }}
         run: |
