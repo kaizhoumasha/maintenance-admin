@@ -53,7 +53,7 @@ async def test_committed_auto_receiver_wakes_worker_and_beat_recovers_original_p
         )
         session.add(line)
         await session.flush()
-        line_id, line_version = line.id, line.version
+        line_id = line.id
         session.add(DeviceRoute(id=route_id, device_code=device_code, ecs_origin=target.base_url))
         await session.flush()
         session.add(
@@ -93,16 +93,6 @@ celery_app.conf.beat_schedule = {key: celery_app.conf.beat_schedule[key]}
                     },
                 }
             }
-        ),
-        "SMT_AUTO_FIRST_PLAN_WAIT_MS": "60000",
-        "SMT_AUTO_WORKLINES": json.dumps(
-            [
-                {
-                    "work_line_id": line_id,
-                    "work_line_version": line_version,
-                    "source_locations": [],
-                }
-            ]
         ),
         "AUTO_QUEUE": queue,
         "AUTO_DEVICE": device_code,
@@ -413,7 +403,7 @@ run_with_factory(os.environ["DATABASE_URL"], deliver)
             original.operation_id,
             original.message_id,
         )
-        assert task.first_plan_deadline_ms == task.prepare_accepted_at_ms + 60000
+        assert task.first_plan_deadline_ms is None
     finally:
         async with pg_sessions.begin() as session:
             message_ids = select(AutoTaskRequest.message_id).where(

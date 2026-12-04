@@ -9,7 +9,6 @@ def test_catalog_loads_real_manual_and_shared_inputs_once():
             "-c",
             """
 import os
-os.environ['SMT_MANUAL_FIRST_PLAN_WAIT_MS'] = '4321'
 from app.businesses import catalog
 from app.businesses.runtime import build_runtime
 from app.integrations.discovery import load_formal_modules
@@ -21,7 +20,7 @@ load_formal_modules()
 catalog.validate_business_contracts()
 runtime = build_runtime(outbox=object(), ecs_commands=object(), session_factory=lambda: None)
 host = runtime.services['smt_manual']
-assert host.first_plan_wait_ms == 4321
+assert host.first_plan_wait_ms is None
 assert host.repository.tables is TABLES
 assert host.components['bin_roller'].tables is roller_tables
 assert set(host.components) == {'sorting_task', 'bin_roller', 'rack_dispatch'}

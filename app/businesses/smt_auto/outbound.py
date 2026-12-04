@@ -770,7 +770,7 @@ class Outbound:
                 )
             command = PickAndPut(source=source, target=SCAN)
             timeout = (
-                settings.bin_arm_timeout_ms if plate.bin_work_id else settings.rack_arm_timeout_ms
+                    0
             )
             view = await self.ecs.create(
                 session,
@@ -957,7 +957,7 @@ class Outbound:
                 return plate
             if is_ng:
                 params = dict(source=SCAN, target=NG)
-                timeout_ms = settings.bin_arm_timeout_ms
+                timeout_ms = 0
             else:
                 params = dict(
                     source=SCAN,
@@ -971,7 +971,7 @@ class Outbound:
                         reel_diameter=size_inch_value(plate.source_params),
                     ),
                 )
-                timeout_ms = settings.rack_arm_timeout_ms
+                timeout_ms = 0
             plate.put_call_key = f"auto:{task.task_id}:outbound:{plate.id}:put"
             command = PickAndPut(**params)
             params = command.model_dump()

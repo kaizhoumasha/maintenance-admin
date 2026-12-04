@@ -28,13 +28,6 @@ PROGRESSION = "scan_pending"
 
 
 def build_service(capabilities):
-    from app.core.config import get_settings
-
     from .service import SmtAutoService
 
-    settings = get_settings()
-    return SmtAutoService(
-        capabilities,
-        worklines=settings.SMT_AUTO_WORKLINES,
-        first_plan_wait_ms=settings.SMT_AUTO_FIRST_PLAN_WAIT_MS,
-    )
+    return SmtAutoService(capabilities)

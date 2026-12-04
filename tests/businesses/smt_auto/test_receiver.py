@@ -369,12 +369,7 @@ async def test_serialization_exhaustion_retains_committed_original_prepare(auto_
     assert (await f.deliver(plan)).status_code == 202
 
 
-@pytest.mark.parametrize("configured", [None, 100])
-async def test_first_plan_deadline_freezes_original_prepare_choice_across_restart(
-    auto_receiver, configured
-):
-    from app.businesses.smt_auto.task_service import AutoTaskService
-
+async def test_prepare_acceptance_does_not_install_a_local_first_plan_deadline(auto_receiver):
     f = auto_receiver
     issued = f.message(
         "issued",
@@ -388,18 +383,15 @@ async def test_first_plan_deadline_freezes_original_prepare_choice_across_restar
         ),
     )
     assert (await f.deliver(issued)).status_code == 202
-    f.transactions.host.first_plan_wait_ms = configured
     assert await f.transactions.advance("PREPARE_NEXT", f.line_id, now_ms=1) == "task"
     await f.accept_prepare()
     assert await f.transactions.advance("PREPARE_RESULT", "task", now_ms=0) == "PREPARING"
     async with f.factory.begin() as session:
         task = await session.get(AutoTask, "task")
         assert task.prepare_accepted_at_ms == 0
-        assert task.first_plan_wait_ms == configured
-        assert task.first_plan_deadline_ms == (None if configured is None else 100)
-        # New process/config cannot retroactively install or extend this original choice.
-        host = AutoTaskService(wms=f.transactions.host.wms, first_plan_wait_ms=9999)
-        await host.advance_prepare(session, task_id="task", now_ms=5000)
+        assert task.first_plan_wait_ms is None
+        assert task.first_plan_deadline_ms is None
+        await f.transactions.host.advance_prepare(session, task_id="task", now_ms=5000)
         assert task.prepare_accepted_at_ms == 0
-        assert task.first_plan_wait_ms == configured
-        assert task.first_plan_deadline_ms == (None if configured is None else 100)
+        assert task.first_plan_wait_ms is None
+        assert task.first_plan_deadline_ms is None

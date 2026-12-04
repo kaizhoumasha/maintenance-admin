@@ -21,6 +21,7 @@ from app.models import WorkLine
 
 from ._execution_facts import read_decision
 from .archive import RETENTION_MS, Archive
+from .inbound import PhysicalSettings
 from .locking import lock_line
 from .models import (
     AutoBinWork,
@@ -30,9 +31,11 @@ from .models import (
     AutoOutboundSourceMember,
     AutoTask,
 )
+from .outbound_racks import OutboundRacks
 from .queue import QueueKey
 from .rack_ports import AutoRackPorts
 from .roller_ports import RollerPorts
+from .source_flow import SourceFlow
 from .task_flow import TaskFlow
 from .task_service import AutoTaskService
 from .transactions import AutoS1Transactions
@@ -71,11 +74,9 @@ class AutoTaskQueue:
 
 
 class SmtAutoService(AutoTaskService):
-    def __init__(self, capabilities, *, worklines, first_plan_wait_ms=None):
-        from .inbound import Inbound, PhysicalSettings
+    def __init__(self, capabilities, *, worklines=()):
+        from .inbound import Inbound
         from .outbound import Outbound
-        from .outbound_racks import OutboundRacks
-        from .source_flow import SourceFlow
 
         self.capabilities = capabilities
         self.ports = RollerPorts()
@@ -83,17 +84,8 @@ class SmtAutoService(AutoTaskService):
         roller = BinRoller(
             CommandOwner("smt_auto"), capabilities, self.ports, rack_dispatch=self.dispatch
         )
-        super().__init__(wms=capabilities.wms, roller=roller, first_plan_wait_ms=first_plan_wait_ms)
-        physical = tuple(
-            PhysicalSettings(
-                line.work_line_id,
-                line.work_line_version,
-                line.rack_arm_timeout_ms,
-                line.bin_arm_timeout_ms,
-                line.source_locations,
-            )
-            for line in worklines
-        )
+        super().__init__(wms=capabilities.wms, roller=roller)
+        physical = tuple(worklines)
         args = (capabilities.wms, capabilities.ecs, self.dispatch, roller)
         self.inbound = Inbound(*args, settings=physical)
         self.outbound = Outbound(*args, settings=physical)
@@ -117,11 +109,6 @@ class SmtAutoService(AutoTaskService):
             "rack_dispatch": self.dispatch,
         }
         self.rack_flows = {}
-        for line in worklines:
-            self.rack_flows[line.work_line_id] = (
-                SourceFlow(self.inbound, station_id=line.transport_station_id),
-                OutboundRacks(self.outbound, station_id=line.transport_station_id),
-            )
 
     async def allows_task_entry(self, session, *, work_line_id, task_id):
         current = await self.ports.read_current_task(session, work_line_id=work_line_id)
@@ -132,8 +119,11 @@ class SmtAutoService(AutoTaskService):
         )
 
     async def _configured(self, session, work_line_id):
-        settings = self.inbound.settings.get(work_line_id)
         line = await session.get(WorkLine, work_line_id, populate_existing=True)
+        settings = PhysicalSettings.from_workline(line) if line else None
+        if settings:
+            self.inbound.settings[work_line_id] = settings
+            self.outbound.settings[work_line_id] = settings
         return bool(
             settings
             and line
@@ -422,7 +412,8 @@ class SmtAutoService(AutoTaskService):
             ):
                 await self.advance_prepare(session, task_id=record_id, now_ms=now_ms)
             if configured:
-                inbound, outbound = self.rack_flows[line_id]
+                inbound = SourceFlow(self.inbound)
+                outbound = OutboundRacks(self.outbound)
                 flow = inbound if task.business_type == "inbound" else outbound
                 await flow.advance(session, task_id=record_id, now_ms=now_ms)
             return await self.task_flow.advance(

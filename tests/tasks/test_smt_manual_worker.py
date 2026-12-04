@@ -71,7 +71,6 @@ celery_app.conf.beat_schedule = {"advance-business-smt_manual":
         "ENVIRONMENT": "production",
         "RELIABLE_TARGETS": json.dumps(flow.target_config),
         "M6_QUEUE": queue,
-        "SMT_MANUAL_FIRST_PLAN_WAIT_MS": "60000",
         "PYTHONPATH": str(tmp_path) + os.pathsep + str(Path.cwd()),
     }
     caller = tmp_path / "caller"
