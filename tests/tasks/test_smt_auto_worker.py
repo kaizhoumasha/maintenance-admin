@@ -180,9 +180,9 @@ celery_app.conf.beat_schedule = {key: celery_app.conf.beat_schedule[key]}
 
     async def driver(name, code):
         async with process(name, "-c", code) as (child, path):
-            assert (
-                await asyncio.wait_for(child.wait(), timeout=process_timeout_s) == 0
-            ), path.read_text()
+            assert await asyncio.wait_for(child.wait(), timeout=process_timeout_s) == 0, (
+                path.read_text()
+            )
 
     async def poll_record(model, condition, predicate, *processes):
         async with asyncio.timeout(poll_timeout_s):
@@ -218,9 +218,9 @@ async def deliver(factory):
 run_with_factory(os.environ["DATABASE_URL"], deliver)
 """,
         ) as (child, path):
-            assert (
-                await asyncio.wait_for(child.wait(), timeout=process_timeout_s) == 0
-            ), path.read_text()
+            assert await asyncio.wait_for(child.wait(), timeout=process_timeout_s) == 0, (
+                path.read_text()
+            )
         assert await real_redis.llen(queue) == 1
         worker_args = (
             "-m",
