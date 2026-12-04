@@ -323,7 +323,8 @@ class AutoRackPorts:
                 plate for plate in rows[AutoOutboundPlate] if plate.task_id in (None, task.task_id)
             ]
             current_rounds = [
-                round_ for round_ in rows[AutoOutboundDecisionRound]
+                round_
+                for round_ in rows[AutoOutboundDecisionRound]
                 if round_.task_id in (None, task.task_id)
             ]
             current_bins = [
@@ -332,10 +333,7 @@ class AutoRackPorts:
             physical = (
                 inbound_open
                 or (
-                    any(
-                        r.task_id in (None, task.task_id)
-                        for r in rows[AutoInboundDecisionRound]
-                    )
+                    any(r.task_id in (None, task.task_id) for r in rows[AutoInboundDecisionRound])
                     if self.inbound is None
                     else any(
                         r.unresolved
@@ -344,9 +342,7 @@ class AutoRackPorts:
                     )
                 )
                 or any(plate.id not in waiting_ids for plate in current_plates)
-                or any(
-                    round_.id not in waiting_rounds for round_ in current_rounds
-                )
+                or any(round_.id not in waiting_rounds for round_ in current_rounds)
                 or any(
                     (bin_.id not in waiting_bins and bin_.id not in closed_inbound_bins)
                     or bin_.production_hold_reason is not None
