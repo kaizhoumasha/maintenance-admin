@@ -5,11 +5,6 @@ from .ecs_command import (
     ApplyCountDecision,
     ApplyPkgDecision,
     ApplyVerifyDecision,
-    LegacyCountDecision,
-    LegacyPkgDecision,
-    LegacyPutToBin,
-    LegacyPutToRack,
-    LegacyVerifyDecision,
     PutToBin,
     PutToRack,
 )
@@ -29,13 +24,6 @@ ENTRY_MODULES = (
 )
 MODEL_MODULES = ("app.businesses.xray.models",)
 COMMANDS = (ApplyPkgDecision, ApplyCountDecision, ApplyVerifyDecision, PutToRack, PutToBin)
-HISTORY_COMMANDS = (
-    LegacyPkgDecision,
-    LegacyCountDecision,
-    LegacyVerifyDecision,
-    LegacyPutToRack,
-    LegacyPutToBin,
-)
 PROGRESSION = "scan_pending"
 COMPONENTS = (RACK_DISPATCH,)
 

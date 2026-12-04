@@ -707,7 +707,7 @@ class XrayService:
         ):
             return "RACK_POSITION_CONFLICT"
         if target is None:
-            target = targets[choice(tuple(targets))].model_dump(mode="json")
+            target = targets[choice(tuple(targets))].model_dump(mode="json", exclude_none=True)
         await self._command(
             session,
             reel,
@@ -776,7 +776,7 @@ class XrayService:
                 "message_id": view.message_id,
                 "call_key": call_key,
                 "device_code": device_code,
-                "params": params.model_dump(mode="json"),
+                "params": params.model_dump(mode="json", exclude_none=True),
                 "operation_id": intent.operation_id if intent else None,
                 **context,
             },

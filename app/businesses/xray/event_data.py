@@ -68,10 +68,17 @@ class ScanData(DeviceOutcome):
 
 
 class CountData(DeviceOutcome):
-    old_barcode: Text
+    old_barcode: Text | None = None
     template_id: Identifier
     count_status: Literal["OK", "NG"]
     qty: NonnegativeInt | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def no_null(cls, value):
+        if isinstance(value, dict) and value.get("old_barcode") is None:
+            value = {key: item for key, item in value.items() if key != "old_barcode"}
+        return super().no_null(value)
 
     @model_validator(mode="after")
     def quantity_and_reason(self) -> Self:
@@ -83,10 +90,17 @@ class CountData(DeviceOutcome):
 
 
 class ArrivalData(ReelEventData):
-    old_barcode: Text
+    old_barcode: Text | None = None
     mode: Mode
     ready_for_pick: bool
     new_barcode: Text | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def no_null(cls, value):
+        if isinstance(value, dict) and value.get("old_barcode") is None:
+            value = {key: item for key, item in value.items() if key != "old_barcode"}
+        return super().no_null(value)
 
     @model_validator(mode="after")
     def pickup_evidence(self) -> Self:
@@ -98,6 +112,7 @@ class ArrivalData(ReelEventData):
 class NgDischargedData(ReelEventData):
     stage: NgStage
     old_barcode: Text | None = None
+    new_barcode: Text | None = None
     reason: Text
     reason_code: Text | None = None
 
