@@ -776,7 +776,7 @@ class Inbound:
                 owner=OWNER,
                 call_key=plate.put_call_key,
                 device_code=role.device_code,
-            timeout_ms=0,
+                timeout_ms=0,
                 command=command,
             )
             plate.put_command_code = view.command_code
@@ -784,7 +784,7 @@ class Inbound:
                 **plate.target_snapshot,
                 "put_command": dict(
                     device_code=role.device_code,
-                timeout_ms=0,
+                    timeout_ms=0,
                     params=params,
                 ),
             }

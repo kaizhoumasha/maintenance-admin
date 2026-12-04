@@ -15,15 +15,9 @@ logger = logging.getLogger(__name__)
 
 
 class AutoS1Transactions:
-    def __init__(
-        self, capabilities: Capabilities, *, task_flow=None, service=None
-    ):
+    def __init__(self, capabilities: Capabilities, *, task_flow=None, service=None):
         self.capabilities = capabilities
-        self.host = (
-            service
-            if service is not None
-            else AutoTaskService(wms=capabilities.wms)
-        )
+        self.host = service if service is not None else AutoTaskService(wms=capabilities.wms)
         self.task_flow = task_flow
         self.service = service
 

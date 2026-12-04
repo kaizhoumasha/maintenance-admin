@@ -769,9 +769,7 @@ class Outbound:
                     reel_diameter=size_inch_value(params),
                 )
             command = PickAndPut(source=source, target=SCAN)
-            timeout = (
-                    0
-            )
+            timeout = 0
             view = await self.ecs.create(
                 session,
                 owner=OWNER,

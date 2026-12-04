@@ -210,9 +210,7 @@ async def test_arm01_picks_before_material_decide_supplies_target(decided_outbou
         plate = await host.outbound.advance(
             session, work_line_id=1, plate_id=host.plate_id, now_ms=60
         )
-        await OutboundRacks(host.outbound).advance(
-            session, task_id="t", now_ms=61
-        )
+        await OutboundRacks(host.outbound).advance(session, task_id="t", now_ms=61)
         jobs = await host.dispatch.jobs(
             session, work_line_id=1, source_kinds=("AUTO_OUTBOUND_TARGET",)
         )

@@ -321,9 +321,10 @@ async def test_one_normal_plate_original_public_physical_report_chain(
         assert raw["params"]["source"]["reel_diameter"] == 15
         assert raw["params"]["source"]["bin_type"] == "TYPE-A"
         assert plate.source_params["reel_diameter"] == 381
-        assert json.loads(await read_history_body(session, (command).request_record_id))[
-            "timeout"
-        ] == 0
+        assert (
+            json.loads(await read_history_body(session, (command).request_record_id))["timeout"]
+            == 0
+        )
     assert (await host.arm_result(pick_code, scan=True)).status_code == 200
     async with host.factory.begin() as session:
         plate = await host.inbound.advance(session, work_line_id=1, plate_id=plate_id, now_ms=50)

@@ -253,9 +253,7 @@ async def outbound_host(s5_roller, request, monkeypatch):
         ecs,
         host.dispatch,
         host.roller,
-        settings=PhysicalSettings(
-            1, 1, ((target_point, "STATION_A"), ("Q", "STATION_B"))
-        ),
+        settings=PhysicalSettings(1, 1, ((target_point, "STATION_A"), ("Q", "STATION_B"))),
     )
     host.ecs = ecs
     host.work_plans.outbound = host.outbound
