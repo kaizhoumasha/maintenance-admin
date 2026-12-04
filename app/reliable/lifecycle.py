@@ -39,6 +39,10 @@ class PreDispatchUnavailable(EvidencePersistenceError):
     pass
 
 
+class MissingDeliveryContext(ValueError):
+    pass
+
+
 def database_failure_code(error):
     original = error.__cause__ if isinstance(error, EvidencePersistenceError) else error
     return getattr(original.orig, "sqlstate", None) if isinstance(original, DBAPIError) else None
@@ -537,9 +541,39 @@ class SnapshotTransactions:
                             row = await session.get(ReliableMessage, identity)
                             snapshot = row.delivery_snapshot or {}
                             port = self.lifecycles[snapshot.get("protocol")]
-                            context = await port.lock_context(
-                                session, row.operation_id, nowait=True
-                            )
+                            try:
+                                context = await port.lock_context(
+                                    session, row.operation_id, nowait=True
+                                )
+                            except MissingDeliveryContext:
+                                row = await session.scalar(
+                                    select(ReliableMessage)
+                                    .where(ReliableMessage.id == identity)
+                                    .with_for_update(nowait=True)
+                                    .execution_options(populate_existing=True)
+                                )
+                                now = self.store.clock()
+                                safe_to_quarantine = row is not None and (
+                                    row.status == "PENDING"
+                                    and row.lease_id is None
+                                    and row.dispatch_started_at is None
+                                    and not row.delivery_uncertain
+                                    or row.status == "SENDING"
+                                    and row.lease_not_started is True
+                                    and row.dispatch_started_at is None
+                                    and not row.delivery_uncertain
+                                    and self.store._time(session, row.lease_until) <= now
+                                )
+                                if safe_to_quarantine:
+                                    row.status = MessageStatus.HELD
+                                    row.pause_reason = "CONFIG_DRIFT"
+                                    row.lease_id = None
+                                    row.lease_until = None
+                                    row.next_attempt_at = None
+                                    row.updated_at = self.store.clock()
+                                    count += 1
+                                    continue
+                                raise
                             row = await session.scalar(
                                 select(ReliableMessage)
                                 .where(ReliableMessage.id == identity)
