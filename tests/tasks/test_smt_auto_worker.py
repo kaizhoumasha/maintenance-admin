@@ -53,6 +53,7 @@ async def test_committed_auto_receiver_wakes_worker_and_beat_recovers_original_p
             business_code="smt_auto",
             is_enabled=True,
             device_bindings={"SCAN2": device_code},
+            position_bindings={"INBOUND_LEFT": "OUT01", "INBOUND_RIGHT": "OUT02"},
         )
         session.add(line)
         await session.flush()
