@@ -481,6 +481,10 @@ class XrayService:
             if source.payload["new_barcode"] != expected_spkg:
                 reel.conflict = "VERIFY_ALLOW_WITH_MISMATCHED_SPKG"
                 return reel.conflict
+        if stage == "COUNT" and outcome == "OK":
+            if decision["label_variables"]["ID"] != source.payload["template_id"]:
+                reel.conflict = "COUNT_TEMPLATE_MISMATCH"
+                return reel.conflict
         params = {
             "decision": outcome,
             "barcode": source.payload["new_barcode" if stage == "VERIFY" else "barcode"],

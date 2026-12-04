@@ -57,8 +57,9 @@ class Incoming(Strict):
         return value
 
 
-class LabelVariables(Strict):
-    ID: Literal["XX123456789"]
+class LabelVariables(OmitAbsent, Strict):
+    ID: Identifier
+    QrCode: Text | None = None
     PHHPN: Text
     SPKG: Text
     MMfrPN: Text

@@ -239,10 +239,12 @@ class XrayWmsMock:
             part, manufacturer, date, lot = part[1:], manufacturer[1:], date[1:], lot[1:]
         else:
             part, manufacturer, date, lot = "TEST-PART", "TEST-MPN", "260101", "TEST-LOT"
+        spkg = "XRAYMOCK" + sha256(operation_id.encode()).hexdigest()[:16].upper()
         variables = LabelVariables(
             ID=payload.template_id,
             PHHPN=part,
-            SPKG="XRAYMOCK" + sha256(operation_id.encode()).hexdigest()[:16].upper(),
+            SPKG=spkg,
+            QrCode=spkg,
             MMfrPN=manufacturer,
             VVendor="M000000000",
             QQTYPC=str(payload.actual_qty),
