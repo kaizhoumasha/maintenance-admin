@@ -11,7 +11,7 @@ from app.integrations.ecs_command.protocol import PROTOCOL
 from app.integrations.ecs_command.result import receive_ecs_result
 from app.models import IntegrationExchange, IntegrationRecord, ReliableMessage
 from app.reliable.store import MessageStore
-from tests.helpers import EcsMove
+from tests.helpers import EcsMove, clear_integration_history
 
 
 async def create(ecs, session):
@@ -108,6 +108,83 @@ async def test_projection_failure_rolls_back_both_records_and_maintenance_contin
                 select(IntegrationExchange).where(IntegrationExchange.role == "ECS_COMMAND")
             )
         ).status == "QUEUED"
+
+
+async def test_missing_command_quarantines_snapshot_without_repeated_error(
+    ecs, caplog, monkeypatch
+):
+    from app.core import get_settings
+
+    async with ecs.factory.begin() as session:
+        await create(ecs, session)
+        exchange_ids = await session.scalars(
+            select(IntegrationExchange.id).where(IntegrationExchange.role == "ECS_COMMAND")
+        )
+        await clear_integration_history(session, exchange_ids)
+    monkeypatch.setattr(get_settings(), "INTEGRATION_RUNTIME_AUTHORITY", True)
+
+    store = MessageStore(
+        ecs.factory,
+        lifecycles={PROTOCOL: EcsLifecycle(ecs.service)},
+        records=history_records,
+    )
+    await store.maintain_snapshots(100, ecs.targets, time.monotonic() + 0.3)
+
+    async with ecs.factory() as session:
+        message = await session.scalar(select(ReliableMessage))
+        assert message.status == "HELD"
+        assert message.pause_reason == "CONFIG_DRIFT"
+        assert message.lease_id is None
+        assert message.lease_until is None
+        assert message.next_attempt_at is None
+
+    caplog.clear()
+    await store.maintain_snapshots(100, ecs.targets, time.monotonic() + 0.3)
+    assert not [
+        record
+        for record in caplog.records
+        if "snapshot maintenance unavailable" in record.getMessage()
+    ]
+
+
+async def test_missing_command_does_not_clear_started_send(ecs, caplog, monkeypatch):
+    from datetime import UTC, datetime, timedelta
+
+    from app.core import get_settings
+
+    async with ecs.factory.begin() as session:
+        await create(ecs, session)
+        message = await session.scalar(select(ReliableMessage))
+        now = datetime.now(UTC)
+        message.status = "SENDING"
+        message.lease_id = "active-lease"
+        message.lease_until = now - timedelta(seconds=1)
+        message.lease_not_started = False
+        message.dispatch_started_at = now - timedelta(seconds=2)
+        message.delivery_uncertain = True
+        exchange_ids = await session.scalars(
+            select(IntegrationExchange.id).where(IntegrationExchange.role == "ECS_COMMAND")
+        )
+        await clear_integration_history(session, exchange_ids)
+    monkeypatch.setattr(get_settings(), "INTEGRATION_RUNTIME_AUTHORITY", True)
+
+    store = MessageStore(
+        ecs.factory,
+        lifecycles={PROTOCOL: EcsLifecycle(ecs.service)},
+        records=history_records,
+    )
+    await store.maintain_snapshots(100, ecs.targets, time.monotonic() + 0.3)
+
+    async with ecs.factory() as session:
+        message = await session.scalar(select(ReliableMessage))
+        assert message.status == "SENDING"
+        assert message.lease_id == "active-lease"
+        assert message.delivery_uncertain
+    assert [
+        record
+        for record in caplog.records
+        if "snapshot maintenance unavailable" in record.getMessage()
+    ]
 
 
 async def test_table_lock_cannot_block_maintenance_past_round_deadline(ecs):
