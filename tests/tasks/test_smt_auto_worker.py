@@ -140,20 +140,24 @@ celery_app.conf.beat_schedule = {key: celery_app.conf.beat_schedule[key]}
                         await child.wait()
 
     async def read_until(predicate, *processes):
-        async with asyncio.timeout(poll_timeout_s):
-            while True:
-                for child, path in processes:
-                    assert child.returncode is None, path.read_text()
-                async with pg_sessions() as session:
-                    task = await session.get(AutoTask, task_id)
-                    original = tuple(
-                        await session.scalars(
-                            select(AutoTaskRequest).where(AutoTaskRequest.task_id == task_id)
+        try:
+            async with asyncio.timeout(poll_timeout_s):
+                while True:
+                    for child, path in processes:
+                        assert child.returncode is None, path.read_text()
+                    async with pg_sessions() as session:
+                        task = await session.get(AutoTask, task_id)
+                        original = tuple(
+                            await session.scalars(
+                                select(AutoTaskRequest).where(AutoTaskRequest.task_id == task_id)
+                            )
                         )
-                    )
-                if task and len(original) == 1 and predicate(task, original[0]):
-                    return task, original[0]
-                await asyncio.sleep(poll_interval_s)
+                    if task and len(original) == 1 and predicate(task, original[0]):
+                        return task, original[0]
+                    await asyncio.sleep(poll_interval_s)
+        except TimeoutError as error:
+            logs = "\n\n".join(f"{path}:\n{path.read_text()}" for _, path in processes)
+            raise AssertionError(f"timed out waiting for AUTO task state\n{logs}") from error
 
     async def settle(message_id, operation_id, status, code, data):
         store = MessageStore(pg_sessions, records=history_records)
