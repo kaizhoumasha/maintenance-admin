@@ -37,17 +37,40 @@ def test_cors_origins_parsed_from_comma_list():
 
 def test_app_name_drives_title_celery_and_logger():
     # 子进程里设置 APP_NAME:模块导入时就取名,当前进程已导入过,没法再改
+    import json
     import os
     import subprocess
     import sys
 
     code = (
+        "from app.core.config import Settings; Settings.model_config['env_file'] = None;"
         "from app.main import app; from app.tasks.celery_app import celery_app;"
         "from app.core import logger; print(app.title, celery_app.main, logger.name)"
     )
     out = subprocess.run(
         [sys.executable, "-c", code],
-        env={**os.environ, "APP_NAME": "demo-admin"},
+        env={
+            **os.environ,
+            "APP_NAME": "demo-admin",
+            "RELIABLE_TARGETS": json.dumps(
+                {
+                    "targets": {
+                        "test-decisions": {
+                            "base_url": "http://127.0.0.1:1",
+                            "protocol": "wms-decisions",
+                        },
+                        "test-facts": {
+                            "base_url": "http://127.0.0.1:1",
+                            "protocol": "wms-facts",
+                        },
+                        "test-transport": {
+                            "base_url": "http://127.0.0.1:1",
+                            "protocol": "wms-transport",
+                        },
+                    }
+                }
+            ),
+        },
         capture_output=True,
         text=True,
         check=True,

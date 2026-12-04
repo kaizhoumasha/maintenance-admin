@@ -299,7 +299,9 @@ class AutoRackPorts:
                 if grant and not grant.unresolved and grant.consumed_at_ms is not None:
                     waiting_rounds.add(grant.id)
             waiting_bins = {plate.bin_work_id for plate in waiting if plate.bin_work_id is not None}
-            inbound_open = self.inbound is None and bool(rows[AutoInboundPlate])
+            inbound_open = self.inbound is None and any(
+                plate.task_id in (None, task.task_id) for plate in rows[AutoInboundPlate]
+            )
             if self.inbound is not None:
                 inbound_open = any(
                     [
@@ -311,25 +313,40 @@ class AutoRackPorts:
             closed_inbound_bins = set()
             if self.inbound is not None:
                 for work in rows[AutoBinWork]:
+                    if work.task_id not in (None, task.task_id):
+                        continue
                     if work.business_type == "inbound" and await self.inbound.bin_closed(
                         session, work
                     ):
                         closed_inbound_bins.add(work.id)
+            current_plates = [
+                plate for plate in rows[AutoOutboundPlate] if plate.task_id in (None, task.task_id)
+            ]
+            current_rounds = [
+                round_
+                for round_ in rows[AutoOutboundDecisionRound]
+                if round_.task_id in (None, task.task_id)
+            ]
+            current_bins = [
+                work for work in rows[AutoBinWork] if work.task_id in (None, task.task_id)
+            ]
             physical = (
                 inbound_open
                 or (
-                    bool(rows[AutoInboundDecisionRound])
+                    any(r.task_id in (None, task.task_id) for r in rows[AutoInboundDecisionRound])
                     if self.inbound is None
-                    else any(r.unresolved for r in rows[AutoInboundDecisionRound])
+                    else any(
+                        r.unresolved
+                        for r in rows[AutoInboundDecisionRound]
+                        if r.task_id in (None, task.task_id)
+                    )
                 )
-                or any(plate.id not in waiting_ids for plate in rows[AutoOutboundPlate])
-                or any(
-                    round_.id not in waiting_rounds for round_ in rows[AutoOutboundDecisionRound]
-                )
+                or any(plate.id not in waiting_ids for plate in current_plates)
+                or any(round_.id not in waiting_rounds for round_ in current_rounds)
                 or any(
                     (bin_.id not in waiting_bins and bin_.id not in closed_inbound_bins)
                     or bin_.production_hold_reason is not None
-                    for bin_ in rows[AutoBinWork]
+                    for bin_ in current_bins
                 )
             )
             if origin.source_kind == "AUTO_INBOUND_SOURCE" and self.inbound is not None:

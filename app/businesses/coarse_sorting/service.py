@@ -2211,7 +2211,10 @@ class CoarseSortingService:
             if host["rack_position_code"] not in (None, point) or host["state"] == "NG_COMPLETED":
                 continue
             puts = [a for a in local if a["job_id"] == host["id"] and a["kind"] == "PUT_TO_BIN"]
-            if host["state"] in ("AWAITING_PUT", "AWAITING_REPORT", "COMPLETED"):
+            if host["state"] == "AWAITING_REPORT":
+                clear, demand = False, "UNKNOWN"
+                continue
+            if host["state"] in ("AWAITING_PUT", "COMPLETED"):
                 allocation = local_by_id.get(host["allocation_action_id"])
                 if (
                     incoming_generation is not None

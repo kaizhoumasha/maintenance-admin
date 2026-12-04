@@ -9,6 +9,7 @@ from sqlalchemy import MetaData, func, select
 from app.businesses.smt_auto.models import (
     TABLES,
     AutoBinWork,
+    AutoInboundDecisionRound,
     AutoInboundSourceMember,
     AutoOutboundSourceMember,
     AutoTask,
@@ -260,6 +261,59 @@ async def test_pending_old_original_work_protects_handoff_and_blocked_input_scop
     )
     await db.flush()
     assert (await ports.facts(db, job_id=job))[0].state == "UNKNOWN"
+
+
+async def test_cancelled_other_task_work_does_not_block_current_handoff(rack_host):
+    db, ports, dispatch, binding, auth, original, member = rack_host
+    old_task = AutoTask(
+        task_id="old-task",
+        business_type="inbound",
+        work_line_id=12,
+        workline_code="LINE",
+        issued_operation_id="old-issued",
+        issued_timestamp=2,
+        issued_data={},
+        status="CANCELLED",
+        dispatch_sequence=2,
+        plan_revision=1,
+    )
+    db.add(old_task)
+    await db.flush()
+    old_work = AutoBinWork(
+        work_line_id=12,
+        arrival_id="old-arrival",
+        device_code="OLD",
+        raw_bin_code="B-C",
+        bin_code="B",
+        scanned_at=2,
+        task_id=old_task.task_id,
+        business_type="inbound",
+        association="TASK",
+        pending=True,
+    )
+    db.add(old_work)
+    await db.flush()
+    db.add(
+        AutoInboundDecisionRound(
+            task_id=old_task.task_id,
+            purpose="WORK_PLAN",
+            bin_work_id=old_work.id,
+            stage_key="old",
+            round_no=1,
+            operation="putaway.work_plan@v1",
+            operation_id="old-plan",
+            message_id=700,
+            request_data={"task_id": old_task.task_id, "bin_code": "B", "scanned_at": 2},
+            consumed_at_ms=2,
+            unresolved=False,
+        )
+    )
+    await db.flush()
+
+    job = await ports.register(db, original, authorization=auth, original_binding=binding)
+    demand, handoff = await ports.facts(db, job_id=job)
+
+    assert (demand.state, handoff.state) == ("CONTINUE", "CLEAR")
 
 
 async def test_prepare_and_original_references_roll_back_together(rack_host):

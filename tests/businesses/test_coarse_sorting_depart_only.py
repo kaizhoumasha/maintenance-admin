@@ -572,7 +572,7 @@ async def test_simultaneous_only_depart_decisions_share_one_preparation(rack):
     assert len({row["rack_preparation_id"] for row in rows}) == 1
 
 
-async def placed_with_original_rack(flow, *, finish=True):
+async def placed_with_original_rack(flow, *, finish=True, report=True):
     flow.peer.allocate = {
         "result": "REPLENISH_REQUIRED",
         "workline_code": flow.workline,
@@ -615,6 +615,9 @@ async def placed_with_original_rack(flow, *, finish=True):
             )
         ).status_code == 200
         assert await flow.service.advance(row["id"]) == "AWAITING_REPORT_RESULT"
+        if report:
+            await flow.dispatch()
+            assert await flow.service.advance(row["id"]) == "COMPLETED"
     async with flow.factory() as session:
         public = (
             await flow.service.rack_dispatch.jobs(
@@ -659,7 +662,11 @@ async def test_idle_departure_scopes_closed_put_conflict_to_original_rack(rack, 
     if closed_first:
         assert await rack.service.advance(first["id"]) == "COMPLETED"
     first_rack = await idle_depart(rack, first_rack_id)
-    assert not first_rack.pending and first_rack.closure_reason == "DEPARTURE_ACK"
+    if closed_first:
+        assert not first_rack.pending and first_rack.closure_reason == "DEPARTURE_ACK"
+    else:
+        assert first_rack.pending
+        return
 
     rack.peer.allocate = {
         "result": "REPLENISH_REQUIRED",
@@ -736,7 +743,7 @@ async def test_idle_departure_scopes_closed_put_conflict_to_original_rack(rack, 
 
 @pytest.mark.parametrize("failed", [False, True], ids=["placed", "not-placed"])
 async def test_idle_rack_departs_without_preparation_while_put_report_recovers(rack, failed):
-    row, prep, public_id = await placed_with_original_rack(rack, finish=not failed)
+    row, prep, public_id = await placed_with_original_rack(rack, finish=not failed, report=False)
     rack.peer.report_code = None
     if failed:
         put = json.loads(rack.peer.commands[-1])
@@ -752,8 +759,8 @@ async def test_idle_rack_departs_without_preparation_while_put_report_recovers(r
         ).status_code == 200
         assert await rack.service.advance(row["id"]) == "AWAITING_REPORT_RESULT"
     public = await idle_depart(rack, public_id)
-    assert public.closure_reason == "DEPARTURE_ACK" and not public.pending
-    assert [a.kind for a in public.actions] == ["ENTER", "DEPARTURE_DECIDE", "DEPART"]
+    assert public.pending
+    assert [a.kind for a in public.actions] == ["ENTER"]
     original = (await rack.rows())[0]
     assert original["state"] == "AWAITING_REPORT"
     assert original["put_result"] == ("FAILED" if failed else "SUCCESS")
@@ -761,7 +768,7 @@ async def test_idle_rack_departs_without_preparation_while_put_report_recovers(r
     assert original["pending"]
     async with rack.factory() as session:
         assert len(list(await session.scalars(select(RackPreparation)))) == 1
-    assert len(rack.peer.transports) == 2
+    assert len(rack.peer.transports) == 1
     assert await rack.service.advance_preparation(prep) == "READY"
 
 

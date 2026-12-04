@@ -15,7 +15,7 @@ os.environ.setdefault("REDIS_URL", "redis://localhost:26379/0")
 os.environ.setdefault("CORS_ORIGINS", "http://localhost:5173")
 os.environ.setdefault(
     "RELIABLE_TARGETS",
-    '{"targets":{"test-decisions":{"base_url":"http://127.0.0.1:1","protocol":"wms-decisions"},"test-facts":{"base_url":"http://127.0.0.1:1","protocol":"wms-facts"},"test-transport":{"base_url":"http://127.0.0.1:1","protocol":"wms-transport"}}}',
+    '{"targets":{"test-decisions":{"base_url":"http://127.0.0.1:1","protocol":"wms-decisions","address_mode":"STATIC"},"test-facts":{"base_url":"http://127.0.0.1:1","protocol":"wms-facts","address_mode":"STATIC"},"test-transport":{"base_url":"http://127.0.0.1:1","protocol":"wms-transport","address_mode":"STATIC"}}}',
 )
 
 import aiosqlite  # noqa: E402
@@ -56,6 +56,7 @@ from app.models import (  # noqa: E402
     WorkLine,
     role_permission,
 )
+from app.models import integration_history as _integration_history  # noqa: F401,E402
 from app.services.session_service import _ISSUE_TOKENS, _REVOKE_ALL  # noqa: E402
 from scripts.seed_admin import seed_admin  # noqa: E402
 

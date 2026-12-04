@@ -1,4 +1,7 @@
 # ruff: noqa: F405
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
 from tests.businesses.smt_auto._outbound_support import *  # noqa: F401,F403
 from tests.businesses.smt_auto._outbound_support import _empty_pending_page, _TrackingFactory
 
@@ -59,6 +62,28 @@ async def test_pending_scan_closes_snapshot_before_advance(outbound_host, monkey
     assert await service.scan_pending(limit=1) == 1
     assert visited == ["t"]
     assert active_at_advance == [0]
+
+
+async def test_old_task_put_does_not_block_current_task_pick(decided_outbound):
+    host = decided_outbound
+    old = SimpleNamespace(
+        task_id="old-task",
+        source_arrival_snapshot={"put_command": {"params": {"source": "SCAN"}}},
+        bin_work_id=1,
+    )
+    current = SimpleNamespace(task_id="current-task")
+    session = SimpleNamespace(scalars=AsyncMock(return_value=[old]))
+    host.outbound._result = AsyncMock(return_value=None)
+
+    allowed, handoff = await host.outbound._platform_handoff(
+        session,
+        work_line_id=1,
+        plate=current,
+        rack_arm_code="ARM02",
+        normal=True,
+    )
+
+    assert (allowed, handoff) == (True, None)
 
 
 async def test_pending_scan_reads_candidates_in_bounded_pages():
