@@ -401,6 +401,15 @@ class SmtAutoService(AutoTaskService):
                 or decision.operation_id != decision_identity
             ):
                 return "ALREADY_ADVANCED"
+        if kind == "CORRECT_RETURN_FACE_READY":
+            replacement = await self.work_plans.start_return_face(
+                session,
+                work_line_id=line_id,
+                member_id=record_id,
+                now_ms=now_ms,
+                correct_operation_id=original_id,
+            )
+            return replacement.operation_id if replacement else None
         configured = await self._configured(session, line_id)
         if kind == "TASK":
             if task.status == "QUEUED":
@@ -432,17 +441,6 @@ class SmtAutoService(AutoTaskService):
             return await self.task_flow.start_release(
                 session, work_line_id=line_id, arrival_id=subject.arrival_id, now_ms=now_ms
             )
-        if kind == "CORRECT_RETURN_FACE_READY":
-            if not configured:
-                return None
-            replacement = await self.work_plans.start_return_face(
-                session,
-                work_line_id=line_id,
-                member_id=record_id,
-                now_ms=now_ms,
-                correct_operation_id=original_id,
-            )
-            return replacement.operation_id if replacement else None
         if kind == "OUTBOUND_FACE":
             await self.work_plans.consume_return_face(
                 session, work_line_id=line_id, member_id=record_id, now_ms=now_ms
