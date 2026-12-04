@@ -210,7 +210,7 @@ class XrayWmsMock:
                 if counted:
                     raise ValueError("invalid bypass barcode")
                 return TRANSIT
-            original = self._issued_labels.get(payload.barcode)
+            original = self._issued_labels.get(payload.new_barcode)
             if original is None or original[0] != payload.workline_code:
                 raise ValueError("outlet barcode was not issued for this workline")
             return await self._rack_target(app, session, payload, original[1])

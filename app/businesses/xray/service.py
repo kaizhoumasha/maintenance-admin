@@ -52,6 +52,10 @@ MOCK_FACTS_TARGET = "xray-mock-wms-facts"
 logger = logging.getLogger(__name__)
 
 
+def old_barcode(payload: dict) -> str | None:
+    return payload.get("old_barcode") or payload.get("barcode")
+
+
 class XrayService:
     def __init__(
         self, capabilities: Capabilities, transit_targets, requests, racks, mock_worklines=()
@@ -415,7 +419,7 @@ class XrayService:
                 None,
                 data["reason_code"],
                 data["reason_message"],
-                barcode=source.payload.get("barcode"),
+                barcode=old_barcode(source.payload),
             )
             return "NG_RESULT_PENDING"
         if stage in actions:
@@ -451,7 +455,7 @@ class XrayService:
                 intent,
                 decision,
                 point,
-                original_barcode=facts["ENTRY"].payload["barcode"],
+                original_barcode=old_barcode(facts["ENTRY"].payload),
             )
             if reason == "RACK_PREPARATION_PENDING" and point and point.latest:
                 due = point.latest.next_check_at_ms
@@ -487,7 +491,9 @@ class XrayService:
                 return reel.conflict
         params = {
             "decision": outcome,
-            "barcode": source.payload["new_barcode" if stage == "VERIFY" else "barcode"],
+            "barcode": source.payload["new_barcode"]
+            if stage == "VERIFY"
+            else old_barcode(source.payload),
         }
         if outcome == "COUNT_REQUIRED":
             thickness = decision.get("reel_thickness")
@@ -565,7 +571,7 @@ class XrayService:
                 payload = model(
                     **base,
                     stage=destination["stage"],
-                    barcode=facts["ENTRY"].payload.get("barcode") or data.get("barcode"),
+                    barcode=old_barcode(facts["ENTRY"].payload) or old_barcode(data),
                     occurred_at=ng_event.timestamp if ng_event else ng_result["finish_time"],
                     reason_code=(
                         data.get("reason_code", "DEVICE_NG_DISCHARGED")
@@ -580,7 +586,7 @@ class XrayService:
                 operation, model = self.requests["PUT_REPORT"]
                 payload = model(
                     **base,
-                    barcode=outlet.get("new_barcode") or outlet["barcode"],
+                    barcode=outlet.get("new_barcode") or old_barcode(outlet),
                     to_locator=destination,
                     occurred_at=put_result["finish_time"],
                 )
@@ -713,7 +719,7 @@ class XrayService:
             90000,
             {
                 "target": target,
-                "barcode": source.payload.get("new_barcode") or source.payload["barcode"],
+                "barcode": source.payload.get("new_barcode") or old_barcode(source.payload),
             },
             **context,
         )
@@ -724,7 +730,7 @@ class XrayService:
         params = {
             "decision": "NG",
             "reason": message,
-            "barcode": barcode or source.payload["barcode"],
+            "barcode": barcode or old_barcode(source.payload),
         }
         await self._command(
             session,
@@ -858,7 +864,7 @@ class XrayService:
         data = event.payload
         base = dict(
             workline_code=reel.workline_code,
-            barcode=data["barcode"],
+            barcode=old_barcode(data),
         )
         if stage == "ENTRY":
             return model(**base, scanned_at=event.timestamp)
@@ -881,7 +887,7 @@ class XrayService:
             )
         return model(
             workline_code=reel.workline_code,
-            barcode=data.get("new_barcode") or data["barcode"],
+            barcode=old_barcode(data),
             mode=data["mode"],
             new_barcode=data.get("new_barcode"),
             observed_at=event.timestamp,

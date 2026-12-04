@@ -13,6 +13,13 @@ class ReelEventData(Incoming, CallbackPayload):
     event_id: UUIDText
     reel_id: UUIDText
 
+    @model_validator(mode="before")
+    @classmethod
+    def reject_legacy_barcode(cls, value):
+        if isinstance(value, dict) and "barcode" in value:
+            raise ValueError("barcode is no longer accepted; use old_barcode")
+        return value
+
 
 class DeviceOutcome(ReelEventData):
     reason_code: Text | None = None
@@ -30,9 +37,8 @@ class DeviceOutcome(ReelEventData):
 class ScanData(DeviceOutcome):
     scan_stage: Literal["ENTRY", "VERIFY"]
     scan_status: Literal["OK", "NG"]
-    barcode: Text | None = None
-    new_barcode: Text | None = None
     old_barcode: Text | None = None
+    new_barcode: Text | None = None
     template_id: Identifier | None = None
 
     @model_validator(mode="before")
@@ -42,9 +48,9 @@ class ScanData(DeviceOutcome):
             isinstance(value, dict)
             and value.get("scan_stage") == "ENTRY"
             and value.get("scan_status") == "NG"
-            and value.get("barcode") is None
+            and value.get("old_barcode") is None
         ):
-            value = {key: item for key, item in value.items() if key != "barcode"}
+            value = {key: item for key, item in value.items() if key != "old_barcode"}
         return super().no_null(value)
 
     @model_validator(mode="after")
@@ -52,18 +58,17 @@ class ScanData(DeviceOutcome):
         ok = self.scan_status == "OK"
         self.check_reason(ok)
         if self.scan_stage == "ENTRY":
-            valid = self.template_id is not None and self.new_barcode is self.old_barcode is None
-            valid = valid and (not ok or self.barcode is not None)
+            valid = self.template_id is not None and self.new_barcode is None
+            valid = valid and (not ok or self.old_barcode is not None)
         else:
-            valid = self.barcode is not None and (not ok or self.new_barcode is not None)
-            valid = valid and self.old_barcode == self.barcode
+            valid = self.old_barcode is not None and (not ok or self.new_barcode is not None)
         if not valid:
             raise ValueError("invalid scan fields for this stage")
         return self
 
 
 class CountData(DeviceOutcome):
-    barcode: Text
+    old_barcode: Text
     template_id: Identifier
     count_status: Literal["OK", "NG"]
     qty: NonnegativeInt | None = None
@@ -78,7 +83,7 @@ class CountData(DeviceOutcome):
 
 
 class ArrivalData(ReelEventData):
-    barcode: Text
+    old_barcode: Text
     mode: Mode
     ready_for_pick: bool
     new_barcode: Text | None = None
@@ -87,22 +92,20 @@ class ArrivalData(ReelEventData):
     def pickup_evidence(self) -> Self:
         if not self.ready_for_pick or (self.mode == "COUNTED") != (self.new_barcode is not None):
             raise ValueError("expected a ready reel with mode-specific barcodes")
-        if self.new_barcode is not None and self.barcode != self.new_barcode:
-            raise ValueError("COUNTED barcode must match the read label")
         return self
 
 
 class NgDischargedData(ReelEventData):
     stage: NgStage
-    barcode: Text | None = None
+    old_barcode: Text | None = None
     reason: Text
     reason_code: Text | None = None
 
     @model_validator(mode="before")
     @classmethod
     def no_null(cls, value):
-        if isinstance(value, dict) and value.get("barcode") is None:
-            value = {key: item for key, item in value.items() if key != "barcode"}
+        if isinstance(value, dict) and value.get("old_barcode") is None:
+            value = {key: item for key, item in value.items() if key != "old_barcode"}
         return super().no_null(value)
 
 

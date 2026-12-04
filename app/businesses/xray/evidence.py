@@ -79,9 +79,9 @@ def fact_conflict(facts, actions, views):
         event = facts.get(phase)
         if (
             event
-            and entry.get("barcode")
-            and "barcode" in event.payload
-            and (entry["barcode"] != event.payload["barcode"])
+            and entry.get("old_barcode")
+            and "old_barcode" in event.payload
+            and (entry["old_barcode"] != event.payload["old_barcode"])
         ):
             return "EVENT_BARCODE_CONFLICT"
     count, verify, outlet = (facts.get(key) for key in ("COUNT", "VERIFY", "OUTLET"))
@@ -101,7 +101,7 @@ def fact_conflict(facts, actions, views):
         return "LABEL_EVIDENCE_CONFLICT"
     if outlet:
         mode = outlet.payload["mode"]
-        if mode == "BYPASS" and outlet.payload["barcode"] != entry.get("barcode"):
+        if mode == "BYPASS" and outlet.payload["old_barcode"] != entry.get("old_barcode"):
             return "EVENT_BARCODE_CONFLICT"
         if (mode == "BYPASS" and entry_decision == "COUNT_REQUIRED") or (
             mode == "COUNTED" and entry_decision == "BYPASS_COUNT"
@@ -114,8 +114,8 @@ def fact_conflict(facts, actions, views):
                 verify.payload["scan_status"] != "OK"
                 or outlet.payload["new_barcode"] != barcode
                 or ("barcode" in release and release["barcode"] != barcode)
-                or outlet.payload["barcode"]
-                not in ((barcode,) if "barcode" in release else (barcode, entry.get("barcode")))
+                or outlet.payload["old_barcode"]
+                not in ((barcode,) if "barcode" in release else (barcode, entry.get("old_barcode")))
             ):
                 return "OUTLET_BARCODE_CONFLICT"
         original_stage = "ENTRY" if mode == "BYPASS" else "VERIFY"
