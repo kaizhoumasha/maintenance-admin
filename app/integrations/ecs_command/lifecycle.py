@@ -13,6 +13,7 @@ from app.integrations.runtime_authority import enabled
 from app.models import EcsCommand, EcsSendEvidence, IntegrationExchange, IntegrationRecord
 from app.reliable.lifecycle import (
     EvidencePersistenceError,
+    MissingDeliveryContext,
     PreDispatchUnavailable,
     evidence_transaction,
     http_connection_guard,
@@ -108,7 +109,7 @@ class EcsLifecycle:
             .execution_options(populate_existing=True)
         )
         if command is None:
-            raise ValueError("ECS command missing")
+            raise MissingDeliveryContext("ECS command missing")
         return command
 
     async def authorize(self, session, command):
