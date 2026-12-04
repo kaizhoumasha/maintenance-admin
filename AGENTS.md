@@ -45,7 +45,7 @@ Services own business logic. Register routers in `app/main.py`; export models fr
 - `uv run uvicorn app.main:app --reload`: start the API.
 - `uv run celery -A app.tasks.celery_app worker -l info`: start workers.
 - `uv run celery -A app.tasks.celery_app beat -l info`: start the scheduler (run exactly one).
-- `uv run pytest`: run tests.
+- `uv run pytest`: run the full test suite with xdist, failed-first ordering, and `--maxfail=1`.
 - CI runs all collected tests across ten independent lanes with `--test-lane=N/T`; each file stays in one lane, and default pytest remains the full suite. Every lane needs separate runtime PostgreSQL, history, Transport, and SMT AUTO migration databases and Redis. See [test lanes](docs/testing/test-lanes.md).
 - `scripts/lint.sh`: fix/format with Ruff; review its diff. Check without edits using `uv run ruff check .` and `uv run ruff format --check .`.
 

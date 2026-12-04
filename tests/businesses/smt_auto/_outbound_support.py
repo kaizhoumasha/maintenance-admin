@@ -253,9 +253,7 @@ async def outbound_host(s5_roller, request, monkeypatch):
         ecs,
         host.dispatch,
         host.roller,
-        settings=PhysicalSettings(
-            1, 1, 30001, 30002, ((target_point, "STATION_A"), ("Q", "STATION_B"))
-        ),
+        settings=PhysicalSettings(1, 1, ((target_point, "STATION_A"), ("Q", "STATION_B"))),
     )
     host.ecs = ecs
     host.work_plans.outbound = host.outbound
@@ -391,7 +389,7 @@ async def outbound_host(s5_roller, request, monkeypatch):
 async def return_face(host, *, ready=True, consume=True):
     from app.businesses.smt_auto.outbound_racks import OutboundRacks
 
-    racks = OutboundRacks(host.outbound, station_id="station")
+    racks = OutboundRacks(host.outbound)
     async with host.factory.begin() as session:
         plan = await session.scalar(select(AutoTaskInput))
         member = AutoOutboundSourceMember(
@@ -408,7 +406,8 @@ async def return_face(host, *, ready=True, consume=True):
         await racks.advance(session, task_id="t", now_ms=20)
         assert member.rack_job_id
         progress = await host.dispatch.progress(session, job_id=member.rack_job_id)
-        assert progress.origin.caller.workline_id == "1"
+        assert progress.origin.caller.workline_id == "LINE"
+        assert progress.origin.caller.station_id is None
         await apply_outcome(
             session,
             progress.actions[-1],

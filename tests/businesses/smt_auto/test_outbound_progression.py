@@ -210,9 +210,7 @@ async def test_arm01_picks_before_material_decide_supplies_target(decided_outbou
         plate = await host.outbound.advance(
             session, work_line_id=1, plate_id=host.plate_id, now_ms=60
         )
-        await OutboundRacks(host.outbound, station_id="station").advance(
-            session, task_id="t", now_ms=61
-        )
+        await OutboundRacks(host.outbound).advance(session, task_id="t", now_ms=61)
         jobs = await host.dispatch.jobs(
             session, work_line_id=1, source_kinds=("AUTO_OUTBOUND_TARGET",)
         )
@@ -380,7 +378,7 @@ async def test_scan_revision_replaces_only_unaccepted_material_once(decided_outb
         flow = TaskFlow(
             host.requests, roller=host.roller, dispatch=host.dispatch, outbound=host.outbound
         )
-        racks = OutboundRacks(host.outbound, station_id="station")
+        racks = OutboundRacks(host.outbound)
         await host.settle(operation, accept)
         async with host.factory.begin() as session:
             plate = await host.outbound.advance(
@@ -1067,7 +1065,7 @@ async def test_target_rotation_requires_original_applied_action(decided_outbound
     from app.businesses.smt_auto.outbound_racks import OutboundRacks
 
     host = decided_outbound
-    racks = OutboundRacks(host.outbound, station_id="station")
+    racks = OutboundRacks(host.outbound)
     await host.settle(
         "outbound.bin.material.decide@v1",
         dict(
@@ -1372,7 +1370,7 @@ async def test_closed_rejected_plate_does_not_hold_target_departure(decided_outb
     from app.businesses.smt_auto.task_flow import TaskFlow
 
     host = decided_outbound
-    racks = OutboundRacks(host.outbound, station_id="station")
+    racks = OutboundRacks(host.outbound)
     flow = TaskFlow(
         host.requests, roller=host.roller, dispatch=host.dispatch, outbound=host.outbound
     )
@@ -1444,7 +1442,7 @@ async def test_return_faces_reuse_original_job_only_after_terminal_face(outbound
     from app.businesses.smt_auto.outbound_racks import OutboundRacks
 
     host = outbound_host
-    racks = OutboundRacks(host.outbound, station_id="station")
+    racks = OutboundRacks(host.outbound)
     async with host.factory.begin() as session:
         plan = await session.scalar(select(AutoTaskInput))
         members = [
@@ -1508,7 +1506,7 @@ async def test_target_replacement_waits_for_applied_movement_report(decided_outb
     from app.businesses.smt_auto.outbound_racks import OutboundRacks
 
     host = decided_outbound
-    racks = OutboundRacks(host.outbound, station_id="station")
+    racks = OutboundRacks(host.outbound)
     await host.settle("outbound.bin.material.decide@v1", accepted_target())
     async with host.factory.begin() as session:
         first = await host.outbound.advance(
@@ -1619,7 +1617,7 @@ async def test_same_transfer_rack_reenters_after_departure_without_replace(
     from app.businesses.smt_auto.task_flow import TaskFlow
 
     host = decided_outbound
-    racks = OutboundRacks(host.outbound, station_id="station")
+    racks = OutboundRacks(host.outbound)
     flow = TaskFlow(
         host.requests, roller=host.roller, dispatch=host.dispatch, outbound=host.outbound
     )
@@ -2227,7 +2225,7 @@ async def test_return_slot_empty_only_for_original_pick_failure(
     from app.businesses.smt_auto.outbound_racks import OutboundRacks
 
     host = outbound_host
-    racks = OutboundRacks(host.outbound, station_id="station")
+    racks = OutboundRacks(host.outbound)
     async with host.factory.begin() as session:
         plan = await session.scalar(select(AutoTaskInput))
         member = AutoOutboundSourceMember(

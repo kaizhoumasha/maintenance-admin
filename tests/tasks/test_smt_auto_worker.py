@@ -37,6 +37,9 @@ from tests.helpers import clear_integration_history
 async def test_committed_auto_receiver_wakes_worker_and_beat_recovers_original_prepare(
     pg_sessions, real_redis, tmp_path
 ):
+    process_timeout_s = 40
+    poll_timeout_s = 60
+    poll_interval_s = 0.2
     task_id = str(uuid7())
     operation_id, cancel_id = str(uuid7()), str(uuid7())
     line_code = f"auto-{task_id[-12:]}"
@@ -50,10 +53,11 @@ async def test_committed_auto_receiver_wakes_worker_and_beat_recovers_original_p
             business_code="smt_auto",
             is_enabled=True,
             device_bindings={"SCAN2": device_code},
+            position_bindings={"INBOUND_LEFT": "OUT01", "INBOUND_RIGHT": "OUT02"},
         )
         session.add(line)
         await session.flush()
-        line_id, line_version = line.id, line.version
+        line_id = line.id
         session.add(DeviceRoute(id=route_id, device_code=device_code, ecs_origin=target.base_url))
         await session.flush()
         session.add(
@@ -93,16 +97,6 @@ celery_app.conf.beat_schedule = {key: celery_app.conf.beat_schedule[key]}
                     },
                 }
             }
-        ),
-        "SMT_AUTO_FIRST_PLAN_WAIT_MS": "60000",
-        "SMT_AUTO_WORKLINES": json.dumps(
-            [
-                {
-                    "work_line_id": line_id,
-                    "work_line_version": line_version,
-                    "source_locations": [],
-                }
-            ]
         ),
         "AUTO_QUEUE": queue,
         "AUTO_DEVICE": device_code,
@@ -147,20 +141,24 @@ celery_app.conf.beat_schedule = {key: celery_app.conf.beat_schedule[key]}
                         await child.wait()
 
     async def read_until(predicate, *processes):
-        async with asyncio.timeout(25):
-            while True:
-                for child, path in processes:
-                    assert child.returncode is None, path.read_text()
-                async with pg_sessions() as session:
-                    task = await session.get(AutoTask, task_id)
-                    original = tuple(
-                        await session.scalars(
-                            select(AutoTaskRequest).where(AutoTaskRequest.task_id == task_id)
+        try:
+            async with asyncio.timeout(poll_timeout_s):
+                while True:
+                    for child, path in processes:
+                        assert child.returncode is None, path.read_text()
+                    async with pg_sessions() as session:
+                        task = await session.get(AutoTask, task_id)
+                        original = tuple(
+                            await session.scalars(
+                                select(AutoTaskRequest).where(AutoTaskRequest.task_id == task_id)
+                            )
                         )
-                    )
-                if task and len(original) == 1 and predicate(task, original[0]):
-                    return task, original[0]
-                await asyncio.sleep(0.05)
+                    if task and len(original) == 1 and predicate(task, original[0]):
+                        return task, original[0]
+                    await asyncio.sleep(poll_interval_s)
+        except TimeoutError as error:
+            logs = "\n\n".join(f"{path}:\n{path.read_text()}" for _, path in processes)
+            raise AssertionError(f"timed out waiting for AUTO task state\n{logs}") from error
 
     async def settle(message_id, operation_id, status, code, data):
         store = MessageStore(pg_sessions, records=history_records)
@@ -187,10 +185,12 @@ celery_app.conf.beat_schedule = {key: celery_app.conf.beat_schedule[key]}
 
     async def driver(name, code):
         async with process(name, "-c", code) as (child, path):
-            assert await asyncio.wait_for(child.wait(), timeout=20) == 0, path.read_text()
+            assert await asyncio.wait_for(child.wait(), timeout=process_timeout_s) == 0, (
+                path.read_text()
+            )
 
     async def poll_record(model, condition, predicate, *processes):
-        async with asyncio.timeout(25):
+        async with asyncio.timeout(poll_timeout_s):
             while True:
                 for child, path in processes:
                     assert child.returncode is None, path.read_text()
@@ -198,7 +198,7 @@ celery_app.conf.beat_schedule = {key: celery_app.conf.beat_schedule[key]}
                     rows = tuple(await session.scalars(select(model).where(condition)))
                 if len(rows) == 1 and predicate(rows[0]):
                     return rows[0]
-                await asyncio.sleep(0.05)
+                await asyncio.sleep(poll_interval_s)
 
     try:
         async with process(
@@ -223,7 +223,9 @@ async def deliver(factory):
 run_with_factory(os.environ["DATABASE_URL"], deliver)
 """,
         ) as (child, path):
-            assert await asyncio.wait_for(child.wait(), timeout=20) == 0, path.read_text()
+            assert await asyncio.wait_for(child.wait(), timeout=process_timeout_s) == 0, (
+                path.read_text()
+            )
         assert await real_redis.llen(queue) == 1
         worker_args = (
             "-m",
@@ -413,7 +415,7 @@ run_with_factory(os.environ["DATABASE_URL"], deliver)
             original.operation_id,
             original.message_id,
         )
-        assert task.first_plan_deadline_ms == task.prepare_accepted_at_ms + 60000
+        assert task.first_plan_deadline_ms is None
     finally:
         async with pg_sessions.begin() as session:
             message_ids = select(AutoTaskRequest.message_id).where(

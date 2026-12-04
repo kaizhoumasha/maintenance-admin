@@ -212,7 +212,7 @@ Transport 的 `CANCELLED` 是原搬运应用结果，不等于 `sorting.task.can
 
 SupplyProgress 不携带 withdrawn，撤销判断来自本业务原成员事实；pending 只表达该原供箱进度，不是整线所有公共义务。已开始需求在尚未形成 feed 时仍可 pending=true；宿主不通过“尚无投箱清单”推导未开始，也不直接读取组件内部表补判。
 
-completion_confirm 的 COMPLETED、PLAN_REVISION_STALE、BUSINESS_IN_PROGRESS 三分支、原身份恢复、版本 0 条件与任务封口沿统一自动 API 的第3章任务接口。版本 0 没有默认等待时长，未显式配置就继续 PREPARING。配置 SMT_MANUAL_FIRST_PLAN_WAIT_MS 只接受正整数或 None；等待从原 prepare 首次本地可靠受理保存时刻起算，不使用对端响应timestamp，重报/重启不刷新。共享完成响应timestamp接受严格非负int64，包括0。WMS 返回 COMPLETED 且当前条件仍匹配才落任务终态；不以公共 FIFO 清空、全部箱回架、全部架离场或 SCAN2 放行 Result 为统一前置。
+completion_confirm 的 COMPLETED、PLAN_REVISION_STALE、BUSINESS_IN_PROGRESS 三分支、原身份恢复、版本 0 条件与任务封口沿统一自动 API 的第3章任务接口。版本 0 没有默认等待时长，没有 WMS 首版计划就继续 PREPARING；已有历史期限依据从原 prepare 首次本地可靠受理保存时刻起算，不使用对端响应timestamp，重报/重启不刷新。共享完成响应timestamp接受严格非负int64，包括0。WMS 返回 COMPLETED 且当前条件仍匹配才落任务终态；不以公共 FIFO 清空、全部箱回架、全部架离场或 SCAN2 放行 Result 为统一前置。
 
 ### 7.2 正常尾箱：完成确认先于放行 Result
 

@@ -76,7 +76,7 @@ M1先交付真实任务读口及生产适配的任务部分，M2补accept_scan2�
 | 同包 request/outbound_return_rack_arrival_report_v1.py | 出库原到位报告，facts |
 | app/businesses/catalog.py | 完整真实smt_manual的显式消费项；不加入sorting_task/bin_roller独立业务 |
 | migrations/versions/2026-11-01_bin_roller_state.py、2026-11-01_smt_manual_state.py | M5/B7一次交付组件和宿主必要表，实施日期/文件名按当时基线调整，版本由Alembic生成；不手写固定revision或复制另一宿主已交付的组件迁移 |
-| app/core/config.py、.env.example | M4增加可选SMT_MANUAL_FIRST_PLAN_WAIT_MS并显式注入宿主；默认None保持等待，只修改配置示例、不覆盖现有.env |
+| app/core/config.py、.env.example | 删除首版计划等待环境配置；正式宿主默认等待 WMS 首版计划 |
 | tests/businesses/smt_manual/conftest.py、test_*.py | 本计划各任务公开行为及两线/两方向接缝；独立MetaData与finally清理，测试文件不互相导入 |
 | tests/migrations/test_bin_roller_state.py、test_smt_manual_state.py | 正式表加载、迁移升级/约束/既有数据保留和单head |
 | tests/tasks/test_smt_manual_worker.py、docs/testing/smt-manual.md | 非eager真实worker/同一Beat任务验收与分层证据；不新增产品Celery任务 |
@@ -85,7 +85,7 @@ M1先交付真实任务读口及生产适配的任务部分，M2补accept_scan2�
 
 | 接口 | 产出阶段与语义 |
 | --- | --- |
-| SmtManualService(capabilities, *, first_plan_wait_ms:int\|None=None) | M5正式无状态装配，build_service读取并注入M4配置；M1/M2先提供真实flow/生产端口供隔离装配，不导入全局session factory |
+| SmtManualService(capabilities) | M5正式无状态装配；首版计划由 WMS 控制，不由环境参数注入 |
 | async read_task_owner(session, *, task_id:str) -> TaskOwnerRef\|None | M1；只读本业务原任务/终态摘要，返回MANUAL/原方向和原workline |
 | async accept_task_issued/accept_task_queue_changed/accept_task_plan_delta/accept_task_cancel(ctx, payload) -> Outcome | M1；receiver原事务，状态/版本/成员及SupplyChange原子 |
 | async recheck_task_plan(ctx, payload, original_response:Mapping) -> Outcome\|None | M1；receiver锁后刷新原响应再委托，仅凭原未应用原因/当前完整条件裁决；不锁或改公共收据，不自动应用/不伪造成功 |
@@ -159,7 +159,7 @@ kind仅本地：TASK、MANUAL_BIN、MANUAL_COMPLETION、MANUAL_RACK、RACK_REPOR
 
 **Files:** 完成task_flow/manual_bin_flow/models/repository的完成条件、原确认与暂缓恢复；app/core/config.py/.env.example交付可选首批等待配置与test_first_plan_config.py；测试 test_task_completion.py、test_supply_completion.py、test_confirmation_races.py。
 
-**Interfaces:** 消费M1～M3原任务/成员/作业/报告及get_supply_progress；使用共享CompletionConfirm/CompletionDecision合同和原WmsRequests；配置SMT_MANUAL_FIRST_PLAN_WAIT_MS为可选正整数毫秒，默认None，构造参数注入（无新增wire/数据库列）。产出当前版本确认、有效终态或等待、暂存箱可恢复依据，不以SCAN2 Result作人工统一门槛。
+**Interfaces:** 消费M1～M3原任务/成员/作业/报告及get_supply_progress；使用共享CompletionConfirm/CompletionDecision合同和原WmsRequests；首版计划等待不再读取环境配置，正式流程默认等待 WMS 明确首版计划，历史测试/恢复可沿用已有期限依据（无新增wire/数据库列）。产出当前版本确认、有效终态或等待、暂存箱可恢复依据，不以SCAN2 Result作人工统一门槛。
 
 - [x] **步骤1：写供箱RED。** test_unstarted_withdrawal_closes_demand_without_feed_success 验原撤销事实+匹配false/false可结清，不伪造成功；test_started_withdrawal_keeps_original_pending 验已开始尚无feed也不据查空结束；test_completed_started_withdrawal_uses_actual_progress 验已撤销原需求true/false按实际收口；test_missing_progress_or_withdrawal_evidence_never_implies_completion 验缺关联/无撤销依据false/false不完成，不直查组件表或要求全局架流结束。
 - [x] **步骤2：写人工完成RED。** test_manual_completion_does_not_wait_for_scan2_result 验最后一箱完工/NO_WORK及唯一原释放提交后可确认，COMPLETED先于放行Result仍合法；公共FIFO/回架/drain/独立离场不加门槛；反向用例验放行Result先到也不能替代WMS COMPLETED。test_target_only_outbound_requires_reliable_transfer_arrival 验无供箱来源但指定目标架的可靠到位前置；未指定不增条件。必报未知/原准入WAIT/待核对完工不漏计。
@@ -202,7 +202,7 @@ kind仅本地：TASK、MANUAL_BIN、MANUAL_COMPLETION、MANUAL_RACK、RACK_REPOR
 | B7组件状态迁移/首个真实消费者 | M5与B7共同闭合一次；无表/无真实宿主不标正式装配完成，后续自动宿主不重复建组件表 |
 | manual_bin新名称、共享task_id原归属及各严格wire | 正式WMS集成前落实；本方测试不代表对端已接受，未知字段和错误策略按每operation保留 |
 | 实际RETURN/TRANSFER/FIVE_RACK/INLET/OUTLET和四点绑定、模板/面向 | 只用可丢弃测试配置做软件验收，不复制旧库或推断在线；现场配置与设备合同另验 |
-| 首批计划等待期限 | M4交付SMT_MANUAL_FIRST_PLAN_WAIT_MS，M5正式工厂注入；双方明确配置才允许从原准备首次可靠保存时间计时确认0，None继续PREPARING |
+| 首批计划等待期限 | 正式流程不设置本地等待期限；没有 WMS 首版计划时继续 PREPARING，已有冻结期限依据仅用于历史恢复 |
 | 非eagerworker及Beat | M6独立证据，不用API健康/单测通过替代；真实发送/部署另需授权 |
 
 覆盖自查：设计§1～4/§9→ST1/ST2/M1；§5→M2；§6→M3；§7→M4；§8/§10/§11→M5；§12→M5/M6。API六类任务、新人工接口、三类出库专属接口、供箱撤销/完工关联/确认竞态均有对应命名验收，C07/Transport接纳使用合并基线。

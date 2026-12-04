@@ -1,31 +1,16 @@
 import pytest
-from pydantic import ValidationError
 
 from app.core.config import Settings
 
 
-@pytest.mark.parametrize("value", [True, False, 0, -1, 1.5])
-def test_first_plan_configuration_rejects_nonpositive_or_noninteger(value):
-    with pytest.raises(ValidationError):
-        Settings(
-            _env_file=None,
-            DATABASE_URL="test",
-            REDIS_URL="test",
-            JWT_SECRET_KEY="test",
-            SMT_MANUAL_FIRST_PLAN_WAIT_MS=value,
-        )
-
-
-@pytest.mark.parametrize("value", [None, 1, 1500, "1500"])
-def test_first_plan_configuration_is_optional_and_accepts_environment_integer(value):
+def test_manual_settings_have_no_first_plan_wait_configuration():
     settings = Settings(
         _env_file=None,
         DATABASE_URL="test",
         REDIS_URL="test",
         JWT_SECRET_KEY="test",
-        SMT_MANUAL_FIRST_PLAN_WAIT_MS=value,
     )
-    assert settings.SMT_MANUAL_FIRST_PLAN_WAIT_MS == (int(value) if value is not None else None)
+    assert not hasattr(settings, "SMT_MANUAL_FIRST_PLAN_WAIT_MS")
 
 
 async def test_first_plan_deadline_is_explicit_and_durable(manual_completion_tools):

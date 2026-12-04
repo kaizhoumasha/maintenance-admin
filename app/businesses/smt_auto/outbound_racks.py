@@ -21,8 +21,8 @@ from .rack_ports import AutoRackPorts, RackAuthorization
 
 
 class OutboundRacks:
-    def __init__(self, outbound, *, station_id: str | None = None):
-        self.outbound, self.station_id = outbound, station_id
+    def __init__(self, outbound):
+        self.outbound = outbound
         self.dispatch = outbound.dispatch
         self.ports = AutoRackPorts(self.dispatch, outbound=outbound)
 
@@ -36,7 +36,7 @@ class OutboundRacks:
             task.workline_code,
             point,
             face,
-            TransportCaller(str(task.work_line_id), self.station_id),
+            TransportCaller(task.workline_code),
             str(uuid7()),
             asdict(binding),
         )

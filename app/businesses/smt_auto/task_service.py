@@ -44,12 +44,7 @@ def _digest(payload) -> str:
 class AutoTaskService:
     """Owns task identity, contiguous plan versions, queue changes and cancellation."""
 
-    def __init__(self, *, wms=None, roller: BinRoller | None = None, first_plan_wait_ms=None):
-        if first_plan_wait_ms is not None and (
-            type(first_plan_wait_ms) is not int or first_plan_wait_ms <= 0
-        ):
-            raise ValueError("first plan wait must be positive integer milliseconds")
-        self.first_plan_wait_ms = first_plan_wait_ms
+    def __init__(self, *, wms=None, roller: BinRoller | None = None):
         self.wms = wms
         # The unassembled S1 foundation does not deliver supply; S6 must inject its roller.
         self.roller = roller
@@ -212,10 +207,6 @@ class AutoTaskService:
         original.unresolved = False
         if task.prepare_accepted_at_ms is None:
             task.prepare_accepted_at_ms = now_ms
-            task.first_plan_wait_ms = self.first_plan_wait_ms
-            task.first_plan_deadline_ms = (
-                None if self.first_plan_wait_ms is None else now_ms + self.first_plan_wait_ms
-            )
         if task.status == "CANCELLED":
             task.pending = False
         return task.status

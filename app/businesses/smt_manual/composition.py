@@ -20,10 +20,6 @@ PROGRESSION = "scan_pending"
 
 
 def build_service(capabilities):
-    from app.core import get_settings
-
     from .service import SmtManualService
 
-    return SmtManualService(
-        capabilities, first_plan_wait_ms=get_settings().SMT_MANUAL_FIRST_PLAN_WAIT_MS
-    )
+    return SmtManualService(capabilities)

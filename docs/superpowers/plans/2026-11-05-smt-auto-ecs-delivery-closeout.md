@@ -61,7 +61,7 @@
 **可与合同签认并行。** 采用隔离 PostgreSQL/Redis、已保存的 KT11/KT14 配置和受控对端地址。实际本地库迁移、外部命令及现场启用各沿单独的操作授权执行。
 
 - [ ] 从 `smtautofoundation` 升级副本到唯一 `smtautosources`，核对两线 ID、版本、停启状态、设备、路由、点位、容量与原公共历史。验证有新证据时受保护降级在改表前拒绝。记录升级前后与恢复演练证据。
-- [ ] 填写 `SMT_AUTO_WORKLINES` 的本地线 ID、版本和单层 OUTxx→STATION_A/B 映射。启线前核对运行配置与数据库版本一致，左侧绑定到 STATION_A，右侧绑定到 STATION_B。每臂可选配执行超时，省略时发送 `timeout: 0`。Transport 调用方取数据库工作线 ID。首版等待仅采用已确认值。测试配置版本错误或缺失阻止新动作，旧原 Result 仍可消费。使用实际 API、worker、Beat 和正式组合代码，在隔离 catalog 中核对绑定、提交后唤醒、重启恢复及手工线回归。
+- [ ] 在数据库工作线的位置绑定中登记单层 OUTxx→STATION_A/B 映射。启线前核对工作线已启用、业务为 `smt_auto` 且位置绑定完整。ECS timeout 使用 `0`，Transport caller 使用工作线编码。首版等待仍采用已确认的环境参数。测试配置缺失阻止新动作，旧原 Result 仍可消费。使用实际 API、worker、Beat 和正式组合代码，在隔离 catalog 中核对绑定、提交后唤醒、重启恢复及手工线回归。
 - [ ] 运行 `rtk uv run pytest -q tests/tasks/test_smt_auto_worker.py tests/migrations/test_smt_auto_state.py tests/migrations/test_smt_auto_rack_sources.py`，显式配置测试 PostgreSQL、Redis 和独立迁移库。把本地已保存配置与历史隔离配置分开记入验收记录。
 
 ## 4. 正式准入和两线验收

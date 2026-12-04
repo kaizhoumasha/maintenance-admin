@@ -628,18 +628,14 @@ async def test_old_completed_preserves_new_plan_and_original_response(direction_
         assert (await session.get(AutoTask, "t")).status == "EXECUTING"
 
 
-async def test_zero_plan_requires_original_explicit_elapsed_deadline(direction_host):
+async def test_zero_plan_waits_for_wms_first_plan(direction_host):
     from app.businesses.smt_auto.task_flow import TaskFlow
 
     await empty_task(direction_host, revision=0)
     flow = TaskFlow(direction_host.requests, dispatch=direction_host.dispatch)
     async with direction_host.factory.begin() as session:
         assert await flow.advance(session, task_id="t", now_ms=10000) == "WAITING"
-        task = await session.get(AutoTask, "t")
-        task.first_plan_wait_ms = 100
-        task.first_plan_deadline_ms = 101
-        assert await flow.advance(session, task_id="t", now_ms=100) == "WAITING"
-        assert await flow.advance(session, task_id="t", now_ms=101) == "CONFIRMING"
+        assert await flow.advance(session, task_id="t", now_ms=101) == "WAITING"
 
 
 async def test_nonterminal_confirmation_resumes_original_held_first_plan_once(direction_host):

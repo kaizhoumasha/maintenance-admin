@@ -15,8 +15,8 @@ from .rack_ports import AutoRackPorts, RackAuthorization
 
 
 class SourceFlow:
-    def __init__(self, inbound, *, station_id: str | None = None):
-        self.inbound, self.station_id = inbound, station_id
+    def __init__(self, inbound):
+        self.inbound = inbound
         self.dispatch = inbound.dispatch
         self.ports = AutoRackPorts(self.dispatch, inbound=inbound)
 
@@ -139,7 +139,7 @@ class SourceFlow:
                 task.workline_code,
                 point,
                 None,
-                TransportCaller(str(line.id), self.station_id),
+                TransportCaller(task.workline_code),
                 str(uuid7()),
                 asdict(binding),
             )

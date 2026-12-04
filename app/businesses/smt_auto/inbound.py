@@ -38,9 +38,15 @@ SCAN = {"location_id": "STATION_SCAN", "location_type": "SCAN_PLATFORM"}
 class PhysicalSettings:
     work_line_id: int
     work_line_version: int
-    rack_arm_timeout_ms: int
-    bin_arm_timeout_ms: int
     source_locations: tuple[tuple[str, str], ...]
+
+    @classmethod
+    def from_workline(cls, line):
+        bindings = line.position_bindings or {}
+        points = (bindings.get("INBOUND_LEFT"), bindings.get("INBOUND_RIGHT"))
+        if any(not point for point in points) or len(set(points)) != 2:
+            return None
+        return cls(line.id, line.version, ((points[0], "STATION_A"), (points[1], "STATION_B")))
 
     def __post_init__(self):
         if any(
@@ -48,8 +54,6 @@ class PhysicalSettings:
             for value, minimum in (
                 (self.work_line_id, 1),
                 (self.work_line_version, 1),
-                (self.rack_arm_timeout_ms, 0),
-                (self.bin_arm_timeout_ms, 0),
             )
         ):
             raise ValueError("invalid AUTO physical configuration")
@@ -355,7 +359,7 @@ class Inbound:
                 owner=OWNER,
                 call_key=plate.pick_call_key,
                 device_code=role.device_code,
-                timeout_ms=settings.rack_arm_timeout_ms,
+                timeout_ms=0,
                 command=command,
             )
             plate.pick_command_code = view.command_code
@@ -363,7 +367,7 @@ class Inbound:
                 **plate.source_arrival_snapshot,
                 "pick_command": dict(
                     device_code=role.device_code,
-                    timeout_ms=settings.rack_arm_timeout_ms,
+                    timeout_ms=0,
                     params=params,
                 ),
             }
@@ -539,7 +543,7 @@ class Inbound:
                 owner=OWNER,
                 call_key=plate.put_call_key,
                 device_code=role.device_code,
-                timeout_ms=settings.bin_arm_timeout_ms,
+                timeout_ms=0,
                 command=command,
             )
             plate.put_command_code = view.command_code
@@ -547,7 +551,7 @@ class Inbound:
                 "target": target,
                 "put_command": dict(
                     device_code=role.device_code,
-                    timeout_ms=settings.bin_arm_timeout_ms,
+                    timeout_ms=0,
                     params=params,
                 ),
             }
@@ -772,7 +776,7 @@ class Inbound:
                 owner=OWNER,
                 call_key=plate.put_call_key,
                 device_code=role.device_code,
-                timeout_ms=self.settings[work.work_line_id].bin_arm_timeout_ms,
+                timeout_ms=0,
                 command=command,
             )
             plate.put_command_code = view.command_code
@@ -780,7 +784,7 @@ class Inbound:
                 **plate.target_snapshot,
                 "put_command": dict(
                     device_code=role.device_code,
-                    timeout_ms=self.settings[work.work_line_id].bin_arm_timeout_ms,
+                    timeout_ms=0,
                     params=params,
                 ),
             }
