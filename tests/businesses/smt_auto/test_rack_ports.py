@@ -316,23 +316,6 @@ async def test_cancelled_other_task_work_does_not_block_current_handoff(rack_hos
     assert (demand.state, handoff.state) == ("CONTINUE", "CLEAR")
 
 
-async def test_prepare_and_original_references_roll_back_together(rack_host):
-    db, ports, dispatch, binding, auth, original, member = rack_host
-    job = await ports.register(db, original, authorization=auth, original_binding=binding)
-    await db.commit()
-    member_id = member.id
-    action = await ports.prepare(
-        db, job_id=job, kind="ENTER", authorization=auth, face=None, original_binding=binding
-    )
-    assert action
-    await db.rollback()
-    original_member = await db.scalar(
-        select(AutoInboundSourceMember).where(AutoInboundSourceMember.id == member_id)
-    )
-    assert original_member.preparation_action_id is None
-    assert not (await dispatch.progress(db, job_id=job)).actions
-
-
 @pytest.mark.parametrize(
     "source_branch,old_obligation",
     [

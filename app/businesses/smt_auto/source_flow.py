@@ -124,7 +124,8 @@ class SourceFlow:
             occupied = {
                 j.origin.point
                 for j in jobs
-                if j.state not in ("COMPLETED", "WITHDRAWN", "NOT_ARRIVED")
+                if j.origin.task_id == task_id
+                and j.state not in ("COMPLETED", "WITHDRAWN", "NOT_ARRIVED")
             }
             point = next((p for p in points if p not in occupied), None)
             if point is None:
@@ -139,7 +140,7 @@ class SourceFlow:
                 task.workline_code,
                 point,
                 None,
-                TransportCaller(task.workline_code),
+                TransportCaller(str(task.work_line_id)),
                 str(uuid7()),
                 asdict(binding),
             )

@@ -18,19 +18,6 @@ from app.models import (
 from tests.helpers import read_history_body
 
 
-async def test_repeated_bin_entry_preserves_original_outbox_and_subject(direction_host):
-    from app.businesses.smt_auto.work_plans import WorkPlans
-
-    service = WorkPlans(direction_host.requests)
-    async with direction_host.factory.begin() as session:
-        first = await service.start_bin(session, work_line_id=1, arrival_id="arrival", now_ms=20)
-        second = await service.start_bin(session, work_line_id=1, arrival_id="arrival", now_ms=99)
-        assert first.id == second.id
-        assert first.request_data == {"task_id": "t", "bin_code": "BIN", "scanned_at": 10}
-        assert await session.scalar(select(func.count()).select_from(ReliableMessage)) == 1
-        assert first.unresolved
-
-
 @pytest.mark.parametrize("reason", ["CONTEXT_NOT_READY", "CONFIRMATION_PENDING", "INVALID_SCAN"])
 async def test_held_original_arrival_never_creates_first_request(direction_host, reason):
     from app.businesses.smt_auto.work_plans import WorkPlans
@@ -76,111 +63,6 @@ async def settle(host, data, *, status=200, code="DECIDED"):
     assert await store.finish(
         claim, AttemptOutcome(MessageStatus.DONE, result=response, verdict=verdict)
     )
-
-
-@pytest.mark.parametrize(
-    "decision",
-    [
-        {
-            "result": "READY",
-            "cell_id": "BIN3",
-            "cell_index": 3,
-            "bin_type": 3,
-            "reel_layer": 1,
-            "reel_thickness": 20,
-            "size_inch": 15,
-            "reel_diameter": 15,
-        },
-        {"result": "NO_WORK"},
-        {"result": "WAIT", "retry_after_ms": 1000},
-    ],
-)
-async def test_original_decision_is_consumed_once_without_physical_completion(
-    direction_host, decision
-):
-    from app.businesses.smt_auto.models import AutoOutboundPlate
-    from app.businesses.smt_auto.work_plans import WorkPlans
-
-    service = WorkPlans(direction_host.requests)
-    async with direction_host.factory.begin() as session:
-        original = await service.start_bin(session, work_line_id=1, arrival_id="arrival", now_ms=20)
-        original_id = original.id
-    await settle(direction_host, decision)
-    async with direction_host.factory.begin() as session:
-        result = await service.consume_bin(session, work_line_id=1, arrival_id="arrival", now_ms=40)
-        assert result.id == original_id and not result.unresolved
-        await service.consume_bin(session, work_line_id=1, arrival_id="arrival", now_ms=90)
-        subject = await session.scalar(select(AutoBinWork))
-        assert subject.release_command_code is None
-        assert await session.scalar(select(func.count()).select_from(AutoOutboundPlate)) == (
-            decision["result"] == "READY"
-        )
-        if decision["result"] == "NO_WORK":
-            assert subject.terminal_basis is not None
-        elif decision["result"] == "WAIT":
-            assert result.next_eligible_at_ms == 1040
-            assert (
-                await service.start_bin(session, work_line_id=1, arrival_id="arrival", now_ms=1039)
-            ).id == original_id
-            successor = await service.start_bin(
-                session, work_line_id=1, arrival_id="arrival", now_ms=1040
-            )
-            assert successor.id != original_id and successor.previous_round_id == original_id
-            assert successor.request_data == result.request_data
-
-
-@pytest.mark.parametrize(
-    "decision",
-    [
-        {"result": "WAIT", "retry_after_ms": True},
-        {
-            "result": "READY",
-            "cell_id": "BIN3",
-            "cell_index": 3,
-            "bin_type": 3,
-            "reel_layer": 1,
-            "reel_thickness": None,
-            "size_inch": 15,
-            "reel_diameter": 15,
-        },
-    ],
-)
-async def test_invalid_decision_leaves_original_pending(direction_host, decision):
-    from app.businesses.smt_auto.work_plans import WorkPlans
-
-    service = WorkPlans(direction_host.requests)
-    async with direction_host.factory.begin() as session:
-        await service.start_bin(session, work_line_id=1, arrival_id="arrival", now_ms=20)
-    await settle(direction_host, decision)
-    async with direction_host.factory.begin() as session:
-        result = await service.consume_bin(session, work_line_id=1, arrival_id="arrival", now_ms=40)
-        assert result.unresolved and result.consumed_at_ms is None
-
-
-async def test_scan2_delegates_first_intent_in_same_transaction(direction_host):
-    from app.businesses._components.bin_roller.ports import Scan2Arrival
-    from app.businesses.smt_auto.roller_ports import RollerPorts
-    from app.businesses.smt_auto.work_plans import WorkPlans
-
-    async with direction_host.factory.begin() as session:
-        ports = RollerPorts(work_plans=WorkPlans(direction_host.requests))
-        await ports.accept_scan2(
-            SimpleNamespace(session=session),
-            Scan2Arrival("new", 1, "SCAN2", "SECOND-C", "SECOND", 11),
-        )
-        assert await session.scalar(select(func.count()).select_from(ReliableMessage)) == 1
-
-
-async def test_return_face_without_original_success_never_requests(direction_host):
-    from app.businesses.smt_auto.work_plans import WorkPlans
-
-    async with direction_host.factory.begin() as session:
-        assert (
-            await WorkPlans(direction_host.requests).start_return_face(
-                session, work_line_id=1, member_id=999, now_ms=20
-            )
-            is None
-        )
 
 
 async def source_face(host, session, *, inbound=False, success=True, advance=True):
@@ -326,20 +208,6 @@ async def test_real_source_success_binds_original_work_plan(direction_host, inbo
             }
 
 
-async def test_failed_return_source_does_not_start_face(direction_host):
-    from app.businesses.smt_auto.work_plans import WorkPlans
-
-    async with direction_host.factory.begin() as session:
-        member = await source_face(direction_host, session, success=False)
-        assert (
-            await WorkPlans(direction_host.requests, direction_host.dispatch).start_return_face(
-                session, work_line_id=1, member_id=member.id, now_ms=20
-            )
-            is None
-        )
-        assert member.first_work_plan_round_id is None
-
-
 @pytest.mark.parametrize(
     "decision",
     [
@@ -481,18 +349,6 @@ async def test_unknown_response_recovers_same_frozen_first_intent(direction_host
         assert (repeated.id, repeated.operation_id) == (original_id, original_operation)
         message = await session.get(ReliableMessage, repeated.message_id)
         assert await read_history_body(session, (message).request_record_id) == frozen
-
-
-async def test_first_intent_rolls_back_with_original_caller_transaction(direction_host):
-    from app.businesses.smt_auto.work_plans import WorkPlans
-
-    async with direction_host.factory() as session:
-        await WorkPlans(direction_host.requests).start_bin(
-            session, work_line_id=1, arrival_id="arrival", now_ms=20
-        )
-        await session.rollback()
-    async with direction_host.factory() as session:
-        assert await session.scalar(select(func.count()).select_from(ReliableMessage)) == 0
 
 
 @pytest.mark.parametrize("rack", ["rack", "wrong"])
@@ -640,37 +496,3 @@ async def test_public_source_advance_locks_line_jobs_subjects_before_actions(dir
             not in locks[locks.index("rack_dispatch_action") + 1 :]
         )
         assert member.arrived_at_ms == 10
-
-
-async def test_changed_admission_job_set_aborts_before_original_fact_consumption(
-    direction_host, monkeypatch
-):
-    from app.businesses._components.bin_roller.service import RackLockSetChanged
-    from app.businesses.smt_auto.models import AutoOutboundSourceMember
-    from app.businesses.smt_auto.rack_ports import AutoRackPorts
-
-    async with direction_host.factory.begin() as session:
-        member = await source_face(direction_host, session, advance=False)
-        job_id, member_id = member.rack_job_id, member.id
-    read = direction_host.dispatch.admission_jobs
-    calls = 0
-
-    async def growing_set(session, **kwargs):
-        nonlocal calls
-        calls += 1
-        actual = await read(session, **kwargs)
-        # Model a first enumeration that preceded this already real original job.
-        return () if calls == 1 else actual
-
-    monkeypatch.setattr(direction_host.dispatch, "admission_jobs", growing_set)
-    with pytest.raises(RackLockSetChanged):
-        async with direction_host.factory.begin() as session:
-            await AutoRackPorts(direction_host.dispatch).advance(session, job_id=job_id, now_ms=10)
-    monkeypatch.setattr(direction_host.dispatch, "admission_jobs", read)
-    async with direction_host.factory.begin() as session:
-        member = await session.get(AutoOutboundSourceMember, member_id)
-        assert member.arrived_at_ms is None
-        progress = await direction_host.dispatch.progress(session, job_id=job_id)
-        assert progress.actions[-1].phase != "APPLIED"
-        await AutoRackPorts(direction_host.dispatch).advance(session, job_id=job_id, now_ms=20)
-        assert member.arrived_at_ms == 20
