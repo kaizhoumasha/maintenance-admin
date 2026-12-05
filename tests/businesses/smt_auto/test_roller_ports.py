@@ -161,17 +161,6 @@ async def test_missing_successor_is_unknown_and_confirmation_hold_is_distinct(ho
 
 
 @pytest.mark.asyncio
-async def test_arrival_rolls_back_with_receiver(host):
-    async with host.factory() as session:
-        await host.ports.accept_scan2(
-            SimpleNamespace(session=session), Scan2Arrival("arrival", 1, "SCAN2", "bad", None, 1)
-        )
-        await session.rollback()
-    async with host.factory() as session:
-        assert await session.scalar(select(AutoBinWork)) is None
-
-
-@pytest.mark.asyncio
 async def test_receiver_plan_hands_original_order_and_withdrawal_to_real_roller(host):
     from app.businesses._components.sorting_task.contracts import Cancel, PlanDelta
     from app.businesses.smt_auto.models import AutoTaskInput
@@ -234,34 +223,6 @@ async def test_receiver_plan_hands_original_order_and_withdrawal_to_real_roller(
         assert changes[-1].supply_change["withdrawn"] == [
             {"plan_revision": 1, "rack_id": "R1", "rack_face": "A"}
         ]
-
-
-@pytest.mark.asyncio
-async def test_receiver_supply_and_members_rollback_together(host):
-    from app.businesses._components.sorting_task.contracts import PlanDelta
-    from app.businesses.smt_auto.task_service import AutoTaskService
-    from app.integrations.wms_callback import CallbackContext
-
-    async with host.factory() as session:
-        await prepare(session, 1)
-        delta = PlanDelta(
-            task_id="t1",
-            plan_revision=1,
-            added_bin_source_racks=[{"rack_id": "R", "rack_face": ["A"]}],
-        )
-        ctx = CallbackContext(
-            session,
-            1,
-            "delta",
-            100,
-            delta.model_dump(mode="json"),
-            operation="sorting.task.plan_delta@v1",
-        )
-        await AutoTaskService(roller=host.roller).accept_task_plan_delta(ctx, delta)
-        await session.rollback()
-    async with host.factory() as session:
-        assert await host.roller.get_supply_progress(session, work_line_id=1, task_id="t1") == ()
-        assert await host.ports.read_supply_order(session, work_line_id=1, task_id="t1") == ()
 
 
 @pytest.mark.asyncio

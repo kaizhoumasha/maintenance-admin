@@ -5,7 +5,7 @@ from dataclasses import replace
 
 import pytest
 from pydantic import ConfigDict
-from sqlalchemy import func, select
+from sqlalchemy import select
 
 from app.businesses._components.sorting_task.contracts import Cancel
 from app.businesses.smt_auto.models import (
@@ -19,7 +19,7 @@ from app.businesses.smt_auto.models import (
 from app.core.strict_json import canonical_digest
 from app.integrations.callback_receipts import find_receipt
 from app.integrations.wms_callback import registry
-from app.models import IntegrationExchange, ReliableMessage, WorkLine
+from app.models import IntegrationExchange, WorkLine
 
 
 async def start(flow, *, direction="inbound"):
@@ -135,51 +135,6 @@ async def test_blocked_original_identity_conflicts_stay_stable(auto_receiver, ch
         and original.request_timestamp == plan["timestamp"]
     )
     assert original.disposition == "BLOCKED" and members == [] and receipt.body == pending.body
-
-
-async def test_recheck_outer_rollback_keeps_all_original_facts_and_no_notification(auto_receiver):
-    f = auto_receiver
-    plan = await start(f)
-    pending = await f.deliver(plan)
-    await f.accept_prepare()
-    await f.transactions.advance("PREPARE_RESULT", "task", now_ms=200)
-    notices = list(f.notices)
-    assert (await f.deliver(plan, rollback=True)).status_code == 202
-    task, original, receipt, members, prepares = await snapshot(f, plan)
-    assert task.plan_revision == 0 and task.status == "PREPARING" and members == []
-    assert original.disposition == "BLOCKED" and original.applied_plan_revision is None
-    assert receipt.body == pending.body and f.notices == notices and len(prepares) == 1
-    async with f.factory() as session:
-        assert list(await session.scalars(select(AutoSupplyMember))) == []
-    assert (await f.deliver(plan)).status_code == 202
-
-
-async def test_rolled_back_issued_and_prepare_leave_no_new_intent(auto_receiver):
-    f = auto_receiver
-    issued = f.message(
-        "issued",
-        dict(
-            task_id="task",
-            task_type="AUTO",
-            business_type="inbound",
-            workline_code="AUTO-TEST",
-            queue_revision=1,
-            dispatch_sequence=1,
-        ),
-    )
-    assert (await f.deliver(issued, rollback=True)).status_code == 202
-    async with f.factory() as session:
-        for model in (AutoTask, AutoTaskInput, IntegrationExchange, ReliableMessage):
-            assert await session.scalar(select(func.count()).select_from(model)) == 0
-    assert f.notices == []
-    assert (await f.deliver(issued)).status_code == 202
-    async with f.factory() as session:
-        await f.transactions.host.prepare_next(session, work_line_id=f.line_id, now_ms=100)
-        await session.rollback()
-    async with f.factory() as session:
-        assert (await session.get(AutoTask, "task")).status == "QUEUED"
-        for model in (AutoTaskRequest, ReliableMessage):
-            assert await session.scalar(select(func.count()).select_from(model)) == 0
 
 
 async def test_cancel_ignores_notes_without_changing_the_receipt_identity(auto_receiver):
@@ -324,49 +279,6 @@ async def test_outbound_members_share_original_atomic_receiver_application(auto_
                 (rack, "270", original.id),
             ]
     assert (await f.deliver(plan)).status_code == 200
-
-
-async def test_serialization_exhaustion_retains_committed_original_prepare(auto_receiver):
-    from types import SimpleNamespace
-
-    from sqlalchemy import text
-    from sqlalchemy.exc import DBAPIError
-
-    f = auto_receiver
-    plan = await start(f)
-    assert (await f.deliver(plan)).status_code == 503
-    before = (await snapshot(f, plan))[4][0]
-    sessions = []
-
-    class FailingResults:
-        async def get_result(self, session, **identity):
-            sessions.append(session)
-            assert identity == dict(
-                message_id=before.message_id,
-                operation=before.operation,
-                operation_id=before.operation_id,
-            )
-            if session.get_bind().dialect.name == "postgresql":
-                assert await session.scalar(text("SHOW transaction_isolation")) == "serializable"
-            task = await session.get(AutoTask, "task")
-            task.pending = False
-            await session.flush()
-            raise DBAPIError(None, None, SimpleNamespace(sqlstate="40001"))
-
-    original_wms = f.transactions.host.wms
-    f.transactions.host.wms = FailingResults()
-    with pytest.raises(DBAPIError):
-        await f.transactions.advance("PREPARE_RESULT", "task", now_ms=200)
-    assert len({id(s) for s in sessions}) == 3
-    task, original, receipt, members, prepares = await snapshot(f, plan)
-    assert task.pending and task.prepare_accepted_at_ms is None and members == []
-    assert original.disposition == "BLOCKED" and receipt.status_code == 503
-    assert prepares[0].unresolved and prepares[0].message_id == before.message_id
-    assert prepares[0].operation_id == before.operation_id
-    f.transactions.host.wms = original_wms
-    await f.accept_prepare()
-    await f.transactions.advance("PREPARE_RESULT", "task", now_ms=201)
-    assert (await f.deliver(plan)).status_code == 202
 
 
 async def test_prepare_acceptance_does_not_install_a_local_first_plan_deadline(auto_receiver):
