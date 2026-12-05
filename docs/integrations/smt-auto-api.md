@@ -3811,7 +3811,11 @@ WES 持久受理后仍返回上述 200/ACK，保留原厂根因 1001 和物理 P
 
 
 <a id="putaway-ng"></a>
-#### 7.10.1 inbound：条码拒绝后的重新扫码
+#### 7.10.1 inbound：业务拒绝的 NG 动作与条码拒绝重扫
+
+对于 `MATERIAL_REJECTED`、`SOURCE_CELL_MISMATCH` 等业务拒绝，WES 按原 `ng_locator` 生成 ARM01 的 `PICK_AND_PUT`，从 `STATION_SCAN/SCAN_PLATFORM` 放到 `STATION_NG/SCAN_NG`。ECS 返回匹配原命令的 `SUCCESS`、`actual_qty=1` 和 `pick_and_put_result=PUT_FINISHED` 后，WES 保存原 NG 事实，不发送 `putaway.material.movement_report@v1`，来源后续按 `source_disposition` 处理。
+
+`BARCODE_INVALID` 走重新扫码路径，不生成 NG 投料命令。
 
 WMS 返回 `REJECT` 且 `business_exception_code=BARCODE_INVALID` 时，WES 不向 ARM01 下发 NG 投料命令。盘继续保留在 `STATION_SCAN/SCAN_PLATFORM`，原 ARM02 取盘命令和盘身份保持不变。ECS/扫码平台应使用同一 `previous_command_code` 再次上报 `SCAN_COMPLETED`，每次新扫码事实都触发同一盘的新 `putaway.material.decide@v1` 请求。
 
