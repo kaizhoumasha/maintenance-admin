@@ -1068,6 +1068,41 @@ async def test_initial_empty_notification_uses_original_transport_and_waits_for_
 
 
 @pytest.mark.parametrize("inbound_host", [("ARM02", "ARM01", "new")], indirect=True)
+async def test_source_flow_retries_existing_job_without_preparation(inbound_host, monkeypatch):
+    from app.businesses.smt_auto.source_flow import SourceFlow
+
+    host = inbound_host
+    flow = SourceFlow(host.inbound)
+    original_prepare = flow.ports.prepare
+    failed = set()
+    calls = 0
+
+    async def prepare(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        job_id = kwargs["job_id"]
+        if job_id not in failed:
+            failed.add(job_id)
+            return None
+        return await original_prepare(*args, **kwargs)
+
+    monkeypatch.setattr(flow.ports, "prepare", prepare)
+    async with host.factory.begin() as session:
+        await flow.advance(session, task_id="t", now_ms=40)
+        members = list(
+            await session.scalars(
+                select(AutoInboundSourceMember).order_by(AutoInboundSourceMember.id)
+            )
+        )
+        assert all(
+            member.rack_job_id and member.preparation_action_id is None for member in members
+        )
+        first_calls = calls
+        await flow.advance(session, task_id="t", now_ms=41)
+        assert calls > first_calls
+
+
+@pytest.mark.parametrize("inbound_host", [("ARM02", "ARM01", "new")], indirect=True)
 async def test_source_candidates_prepare_left_then_right_without_claiming_arrival(inbound_host):
     from app.businesses.smt_auto.source_flow import SourceFlow
     from app.integrations.wms_transport import TransportCaller
