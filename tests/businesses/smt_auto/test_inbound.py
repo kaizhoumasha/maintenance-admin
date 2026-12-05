@@ -4,6 +4,7 @@ import importlib
 import json
 import sys
 from dataclasses import asdict, replace
+from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import func, select
@@ -257,7 +258,22 @@ async def inbound_host(s5_roller, request, monkeypatch):
                 body["error_detail"] = dict(code="STOPPED", msg="stopped")
             return await receive_ecs_result(session, json.dumps(body).encode(), ecs)
 
-    host.settle, host.arm_result = settle, result
+    async def platform_scan(command_code, barcode="原始料盘," * 60, timestamp=88, revision=1):
+        async with host.factory.begin() as session:
+            ctx = SimpleNamespace(
+                session=session,
+                work_line_id=1,
+                timestamp=timestamp,
+                note=lambda reason: None,
+            )
+            payload = SimpleNamespace(
+                previous_command_code=command_code,
+                barcode=barcode,
+                scan_revision=revision,
+            )
+            return await host.inbound.accept_platform_scan(ctx, payload)
+
+    host.settle, host.arm_result, host.platform_scan = settle, result, platform_scan
     yield host
     for name, namespace in original_rack_modules.items():
         if namespace is None:
@@ -325,7 +341,8 @@ async def test_one_normal_plate_original_public_physical_report_chain(
             json.loads(await read_history_body(session, (command).request_record_id))["timeout"]
             == 0
         )
-    assert (await host.arm_result(pick_code, scan=True)).status_code == 200
+    assert (await host.arm_result(pick_code)).status_code == 200
+    assert await host.platform_scan(pick_code)
     async with host.factory.begin() as session:
         plate = await host.inbound.advance(session, work_line_id=1, plate_id=plate_id, now_ms=50)
         assert plate.scanned_at_ms == 88
@@ -350,7 +367,11 @@ async def test_one_normal_plate_original_public_physical_report_chain(
     await host.settle("putaway.material.decide@v1", decision)
     async with host.factory.begin() as session:
         plate = await host.inbound.advance(session, work_line_id=1, plate_id=plate_id, now_ms=60)
-        assert plate.put_command_code
+        assert plate.put_command_code, {
+            "target_snapshot": plate.target_snapshot,
+            "final_decision_round_id": plate.final_decision_round_id,
+            "pending": plate.pending,
+        }
         put_code = plate.put_command_code
         command = await session.scalar(
             select(IntegrationExchange).where(
@@ -365,6 +386,12 @@ async def test_one_normal_plate_original_public_physical_report_chain(
         assert raw["params"]["target"]["bin_type"] == "9"
         assert raw["params"]["target"]["reel_diameter"] == 13
         assert plate.target_snapshot["target"]["reel_diameter"] == 330.2
+    assert await host.platform_scan(
+        pick_code, barcode="后续条码,Q2000,MCL21X106KOQNNNE", timestamp=89, revision=2
+    )
+    async with host.factory.begin() as session:
+        plate = await session.get(AutoInboundPlate, plate_id)
+        assert plate.barcode == "原始料盘," * 60
     assert (
         await host.arm_result(put_code, status="FAILED" if put_failed else "SUCCESS")
     ).status_code == 200
@@ -785,8 +812,7 @@ async def test_broken_material_predecessor_cannot_advance(ready_inbound, decisio
         )
 
 
-@pytest.mark.parametrize("continuation", ["valid_wait", "conflict", "conflict_after_wait"])
-async def test_ng_success_has_no_report_and_original_bin_continuation(ready_inbound, continuation):
+async def test_ng_reject_waits_for_rescan_before_putaway(ready_inbound):
     host = ready_inbound
     async with host.factory.begin() as session:
         plate = await host.inbound.advance(
@@ -800,7 +826,7 @@ async def test_ng_success_has_no_report_and_original_bin_continuation(ready_inbo
         "putaway.material.decide@v1",
         dict(
             result="REJECT",
-            business_exception_code="MATERIAL_REJECTED",
+            business_exception_code="BARCODE_INVALID",
             ng_locator=dict(type="NG_ZONE", zone_code="STATION_NG"),
             source_disposition="CLOSE",
         ),
@@ -809,63 +835,25 @@ async def test_ng_success_has_no_report_and_original_bin_continuation(ready_inbo
         plate = await host.inbound.advance(
             session, work_line_id=1, plate_id=host.plate_id, now_ms=60
         )
-        assert plate.put_command_code
-        code = plate.put_command_code
-        command = await session.scalar(
-            select(IntegrationExchange).where(
-                IntegrationExchange.role == "ECS_COMMAND", IntegrationExchange.command_code == code
-            )
+        assert plate.put_command_code is None
+        assert plate.pending
+        pick_code = plate.pick_command_code
+    assert await host.platform_scan(pick_code, barcode="重扫条码,Q2000,MCL21X106KOQNNNE")
+    async with host.factory.begin() as session:
+        plate = await host.inbound.advance(
+            session, work_line_id=1, plate_id=host.plate_id, now_ms=70
         )
-        assert json.loads(await read_history_body(session, (command).request_record_id))[
-            "params"
-        ] == dict(
-            source=dict(location_id="STATION_SCAN", location_type="SCAN_PLATFORM"),
-            target=dict(location_id="STATION_NG", location_type="SCAN_NG"),
-        )
-    assert (await host.arm_result(code)).status_code == 200
-    for _ in range(2):
-        async with host.factory.begin() as session:
-            plate = await host.inbound.advance(
-                session, work_line_id=1, plate_id=host.plate_id, now_ms=70
-            )
-            assert plate.report_message_id is None
-            assert await host.inbound.closed(session, plate)
-            rounds = list(
-                await session.scalars(
-                    select(AutoInboundDecisionRound).where(
-                        AutoInboundDecisionRound.purpose == "WORK_PLAN"
-                    )
+        assert plate.put_command_code is None
+        assert plate.pending
+        rounds = list(
+            await session.scalars(
+                select(AutoInboundDecisionRound).where(
+                    AutoInboundDecisionRound.plate_id == plate.id,
+                    AutoInboundDecisionRound.purpose == "MATERIAL_DECIDE",
                 )
             )
-            assert len(rounds) == 2
-            assert rounds[-1].trigger_plate_id == plate.id
-            work = await session.get(AutoBinWork, host.work_id)
-            assert work.terminal_basis is None
-
-    if continuation != "conflict":
-        await host.settle("putaway.work_plan@v1", dict(result="WAIT", retry_after_ms=1))
-        async with host.factory.begin() as session:
-            await host.work_plans.consume_bin(
-                session, work_line_id=1, arrival_id=work.arrival_id, now_ms=80
-            )
-            await host.work_plans.start_bin(
-                session, work_line_id=1, arrival_id=work.arrival_id, now_ms=81
-            )
-    if continuation != "valid_wait":
-        conflict = await host.arm_result(code, status="FAILED", empty="PUT_FAILED")
-        assert conflict.status_code == 409
-    source = {**plate.source_locator, **plate.source_params, "cell_id": "CELL2", "cell_index": 2}
-    await host.settle("putaway.work_plan@v1", dict(result="READY", source=source))
-    async with host.factory.begin() as session:
-        await host.work_plans.consume_bin(
-            session, work_line_id=1, arrival_id=work.arrival_id, now_ms=90
         )
-        successor = await session.scalar(
-            select(AutoInboundPlate).where(AutoInboundPlate.id != host.plate_id)
-        )
-        assert successor is not None
-        await host.inbound.advance(session, work_line_id=1, plate_id=successor.id, now_ms=91)
-        assert (successor.pick_command_code is not None) is (continuation == "valid_wait")
+        assert len(rounds) == 2
 
 
 @pytest.mark.parametrize("exhausted", [False, True])
@@ -911,7 +899,7 @@ async def test_source_absent_continues_original_bin_and_only_explicit_exhaustion
         assert await host.inbound.bin_closed(session, work)
 
 
-@pytest.mark.parametrize("outcome", ["NG", "SOURCE_ABSENT"])
+@pytest.mark.parametrize("outcome", ["SOURCE_ABSENT"])
 @pytest.mark.parametrize("gate", ["disabled", "stale_generation"])
 async def test_original_exception_continues_after_current_gate_returns(
     ready_inbound, outcome, gate
@@ -1080,6 +1068,41 @@ async def test_initial_empty_notification_uses_original_transport_and_waits_for_
 
 
 @pytest.mark.parametrize("inbound_host", [("ARM02", "ARM01", "new")], indirect=True)
+async def test_source_flow_retries_existing_job_without_preparation(inbound_host, monkeypatch):
+    from app.businesses.smt_auto.source_flow import SourceFlow
+
+    host = inbound_host
+    flow = SourceFlow(host.inbound)
+    original_prepare = flow.ports.prepare
+    failed = set()
+    calls = 0
+
+    async def prepare(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        job_id = kwargs["job_id"]
+        if job_id not in failed:
+            failed.add(job_id)
+            return None
+        return await original_prepare(*args, **kwargs)
+
+    monkeypatch.setattr(flow.ports, "prepare", prepare)
+    async with host.factory.begin() as session:
+        await flow.advance(session, task_id="t", now_ms=40)
+        members = list(
+            await session.scalars(
+                select(AutoInboundSourceMember).order_by(AutoInboundSourceMember.id)
+            )
+        )
+        assert all(
+            member.rack_job_id and member.preparation_action_id is None for member in members
+        )
+        first_calls = calls
+        await flow.advance(session, task_id="t", now_ms=41)
+        assert calls > first_calls
+
+
+@pytest.mark.parametrize("inbound_host", [("ARM02", "ARM01", "new")], indirect=True)
 async def test_source_candidates_prepare_left_then_right_without_claiming_arrival(inbound_host):
     from app.businesses.smt_auto.source_flow import SourceFlow
     from app.integrations.wms_transport import TransportCaller
@@ -1195,7 +1218,7 @@ async def test_nonempty_outcome_does_not_authorize_empty_decision(ready_inbound,
         )
 
 
-@pytest.mark.parametrize("exception", ["NG", "SOURCE_ABSENT"])
+@pytest.mark.parametrize("exception", ["SOURCE_ABSENT"])
 @pytest.mark.parametrize("broken_grant", [False, True])
 async def test_consumed_next_allows_exception_continuation_before_parent_report(
     ready_inbound, exception, broken_grant

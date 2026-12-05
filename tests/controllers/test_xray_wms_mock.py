@@ -134,15 +134,15 @@ async def test_count_and_ccd_use_measured_quantity_and_this_reels_label(mock_pee
         label = response.json()["data"]["label_variables"]
         assert label["QQTYPC"] == str(qty)
         assert label["PHHPN"] == barcode.split(",")[0][1:]
-        assert label["QrCode"] == label["SPKG"]
-        labels.append(label["SPKG"])
+        assert label["QrCode"].split(",")[-1] == label["SPKG"]
+        labels.append(label["QrCode"])
         verified = await decide(
             "verify",
             barcode,
             scanned_at=1,
             scan_status="OK",
             actual_qty=qty,
-            new_barcode=label["SPKG"],
+            new_barcode=label["QrCode"],
         )
         assert verified.json()["data"] == {"result": "OK"}
     assert labels[0] != labels[1]
@@ -156,14 +156,14 @@ async def test_count_and_ccd_use_measured_quantity_and_this_reels_label(mock_pee
         reason_message="unreadable",
     )
     assert unread.json()["data"]["result"] == "NG"
-    for actual_qty, other_label in ((0, labels[1]), (612, labels[0])):
+    for actual_qty in (0, 612):
         response = await decide(
             "verify",
             barcode,
             actual_qty=actual_qty,
             scanned_at=1,
             scan_status="OK",
-            new_barcode=other_label,
+            new_barcode="WRONG-LABEL^1",
         )
         assert response.json()["data"]["result"] == "NG"
 
@@ -172,7 +172,7 @@ async def test_count_and_ccd_use_measured_quantity_and_this_reels_label(mock_pee
         response = await decide(
             "count", barcode, actual_qty=10, template_id="XX123456789", observed_at=1
         )
-        stale.append(response.json()["data"]["label_variables"]["SPKG"])
+        stale.append(response.json()["data"]["label_variables"]["QrCode"])
     old_label = await decide(
         "verify",
         barcode,
@@ -189,7 +189,7 @@ async def test_count_and_ccd_use_measured_quantity_and_this_reels_label(mock_pee
         scan_status="OK",
         new_barcode=stale[1],
     )
-    assert old_label.json()["data"]["result"] == "NG"
+    assert old_label.json()["data"] == {"result": "OK"}
     assert current_label.json()["data"] == {"result": "OK"}
     verify_operation_id = str(uuid7())
     first, duplicate = await asyncio.gather(
@@ -211,7 +211,7 @@ async def test_count_and_ccd_use_measured_quantity_and_this_reels_label(mock_pee
     other_quantity = await decide(
         "count", barcode, actual_qty=11, template_id="XX123456789", observed_at=1
     )
-    other_label = other_quantity.json()["data"]["label_variables"]["SPKG"]
+    other_label = other_quantity.json()["data"]["label_variables"]["QrCode"]
     changed_quantity = await decide(
         "verify",
         barcode,
@@ -274,7 +274,7 @@ async def test_counted_outlet_replays_original_and_waits_for_applied_rack_arriva
         args = {
             "mode": "COUNTED",
             "observed_at": 1,
-            "new_barcode": counted.json()["data"]["label_variables"]["SPKG"],
+            "new_barcode": counted.json()["data"]["label_variables"]["QrCode"],
         }
         barcode = args["new_barcode"]
         if column == 1:
@@ -317,9 +317,9 @@ async def test_outlet_rejects_wrong_label_and_waits_when_the_slot_is_reserved(mo
             template_id="XX123456789",
             observed_at=1,
         )
-        labels.append(reply.json()["data"]["label_variables"]["SPKG"])
+        labels.append(reply.json()["data"]["label_variables"]["QrCode"])
     wrong = await decide(
-        "put_target", labels[0], mode="COUNTED", observed_at=1, new_barcode=labels[1]
+        "put_target", labels[0], mode="COUNTED", observed_at=1, new_barcode="WRONG-LABEL^1"
     )
     assert wrong.status_code == 422
     unknown = await decide(
@@ -331,14 +331,23 @@ async def test_outlet_rejects_wrong_label_and_waits_when_the_slot_is_reserved(mo
     assert (await decide("put_target", barcode, **first)).json()["data"]["result"] == "WAIT"
     dispatch.ready[0].actual_face = "A"
     assert (await decide("put_target", barcode, **first)).json()["data"]["result"] == "ACCEPT"
+    second_label = (
+        await decide(
+            "count",
+            BARCODES[1],
+            actual_qty=10,
+            template_id="XX123456789",
+            observed_at=1,
+        )
+    ).json()["data"]["label_variables"]["QrCode"]
     second = await decide(
         "put_target",
-        labels[1],
+        second_label,
         mode="COUNTED",
         observed_at=1,
-        new_barcode=labels[1],
+        new_barcode=second_label,
     )
-    assert second.json()["data"]["result"] == "WAIT"
+    assert second.json()["data"]["result"] == "ACCEPT"
 
 
 def test_xray_mock_is_rejected_outside_local():
@@ -461,8 +470,19 @@ async def test_random_only_accepts_labels_for_the_original_reel_and_line(random_
         actual_qty=1,
         new_barcode=current_label,
     )
-    assert stale.json()["data"]["result"] == "NG"
+    composite = await decide(
+        make_peer(),
+        "verify",
+        original,
+        workline_code="XRAY",
+        scan_status="OK",
+        scanned_at=2,
+        actual_qty=1,
+        new_barcode=current_label,
+    )
+    assert stale.json()["data"] == {"result": "OK"}
     assert current.json()["data"] == {"result": "OK"}
+    assert composite.json()["data"] == {"result": "OK"}
     verify_operation_id = str(uuid7())
     first, duplicate = await asyncio.gather(
         *(

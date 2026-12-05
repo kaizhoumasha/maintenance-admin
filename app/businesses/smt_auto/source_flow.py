@@ -52,11 +52,21 @@ class SourceFlow:
             )
         )
         for member in members:
-            if (
-                member.rack_job_id is not None
-                or member.withdrawn_at_ms is not None
-                or member.withdrawn_by_input_id is not None
-            ):
+            if member.withdrawn_at_ms is not None or member.withdrawn_by_input_id is not None:
+                continue
+            if member.rack_job_id is not None:
+                if member.preparation_action_id is None:
+                    action_id = await self.ports.prepare(
+                        session,
+                        job_id=member.rack_job_id,
+                        kind="ENTER",
+                        authorization=RackAuthorization("INBOUND_MEMBER", member.id),
+                        face=None,
+                        original_binding=binding,
+                    )
+                    if action_id is not None:
+                        member.preparation_action_id = action_id
+                        await self.ports.advance(session, job_id=member.rack_job_id, now_ms=now_ms)
                 continue
             plan = await session.get(AutoTaskInput, member.plan_input_id)
             if (
@@ -95,15 +105,27 @@ class SourceFlow:
                     ),
                     None,
                 )
-                if (
-                    original is None
-                    or job.origin.resources != asdict(binding)
-                    or await self.inbound.work_plans.inbound_source_exhausted(
+                if original is None:
+                    action_id = await self.ports.prepare(
                         session,
-                        task_id=task_id,
                         job_id=job.id,
-                        preparation_action_id=original.preparation_action_id,
+                        kind="ENTER",
+                        authorization=RackAuthorization("INBOUND_MEMBER", member.id),
+                        face=None,
+                        original_binding=binding,
                     )
+                    if action_id is None:
+                        continue
+                    member.preparation_action_id = action_id
+                    await self.ports.advance(session, job_id=job.id, now_ms=now_ms)
+                    continue
+                if job.origin.resources != asdict(
+                    binding
+                ) or await self.inbound.work_plans.inbound_source_exhausted(
+                    session,
+                    task_id=task_id,
+                    job_id=job.id,
+                    preparation_action_id=original.preparation_action_id,
                 ):
                     continue
                 member.rack_job_id, member.preparation_action_id = (

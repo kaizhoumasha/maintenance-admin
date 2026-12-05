@@ -28,6 +28,7 @@ from .request import inbound_xray_put_target_decide_v1 as outlet
 from .request import inbound_xray_verify_decide_v1 as verify
 
 SAMPLE_BARCODE = re.compile(r"P[^,\x00]+,Q[0-9]+,M[^,\x00]+,D[^,\x00]+,L[^,\x00]+,S[^,\x00]+")
+SPKG_REVISION = re.compile(r"^(?P<base>.+)\^(?P<revision>[0-9]+)$")
 OPERATIONS = {
     pkg.OPERATION: pkg.PkgDecide,
     count.OPERATION: count.CountDecide,
@@ -39,6 +40,25 @@ TRANSIT = {"result": "ACCEPT", "target_locator": {"type": "TRANSIT_BIN"}}
 INVALID = (422, "REJECTED", {"reason_code": "INVALID_DATA"})
 CONFLICT = (409, "CONFLICT", {"reason_code": "IDEMPOTENCY_CONFLICT"})
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+
+
+def _next_spkg(old_barcode: str) -> str:
+    spkg = old_barcode.rsplit(",", 1)[-1]
+    match = SPKG_REVISION.fullmatch(spkg)
+    if match is None:
+        return f"{spkg}^1"
+    return f"{match.group('base')}^{int(match.group('revision')) + 1}"
+
+
+def _qr_code(old_barcode: str, qty: int) -> tuple[str, str]:
+    parts = old_barcode.split(",")
+    if len(parts) != 6 or not parts[0].startswith("P") or not parts[5].startswith("S"):
+        spkg = _next_spkg(old_barcode)
+        return spkg, spkg
+    parts[1] = f"Q{qty}"
+    spkg = _next_spkg(old_barcode)
+    parts[5] = spkg
+    return spkg, ",".join(parts)
 
 
 class RandomMockSettings(Strict):
@@ -145,7 +165,7 @@ class XrayWmsMock:
                         data=data,
                         workline_code=payload.workline_code,
                         original_barcode=payload.barcode if label else None,
-                        issued_spkg=label["SPKG"] if label else None,
+                        issued_spkg=None,
                     )
                     .on_conflict_do_nothing(index_elements=[MockDecision.operation_id])
                     .returning(MockDecision.operation_id)
@@ -170,11 +190,16 @@ class XrayWmsMock:
         if isinstance(payload, outlet.PutTargetDecide) and payload.mode == "BYPASS":
             return TRANSIT
         if isinstance(payload, outlet.PutTargetDecide):
-            original_barcode = await session.scalar(
-                select(MockDecision.original_barcode).where(
-                    MockDecision.workline_code == payload.workline_code,
-                    MockDecision.issued_spkg == payload.barcode,
-                )
+            decisions = await session.scalars(
+                select(MockDecision).where(MockDecision.workline_code == payload.workline_code)
+            )
+            original_barcode = next(
+                (
+                    item.original_barcode
+                    for item in decisions
+                    if item.data.get("label_variables", {}).get("QrCode") == payload.barcode
+                ),
+                None,
             )
             if original_barcode is None:
                 raise ValueError("outlet barcode was not issued for this workline")
@@ -195,7 +220,8 @@ class XrayWmsMock:
             ),
             None,
         )
-        label_matches = original is not None and original.issued_spkg == payload.new_barcode
+        expected_qr = _qr_code(payload.barcode, payload.actual_qty)[1] if original else None
+        label_matches = expected_qr is not None and payload.new_barcode == expected_qr
         return self._verify_reply(payload, label_matches)
 
     async def _decide(self, app, session, payload, operation_id):
@@ -220,11 +246,11 @@ class XrayWmsMock:
         material = (payload.workline_code, payload.barcode)
         if isinstance(payload, count.CountDecide):
             response = self._count_reply(payload, operation_id)
-            spkg = response["label_variables"]["SPKG"]
-            self._issued_labels[spkg] = material
+            qr_code = response["label_variables"]["QrCode"]
+            self._issued_labels[qr_code] = material
             self._issued_labels_by_material[
                 (payload.workline_code, payload.barcode, payload.actual_qty)
-            ] = spkg
+            ] = qr_code
             return response
         if isinstance(payload, verify.VerifyDecide):
             label = self._issued_labels_by_material.get(
@@ -239,12 +265,12 @@ class XrayWmsMock:
             part, manufacturer, date, lot = part[1:], manufacturer[1:], date[1:], lot[1:]
         else:
             part, manufacturer, date, lot = "TEST-PART", "TEST-MPN", "260101", "TEST-LOT"
-        spkg = "XRAYMOCK" + sha256(operation_id.encode()).hexdigest()[:16].upper()
+        spkg, qr_code = _qr_code(payload.barcode, payload.actual_qty)
         variables = LabelVariables(
             ID=payload.template_id,
             PHHPN=part,
             SPKG=spkg,
-            QrCode=spkg,
+            QrCode=qr_code,
             MMfrPN=manufacturer,
             VVendor="M000000000",
             QQTYPC=str(payload.actual_qty),
@@ -264,7 +290,7 @@ class XrayWmsMock:
         return {
             "result": "NG",
             "reason_code": "VERIFY_MISMATCH",
-            "reason_message": "CCD did not read the SPKG generated for this reel",
+            "reason_message": "CCD did not read the QrCode issued for this reel",
         }
 
     async def _rack_target(self, app, session, payload, original_barcode):

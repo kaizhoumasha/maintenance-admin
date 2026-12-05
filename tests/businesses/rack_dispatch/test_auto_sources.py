@@ -1,6 +1,10 @@
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
+
+from app.businesses._components.rack_dispatch.models import RackJob
+from app.core.identifiers import uuid7
 
 from . import apply_outcome, evidence, origin, respond, store
 
@@ -239,6 +243,34 @@ async def test_auto_prepare_rollback_leaves_no_actions_or_transport_intents(auto
     assert not (await dispatch.progress(db, job_id=job)).actions
     assert await db.scalar(select(func.count()).select_from(TransportTask)) == 0
     assert await db.scalar(select(func.count()).select_from(ReliableMessage)) == 0
+
+
+async def test_auto_new_task_ignores_old_task_responsibility_for_entry(auto_rack):
+    db, dispatch = auto_rack
+
+    async def allows_task_entry(session, *, work_line_id, task_id):
+        return work_line_id == 12 and task_id in {"old-task", "task"}
+
+    dispatch.task_admission = SimpleNamespace(allows_task_entry=allows_task_entry)
+    old = await dispatch.register(
+        db, replace(auto_origin("AUTO_INBOUND_SOURCE"), task_id="old-task")
+    )
+    old_entry = await dispatch.prepare(
+        db, job_id=old, kind="ENTER", source_ref="old-entry", face=None
+    )
+    assert old_entry
+    old_job = await db.get(RackJob, old)
+    old_job.actual_position = {"kind": "RACK_POSITION", "location_code": "P"}
+    old_job.position_action_id = old_entry
+    new = await dispatch.register(
+        db,
+        replace(
+            auto_origin("AUTO_INBOUND_SOURCE"),
+            source_ref="new-source",
+            cycle_id=str(uuid7()),
+        ),
+    )
+    assert await dispatch.prepare(db, job_id=new, kind="ENTER", source_ref="new-entry", face=None)
 
 
 @pytest.mark.parametrize("source", SOURCES)

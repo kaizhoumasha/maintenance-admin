@@ -157,7 +157,7 @@ WMS/RCS 使用上表 OUTxx/CNVxx 等现场位置码；机械臂使用设备内�
 | 逐盘 | M4 / WMS → WES → ECS | ACCEPT + target，可带 next_source_action | 分别登记机器人1本盘放盘和机器人2后继取盘；设备决定并行/互锁，WES 不以本盘放盘成功或报告确认作后继统一前置 |
 | 逐盘 | M5 / WES → WMS | [movement_report](#putaway-report) | 仅原目标放盘明确成功且实际位置确定后报告 WMS；FAILED 由 ECS 自行处置，WES 只保存原 Result、不创建失败报告待办 |
 | NG | N1 / WMS → WES → ECS | REJECT 后执行 [扫码台→STATION_NG](#putaway-ng) | 复用机器人1 PICK_AND_PUT，业务决定 NG_ZONE 映射设备 SCAN_NG，安全/占用互锁由 ECS/PLC 负责 |
-| NG | N2 / ECS → WES | 原 NG 命令成功 Result | 保存本盘实际 NG 事实，不发送 WMS 报告或等待 NG 报告收妥；NG 成功后可按 [异常续取](#inbound-exception-example) 复用 work_plan 续问 |
+| NG | N2 / ECS → WES | 条码拒绝后的重新扫码事实 | 保留原盘和原取盘命令，等待同一原取盘命令的新 `SCAN_COMPLETED`；直到 WMS 接受前不投 NG、不发送 WMS 报告、不推进下一盘 |
 | 换架 | R2 / WMS → WES | source_rack_exhausted=true，或独立 [source.rack_exhausted](#putaway-rack-exhausted) 通知 | 只确认原来源架及原到位取尽；本架取料及安全交接收口后离场，历史盘放盘/报告独立继续，不结束接料箱 |
 | 换架 | R3 / WES → WMS / RCS | [departure_decide、旧架搬离、新架补入](#single-layer-exhaustion) | 左右独立；新架有自己的可靠到位事实后才加入可选来源 |
 | 箱结束 | B1 / WES → ECS | [原 SCAN2 MOVE_FORWARD](#scan2-release) | 首盘 NO_WORK，或正常 ACCEPT 省略后继；本箱已发授权、取放及反馈收口 |
@@ -1440,7 +1440,7 @@ target 的尺寸/放盘前已占用层数/深度由 WMS 按本盘和精确目标
 
 WAIT 示例只含 result=WAIT、retry_after_ms，不带 target、后继或取尽事实；它表示**当前已扫码盘**因目标、身份、容量或同源同码前序等条件尚不能形成最终决定。不能仅因未来后继暂不可用，把一个已能确定本盘合法目标的决定挂为 WAIT：若无合法后继，正常 ACCEPT 省略后继并结束本箱，避免末盘被扣在扫码台，延误本盘放盘/反馈和本箱放行。本合同不提供“本盘已 ACCEPT，但本箱留站等待将来补架再续取”的隐藏分支。
 
-REJECT 的响应结构及含义已按 §4.3.1.2 固定；可靠空取决定按 §4.5.1；NG 命令及不报告边界按 §7.10.1/§7.10.1.1 固定，异常后继与空取后的续取按 [异常续取](#inbound-exception-example)/[一次重取授权](#putaway-empty-retry)，不可读码等设备失败由 ECS/PLC 处置，WES 只保存原事实。不能把 REJECT 缺少后继解释为正常箱结束。目标箱、来源范围、取尽和后继字段矛盾的响应留证核对，不创建冲突后继，也不能删掉异常后继字段后当作正常箱结束。技术错误不沿正常分支推进。
+REJECT 的响应结构及含义按 inbound 决定响应章节固定；可靠空取决定按对应章节固定；条码拒绝后的重新扫码按扫码台处理章节固定，其他明确异常按各自合同处理。不可读码等设备失败由 ECS/PLC 处置，WES 只保存原事实。不能把 REJECT 缺少后继解释为正常箱结束。目标箱、来源范围、取尽和后继字段矛盾的响应留证核对，不创建冲突后继，也不能删掉异常后继字段后当作正常箱结束。技术错误不沿正常分支推进。
 
 <a id="putaway-payload-shapes"></a>
 ##### 4.3.1.1 inbound 授权与目标的完整字段
@@ -1477,7 +1477,7 @@ REJECT 完整响应示例：
 
 CLOSE 不等于来源整架取空、当前箱结束或任务完成。CONTINUE 不提供完整后继参数，不能从旧层数、旧授权或当前在位架推算下一盘。REJECT 缺少后继不沿正常箱结束分支推进；同盘最终 ACCEPT/REJECT 只能形成一个，确定后不换请求身份重问。
 
-异常决定结构及含义保持不变；NG 区到设备位置/完整参数及成功 Result 按 §7.10.1 固定，NG 不向 WMS 上报按 §7.10.1.1 固定，不扩展正常 movement_report。CONTINUE/CLOSE 在 NG 成功后按 §5.9.1 用新 work_plan 求值，由 WMS 返回完整下一来源、WAIT 或 NO_WORK；NG 成功本身不授予下一盘或结束当前箱。其他已存在的独立义务继续按原授权收口。
+异常决定结构及含义保持不变；条码拒绝按扫码台处理章节重新扫码，不生成 NG 投料命令，不扩展正常 movement_report。只有 WMS 接受后才进入正常 ARM01 投料。其他已存在的独立义务继续按原授权收口。
 
 <a id="bin-decide"></a>
 #### 4.3.2 outbound BIN：outbound.bin.material.decide@v1
@@ -1614,7 +1614,7 @@ HTTP 状态固定为 `200`，`code` 固定为 `DECIDED`。公共字段见[公共
 | `data.ng_locator.zone_code` | string | 是 | NG 区域编码，使用与请求业务编码相同的正则约束 |
 | `data.source_disposition` | string | 是 | `CONTINUE` 表示本盘确认进入 NG 区后允许当前 Cell 继续取料；`CLOSE` 表示本盘确认进入 NG 区后关闭当前来源 |
 
-WES 根据 `REJECT` 和有效的 `ng_locator` 生成 NG 搬运指令。`source_disposition` 决定该盘 NG 放置成功且 movement_report 已收妥后的来源处理。P06 已本方确认：按 §5.9.2 复用 bin.work_plan 取得完整新 READY。CONTINUE 允许原 Cell 继续参与；CLOSE 排除已关闭 Cell，不扩大为整箱关闭。没有完整新授权不得沿旧层数或旧参数取下一盘。
+WES 根据 `REJECT/BARCODE_INVALID` 保留原盘并等待同一原取盘命令的下一版 `SCAN_COMPLETED`。WMS 通过条码台账确认物料后，WES 才沿正常 ACCEPT 路径下发 ARM01。没有新的有效扫码和 WMS 接受，不得沿旧条码、旧决定或旧参数推进。
 
 `REJECT` 不发送 `target_locator`、`target_preparation` 或 `retry_after_ms`。
 
@@ -3811,59 +3811,26 @@ WES 持久受理后仍返回上述 200/ACK，保留原厂根因 1001 和物理 P
 
 
 <a id="putaway-ng"></a>
-#### 7.10.1 inbound：扫码台 → STATION_NG；不报告WMS
+#### 7.10.1 inbound：业务拒绝的 NG 动作与条码拒绝重扫
 
-WMS 最终 REJECT.ng_locator 指定 STATION_NG 后，复用机器人1的 PICK_AND_PUT 和原盘关联，WES → ECS，POST /api/v1/device/command。NG 的 ECS location_type 使用设备说明书 §3.1.4（第 6 页）已存在的 SCAN_NG，业务位置类型仍为 NG_ZONE。
+对于 `MATERIAL_REJECTED`、`SOURCE_CELL_MISMATCH` 等业务拒绝，WES 按原 `ng_locator` 生成 ARM01 的 `PICK_AND_PUT`，从 `STATION_SCAN/SCAN_PLATFORM` 放到 `STATION_NG/SCAN_NG`。ECS 返回匹配原命令的 `SUCCESS`、`actual_qty=1` 和 `pick_and_put_result=PUT_FINISHED` 后，WES 保存原 NG 事实，不发送 `putaway.material.movement_report@v1`，来源后续按 `source_disposition` 处理。
 
-```json
-{
-  "device_code": "ARM01",
-  "command_code": "01a1887a-d46a-7da3-8e2c-81762c6ee906",
-  "task_type": "PICK_AND_PUT",
-  "priority": 1,
-  "timeout": 30000,
-  "timestamp": 1793377700000,
-  "params": {
-    "source": {
-      "location_id": "STATION_SCAN",
-      "location_type": "SCAN_PLATFORM"
-    },
-    "target": {
-      "location_id": "STATION_NG",
-      "location_type": "SCAN_NG"
-    }
-  }
-}
-```
+`BARCODE_INVALID` 走重新扫码路径，不生成 NG 投料命令。
 
-params 两端仅 location_id/location_type，不增加箱型、格位、层数、厚度、直径或占用深度。device_code 取本线机器人1（KT11 ARM01 / KT14 ARM03）；扫码平台与 NG 平台固定使用 STATION_SCAN/SCAN_PLATFORM、STATION_NG/SCAN_NG，timeout=30000 为配置示例。保留原盘、REJECT 和命令关联，不把 task_id/barcode/前序决定 ID 塞入 ECS 参数。NG 占用、交接及运动互锁归 ECS/PLC，不增加 WES 查询 NG 就绪或自建等待接口。
+WMS 返回 `REJECT` 且 `business_exception_code=BARCODE_INVALID` 时，WES 不向 ARM01 下发 NG 投料命令。盘继续保留在 `STATION_SCAN/SCAN_PLATFORM`，原 ARM02 取盘命令和盘身份保持不变。ECS/扫码平台应使用同一 `previous_command_code` 再次上报 `SCAN_COMPLETED`，每次新扫码事实都触发同一盘的新 `putaway.material.decide@v1` 请求。
 
-ECS → WES，POST /api/v1/callback/result 的成功 Result：
+只有 WMS 返回 `ACCEPT` 后，WES 才按正常路径向 ARM01 下发 `STATION_SCAN/SCAN_PLATFORM → STATION_WORK1/BIN`。重复扫码不得创建新的取盘命令、料盘主体或任务，旧的 REJECT 决定和扫码事实继续留存。
 
-```json
-{
-  "command_code": "01a1887a-d46a-7da3-8e2c-81762c6ee906",
-  "device_code": "ARM01",
-  "result": "SUCCESS",
-  "finish_time": 1793377701500,
-  "data": {
-    "actual_qty": 1,
-    "pick_and_put_result": "PUT_FINISHED"
-  },
-  "error_detail": null
-}
-```
-
-SUCCESS/严格整数 actual_qty=1/PUT_FINISHED 必须表示本盘已实际放到原命令 NG 目标；取起、仍在机械臂中或 ACK 不足以成立。finish_time 是实际完成 UTC 毫秒，字段范围沿公共 Result。省略 barcode/scanned_at，不重复扫码，条码沿原本盘记录取得。error_detail 可省略或 null；原命令/设备匹配、Result 先于 ACK、重复/迟到/矛盾和 UNKNOWN 继续沿公共结果合同，不重做放盘或覆盖原终态。失败由 ECS 处置，不创建失败报告或自主物理重试。
+其他明确 REJECT 原因仍按各自已确认的异常合同处理。条码拒绝期间不生成 `physical_closure_basis`，不关闭来源，也不推进下一盘，直到某次 WMS 决定被接受。
 
 <a id="putaway-ng-1"></a>
 ##### 7.10.1.1 NG 不向 WMS 报告
 
 NG 成功或失败都不发送 putaway.material.movement_report，不新增 NG 专用报告、报告请求/响应或等待收妥义务。正常 movement_report 的 target={bin_code,cell_id} 及 RECORDED/DUPLICATE 保持不变，仅用于最终 ACCEPT 的正常目标料箱成功放盘。
 
-完整交互为 §4.3.1 material.decide 请求 → §4.3.1.2 REJECT 响应（ng_locator.zone_code=STATION_NG）→ §7.10.1 NG 命令及原成功 Result；成功后 WES 保存原执行事实并结束该本地 NG 动作，不再向 WMS 发 NG 完成请求，也不等待 NG 报告 ACK。原 Result 重报只处理原命令，不重复物理动作或形成报告。
+条码拒绝的完整交互为 §4.3.1 material.decide 请求 → `REJECT/BARCODE_INVALID` → 同一原取盘命令的下一版 `SCAN_COMPLETED` → 新一轮 `putaway.material.decide@v1`。WES 不把拒绝盘投到 NG 位，也不以旧条码替代新扫码事实。
 
-WMS 自行依据 REJECT 处理业务记录，不能以等待 NG movement_report 作为业务闭合、同源同码后续授权或箱/任务裁决的前提；WES 不为此维护业务主账。§5.7 中前盘报告等待针对正常 ACCEPT 的报告义务，不能套到没有报告的 NG 分支。NG 成功只证明本盘实际到 NG，不代表原接料箱、整架或任务结束；CONTINUE/CLOSE 和异常续取按 [异常续取](#inbound-exception-example)，不能使用旧参数或 work_plan 重开终局链。
+WMS 通过条码台账决定是否扣除物料，因此条码拒绝不能进入 NG 物理收口。§5.7 中前盘报告等待针对正常 ACCEPT 的报告义务，条码拒绝期间不生成报告，也不关闭原盘或任务。
 
 NG 不报告的约定适用于本文自动上架业务；其他业务沿各自合同。
 
