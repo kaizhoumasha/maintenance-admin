@@ -284,9 +284,14 @@ async def xray(callback_store, monkeypatch, request):
         async def result(cmd, *, status=200, failure=False, **data):
             params = cmd["params"]
             if "barcode" in params:
+                reported_barcode = data.pop("barcode", None)
                 data = {
                     "old_barcode": original,
-                    **({"new_barcode": params["barcode"]} if params["barcode"] != original else {}),
+                    **(
+                        {"new_barcode": reported_barcode or params["barcode"]}
+                        if (reported_barcode or params["barcode"]) != original
+                        else {}
+                    ),
                     **data,
                 }
             body = {

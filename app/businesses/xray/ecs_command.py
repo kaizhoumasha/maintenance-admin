@@ -35,6 +35,19 @@ class ReelResult(Incoming):
 
     @model_validator(mode="before")
     @classmethod
+    def require_barcode_identity(cls, value):
+        if isinstance(value, dict):
+            if "barcode" in value:
+                raise ValueError("barcode is no longer accepted; use old_barcode")
+            if "old_barcode" not in value:
+                raise ValueError("old_barcode is required")
+            value = dict(value)
+            if value["old_barcode"] is None:
+                value.pop("old_barcode")
+        return value
+
+    @model_validator(mode="before")
+    @classmethod
     def reject_other_result_fields(cls, value):
         branch_fields = {
             "decision",

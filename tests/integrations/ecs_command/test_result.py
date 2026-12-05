@@ -1,6 +1,7 @@
 import json
 
 import pytest
+from pydantic import ValidationError
 from sqlalchemy import func, select
 
 from app.core.strict_json import canonical_digest
@@ -8,6 +9,39 @@ from app.integrations import history as history_records
 from app.integrations.ecs_command.result import receive_ecs_result
 from app.models import IntegrationExchange, IntegrationRecord
 from tests.helpers import EcsMove, read_history_body
+
+
+def test_result_requires_barcode_identity():
+    from app.businesses.xray.ecs_command import MaterialCounted
+
+    result = MaterialCounted.model_validate(
+        {
+            "reel_id": "b8fc8936-8c1f-44e4-8196-4b570d0a904d",
+            "old_barcode": "OLD",
+            "qty": 1,
+            "decision": "COUNT_REQUIRED",
+        }
+    )
+    assert result.old_barcode == "OLD"
+
+    with pytest.raises(ValidationError):
+        MaterialCounted.model_validate(
+            {
+                "reel_id": "b8fc8936-8c1f-44e4-8196-4b570d0a904d",
+                "barcode": "OLD",
+                "qty": 1,
+                "decision": "COUNT_REQUIRED",
+            }
+        )
+
+    with pytest.raises(ValidationError):
+        MaterialCounted.model_validate(
+            {
+                "reel_id": "b8fc8936-8c1f-44e4-8196-4b570d0a904d",
+                "qty": 1,
+                "decision": "COUNT_REQUIRED",
+            }
+        )
 
 
 @pytest.mark.parametrize(
