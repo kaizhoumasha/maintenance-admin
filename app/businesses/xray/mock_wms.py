@@ -290,7 +290,7 @@ class XrayWmsMock:
         return {
             "result": "NG",
             "reason_code": "VERIFY_MISMATCH",
-            "reason_message": "CCD did not read the SPKG generated for this reel",
+            "reason_message": "CCD did not read the QrCode issued for this reel",
         }
 
     async def _rack_target(self, app, session, payload, original_barcode):

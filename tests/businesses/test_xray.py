@@ -43,6 +43,7 @@ LABEL = {
     "ID": TEMPLATE,
     "PHHPN": "part",
     "SPKG": "planned-new",
+    "QrCode": "part,Q0,mpn,2623,lot,planned-new",
     "MMfrPN": "mpn",
     "VVendor": "vendor",
     "QQTYPC": "0",
@@ -512,7 +513,7 @@ async def test_normal_reel_and_transit_bin_resume_on_original_result(xray, count
             scan_stage="VERIFY",
             scan_status="OK",
             old_barcode=x.barcode,
-            new_barcode=LABEL["SPKG"],
+            new_barcode=LABEL["QrCode"],
         )
         await x.drain()
         assert x.requests[2]["data"]["actual_qty"] == 0
@@ -520,10 +521,10 @@ async def test_normal_reel_and_transit_bin_resume_on_original_result(xray, count
         await x.result(x.commands[1], decision="OK", label_status="APPLIED")
     mode = "COUNTED" if counted else "BYPASS"
     outlet = x.commands[-1]
-    effective_barcode = LABEL["SPKG"] if counted else x.barcode
+    effective_barcode = LABEL["QrCode"] if counted else x.barcode
     arrived = dict(barcode=effective_barcode, mode=mode, ready_for_pick=True)
     if counted:
-        arrived["new_barcode"] = LABEL["SPKG"]
+        arrived["new_barcode"] = LABEL["QrCode"]
         assert outlet["params"]["barcode"] == effective_barcode
         await x.result(outlet, decision="OK", mode=mode, barcode=effective_barcode)
     else:
@@ -589,7 +590,7 @@ async def test_normal_reel_and_transit_bin_resume_on_original_result(xray, count
     )
 
 
-async def test_wms_ok_cannot_release_a_reel_with_a_mismatched_ccd_label(xray):
+async def test_verify_forwards_complete_ccd_barcode_to_wms(xray):
     x = xray
     x.decisions.update(
         pkg_decide={"result": "COUNT_REQUIRED", "reel_thickness": 8.1},
@@ -620,7 +621,9 @@ async def test_wms_ok_cannot_release_a_reel_with_a_mismatched_ccd_label(xray):
     assert [cmd["task_type"] for cmd in x.commands] == [
         "APPLY_PKG_DECISION",
         "APPLY_COUNT_DECISION",
+        "APPLY_VERIFY_DECISION",
     ]
+    assert x.commands[-1]["params"]["barcode"] == "other-reel-label"
     assert not x.facts
 
 
@@ -651,7 +654,7 @@ async def test_verify_request_preserves_nonzero_count_quantity_after_wait(xray):
         scan_stage="VERIFY",
         scan_status="OK",
         old_barcode=x.barcode,
-        new_barcode=LABEL["SPKG"],
+        new_barcode=LABEL["QrCode"],
     )
     await x.drain()
     assert x.requests[2]["data"]["actual_qty"] == 612
