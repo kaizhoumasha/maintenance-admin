@@ -333,7 +333,12 @@ async def run_alembic(url, *arguments, environment=None):
         subprocess.run,
         [sys.executable, "-m", "alembic", *arguments],
         cwd=Path(__file__).parents[1],
-        env={**os.environ, "DATABASE_URL": url, **(environment or {})},
+        env={
+            **os.environ,
+            "DATABASE_URL": url,
+            "INTEGRATION_RUNTIME_AUTHORITY": "false",
+            **(environment or {}),
+        },
         capture_output=True,
         text=True,
     )

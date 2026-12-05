@@ -151,7 +151,7 @@ class Inbound:
                                 task_id=latest.task_id,
                                 plate_id=plate.id,
                                 purpose="MATERIAL_DECIDE",
-                                stage_key=latest.stage_key,
+                                **{"stage_key": latest.stage_key},
                                 round_no=latest.round_no + 1,
                                 previous_round_id=latest.id,
                                 operation=DECIDE,
