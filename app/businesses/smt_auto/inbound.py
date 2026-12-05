@@ -124,6 +124,9 @@ class Inbound:
         ):
             ctx.note("PLATFORM_SCAN_REVISION_MISMATCH")
             return True
+        if payload.scan_revision > revision and plate.put_command_code is not None:
+            ctx.note("PLATFORM_SCAN_AFTER_PUT_MISMATCH")
+            return True
         if payload.scan_revision == revision and plate.scanned_at_ms is not None:
             rescan_created = False
             latest = (

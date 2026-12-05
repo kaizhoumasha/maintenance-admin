@@ -258,7 +258,7 @@ async def inbound_host(s5_roller, request, monkeypatch):
                 body["error_detail"] = dict(code="STOPPED", msg="stopped")
             return await receive_ecs_result(session, json.dumps(body).encode(), ecs)
 
-    async def platform_scan(command_code, barcode="原始料盘," * 60, timestamp=88):
+    async def platform_scan(command_code, barcode="原始料盘," * 60, timestamp=88, revision=1):
         async with host.factory.begin() as session:
             ctx = SimpleNamespace(
                 session=session,
@@ -269,7 +269,7 @@ async def inbound_host(s5_roller, request, monkeypatch):
             payload = SimpleNamespace(
                 previous_command_code=command_code,
                 barcode=barcode,
-                scan_revision=1,
+                scan_revision=revision,
             )
             return await host.inbound.accept_platform_scan(ctx, payload)
 
@@ -386,6 +386,12 @@ async def test_one_normal_plate_original_public_physical_report_chain(
         assert raw["params"]["target"]["bin_type"] == "9"
         assert raw["params"]["target"]["reel_diameter"] == 13
         assert plate.target_snapshot["target"]["reel_diameter"] == 330.2
+    assert await host.platform_scan(
+        pick_code, barcode="后续条码,Q2000,MCL21X106KOQNNNE", timestamp=89, revision=2
+    )
+    async with host.factory.begin() as session:
+        plate = await session.get(AutoInboundPlate, plate_id)
+        assert plate.barcode == "原始料盘," * 60
     assert (
         await host.arm_result(put_code, status="FAILED" if put_failed else "SUCCESS")
     ).status_code == 200
