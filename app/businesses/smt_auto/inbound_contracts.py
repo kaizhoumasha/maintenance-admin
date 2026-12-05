@@ -47,7 +47,7 @@ class NgLocator(Data):
 
 class Reject(Data):
     result: Literal["REJECT"]
-    business_exception_code: Literal["MATERIAL_REJECTED", "SOURCE_CELL_MISMATCH"]
+    business_exception_code: Literal["MATERIAL_REJECTED", "SOURCE_CELL_MISMATCH", "BARCODE_INVALID"]
     ng_locator: NgLocator
     source_disposition: Literal["CONTINUE", "CLOSE"]
 

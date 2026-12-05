@@ -21,4 +21,8 @@ class PlatformScan(CallbackPayload):
 async def scan_completed(ctx: EcsEventContext, payload: PlatformScan) -> None:
     from app.businesses.runtime import require_runtime
 
-    await require_runtime(ctx).services["smt_auto"].outbound.accept_platform_scan(ctx, payload)
+    service = require_runtime(ctx).services["smt_auto"]
+    inbound = getattr(service, "inbound", None)
+    if inbound is not None and await inbound.accept_platform_scan(ctx, payload):
+        return
+    await service.outbound.accept_platform_scan(ctx, payload)
