@@ -2877,6 +2877,16 @@ async def message_history_view(session, message):
     from types import SimpleNamespace
 
     from app.integrations.history import read_bodies
+    from app.integrations.runtime_authority import enabled
+
+    if enabled():
+        values = {c.key: getattr(message, c.key) for c in message.__table__.c}
+        values.update(
+            request_raw=message.frozen_request_wire,
+            response_raw=message.terminal_response_wire,
+            last_response_raw=message.last_response_wire,
+        )
+        return SimpleNamespace(**values)
 
     refs = {
         "request_raw": message.request_record_id,
@@ -2897,8 +2907,23 @@ async def message_history_view(session, message):
 
 
 async def set_message_bodies(session, message, **values):
+    from hashlib import sha256
+
     from app.core.identifiers import uuid7
     from app.integrations.history import RecordDraft, write_record
+    from app.integrations.runtime_authority import enabled
+
+    if enabled():
+        for name, raw in values.items():
+            field = {
+                "request_raw": "frozen_request_wire",
+                "response_raw": "terminal_response_wire",
+                "last_response_raw": "last_response_wire",
+            }[name]
+            setattr(message, field, raw)
+            if name == "request_raw" and raw is not None:
+                message.frozen_request_sha256 = sha256(raw).hexdigest()
+        return
 
     for name, raw in values.items():
         field = {
