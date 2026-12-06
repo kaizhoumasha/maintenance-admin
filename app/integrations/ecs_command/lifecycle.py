@@ -208,7 +208,7 @@ class EcsLifecycle:
             command = await session.scalar(
                 select(model).where(
                     model.command_code == claim.message.operation_id,
-                    model.owner_domain == "coarse_sorting",
+                    model.owner_domain == (claim.message.owner_domain or "coarse_sorting"),
                 )
             )
             if command is None:

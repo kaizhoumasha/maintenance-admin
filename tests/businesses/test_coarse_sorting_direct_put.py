@@ -346,7 +346,11 @@ async def test_retained_target_must_match_frozen_put_before_reporting(
             await session.execute(
                 delete(ReliableMessage).where(ReliableMessage.exchange_id == root_id)
             )
-            if not enabled():
+            if enabled():
+                await session.execute(
+                    delete(EcsCommand).where(EcsCommand.command_code == put["command_code"])
+                )
+            else:
                 await clear_integration_history(session, (root_id,))
         if proof == "wrong-digest":
             saved = actions[-1]["evidence_history"][-1]
