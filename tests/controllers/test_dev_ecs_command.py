@@ -9,7 +9,7 @@ from sqlalchemy import func, select
 from app.core import get_current_user
 from app.integrations import history as history_records
 from app.main import app
-from app.models import IntegrationExchange, ReliableMessage
+from app.models import EcsCommand, IntegrationExchange, ReliableMessage
 from app.reliable import Outbox
 from tests.helpers import read_history_body, reset_ecs_assembly
 
@@ -70,14 +70,7 @@ async def test_debug_creation_replays_original_identity_and_scopes_reads(client,
     answer = await client.get(f"/api/v1/dev/ecs/commands/{code}", headers=dev_ecs)
     assert answer.status_code == 200 and answer.json()["result"] is None
     async with app.state.audit_session_factory() as session:
-        assert (
-            await session.scalar(
-                select(func.count())
-                .select_from(IntegrationExchange)
-                .where(IntegrationExchange.role == "ECS_COMMAND")
-            )
-            == 1
-        )
+        assert await session.scalar(select(func.count()).select_from(EcsCommand)) == 1
         assert await session.scalar(select(func.count()).select_from(ReliableMessage)) == 1
     original = app.dependency_overrides.get(get_current_user)
     app.dependency_overrides[get_current_user] = lambda: type("User", (), {"id": 999})()

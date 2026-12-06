@@ -5,8 +5,9 @@ import pytest
 from sqlalchemy import select, update
 
 from app.core.identifiers import uuid7
+from app.integrations.callback_receipts import active_receipt, receipt_model
 from app.integrations.wms_callback import receive
-from app.models import IntegrationExchange, TransportTask
+from app.models import TransportTask
 from tests.helpers import result_task, transport_callback
 
 
@@ -233,15 +234,15 @@ async def test_migrated_postgres_observation_reader_and_owner_notification(pg_tr
             "location_code"
         ] == "OTHER"
     finally:
+        table = receipt_model()
+        active_column = (
+            table.active if table.__tablename__ == "callback_receipt" else table.receipt_active
+        )
         async with rig.factory.begin() as session:
             await session.execute(
-                update(IntegrationExchange)
-                .where(
-                    IntegrationExchange.role == "RECEIPT",
-                    IntegrationExchange.receipt_active.is_(True),
-                )
-                .values(receipt_active=False)
-                .where(IntegrationExchange.operation_id == operation_id)
+                update(table)
+                .where(active_receipt(table), table.operation_id == operation_id)
+                .values({active_column.key: False})
             )
 
 

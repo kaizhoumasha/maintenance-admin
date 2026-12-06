@@ -375,21 +375,24 @@ async def test_main_lifespan_enables_committed_scan_wakeup(
 
 async def test_scan_projection_survives_receipt_retention_in_configured_database(configured_scan):
 
-    from app.models import IntegrationExchange
+    from app.integrations.callback_receipts import active_receipt, receipt_model
 
     e = configured_scan
     url = "/api/v1/dev/ecs/events"
     first = await e.client.post(url, json=e.body, headers=e.headers)
     digest = first.json()["digest"]
     original = (await e.client.get(url + "/" + digest, headers=e.headers)).json()["business"]
+    receipt_table = receipt_model()
+    active_field = (
+        receipt_table.active
+        if receipt_table.__tablename__ == "callback_receipt"
+        else receipt_table.receipt_active
+    )
     async with e.factory.begin() as session:
         await session.execute(
-            update(IntegrationExchange)
-            .where(
-                IntegrationExchange.role == "RECEIPT", IntegrationExchange.receipt_active.is_(True)
-            )
-            .values(receipt_active=False)
-            .where(IntegrationExchange.operation_id == digest)
+            update(receipt_table)
+            .where(active_receipt(receipt_table), receipt_table.operation_id == digest)
+            .values({active_field.key: False})
         )
     state = (await e.client.get(url + "/" + digest, headers=e.headers)).json()
     assert state["receipt"] is None

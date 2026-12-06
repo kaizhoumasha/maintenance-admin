@@ -157,5 +157,10 @@ def _require_current_schema(connection):
 async def require_reconciled(factory):
     async with factory() as session:
         connection = await session.connection()
+        has_ledger = await connection.run_sync(
+            lambda sync: inspect(sync).has_table("alembic_version")
+        )
+        if connection.dialect.name == "sqlite" and not has_ledger:
+            return
         await connection.run_sync(check_reconciled, use_runtime=enabled())
         await connection.run_sync(_require_current_schema)

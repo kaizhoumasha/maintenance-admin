@@ -39,7 +39,7 @@ from app.integrations.wms_request import ADAPTERS, FACTS_PROTOCOL
 from app.models import (
     Device,
     DeviceRoute,
-    IntegrationExchange,
+    EcsCommand,
     IntegrationRecord,
     ReliableMessage,
     WorkLine,

@@ -27,7 +27,7 @@ from app.integrations.wms_request import ADAPTERS, FACTS_PROTOCOL
 from app.models import (
     Device,
     DeviceRoute,
-    IntegrationExchange,
+    EcsCommand,
     ReliableMessage,
     WorkLine,
     WorkLinePosition,
@@ -37,7 +37,6 @@ from app.reliable.store import AttemptOutcome, MessageStore
 from app.reliable.types import MessageStatus
 from app.services.device_bindings import resolve_binding
 from tests.businesses.rack_dispatch import apply_outcome, origin
-from tests.helpers import read_history_body
 
 
 @pytest.fixture(params=[("ARM02", "ARM01"), ("ARM04", "ARM03")])
@@ -328,19 +327,15 @@ async def test_one_normal_plate_original_public_physical_report_chain(
         assert plate.pick_command_code
         pick_code = plate.pick_command_code
         command = await session.scalar(
-            select(IntegrationExchange).where(
-                IntegrationExchange.role == "ECS_COMMAND",
-                IntegrationExchange.command_code == pick_code,
+            select(EcsCommand).where(
+                EcsCommand.command_code == pick_code,
             )
         )
-        raw = json.loads(await read_history_body(session, command.request_record_id))
+        raw = json.loads(command.request_wire)
         assert raw["params"]["source"]["reel_diameter"] == 15
         assert raw["params"]["source"]["bin_type"] == "TYPE-A"
         assert plate.source_params["reel_diameter"] == 381
-        assert (
-            json.loads(await read_history_body(session, (command).request_record_id))["timeout"]
-            == 0
-        )
+        assert json.loads(command.request_wire)["timeout"] == 0
     assert (await host.arm_result(pick_code)).status_code == 200
     assert await host.platform_scan(pick_code)
     async with host.factory.begin() as session:
@@ -374,12 +369,11 @@ async def test_one_normal_plate_original_public_physical_report_chain(
         }
         put_code = plate.put_command_code
         command = await session.scalar(
-            select(IntegrationExchange).where(
-                IntegrationExchange.role == "ECS_COMMAND",
-                IntegrationExchange.command_code == put_code,
+            select(EcsCommand).where(
+                EcsCommand.command_code == put_code,
             )
         )
-        raw = json.loads(await read_history_body(session, (command).request_record_id))
+        raw = json.loads(command.request_wire)
         assert raw["timeout"] == 0
         assert raw["params"]["target"]["reel_layer"] == 0
         assert raw["params"]["target"]["reel_totalthickness"] == 0
@@ -421,14 +415,7 @@ async def test_one_normal_plate_original_public_physical_report_chain(
             return
         for now in (81, 90):
             await host.inbound.advance(session, work_line_id=1, plate_id=plate_id, now_ms=now)
-        assert (
-            await session.scalar(
-                select(func.count())
-                .select_from(IntegrationExchange)
-                .where(IntegrationExchange.role == "ECS_COMMAND")
-            )
-            == 2
-        )
+        assert await session.scalar(select(func.count()).select_from(EcsCommand)) == 2
         assert await session.scalar(select(func.count()).select_from(ReliableMessage)) == 7
         from app.businesses.smt_auto.task_flow import TaskFlow
 
@@ -571,14 +558,7 @@ async def test_pick_requires_original_source_binding_and_arrival(ready_inbound, 
             )
         await host.inbound.advance(session, work_line_id=1, plate_id=plate.id, now_ms=40)
         assert plate.pick_command_code is None
-        assert (
-            await session.scalar(
-                select(func.count())
-                .select_from(IntegrationExchange)
-                .where(IntegrationExchange.role == "ECS_COMMAND")
-            )
-            == 0
-        )
+        assert await session.scalar(select(func.count()).select_from(EcsCommand)) == 0
 
 
 async def decide_exhaustion(host, *, consume=True, next_source=None):

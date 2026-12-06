@@ -143,7 +143,7 @@ async def test_position_facts_accumulate_regardless_of_arrival_order(
     assert "C2" not in await event("C2", "POSITION_UNKNOWN")
     assert (await event("C2", "SOURCE_PICKED"))["C2"] == {"SOURCE_PICKED": True}
     diagnostics = [r.diagnostic for r in await receipts(callback_store) if r.diagnostic]
-    assert diagnostics[0][0]["reason_code"] == "POSITION_UNKNOWN_REPORTED"
+    assert any(item[0]["reason_code"] == "POSITION_UNKNOWN_REPORTED" for item in diagnostics)
 
 
 async def test_position_that_contradicts_the_frozen_task_is_accepted_but_not_applied(

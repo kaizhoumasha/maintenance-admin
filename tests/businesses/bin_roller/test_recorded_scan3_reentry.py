@@ -127,7 +127,7 @@ async def test_recorded_reentry_preserves_old_facts_and_requires_current_fifo_su
         for code in (old["scan3_command_code"], old["scan4_command_code"]):
             command = await flow.command(session, code)
             native[code] = (
-                await read_history_body(session, (command).request_record_id),
+                command.request_wire,
                 command.expires_at,
             )
     old_roller = flow.roller
@@ -150,7 +150,7 @@ async def test_recorded_reentry_preserves_old_facts_and_requires_current_fifo_su
         for code, frozen in native.items():
             command = await flow.command(session, code)
             assert (
-                await read_history_body(session, (command).request_record_id),
+                command.request_wire,
                 command.expires_at,
             ) == frozen
 

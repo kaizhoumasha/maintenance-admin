@@ -37,12 +37,30 @@ class OpaqueHistoryAdapter:
 
 
 async def read_history_body(session, record_id):
+    from sqlalchemy import select
+
     from app.integrations.history import read_bodies
 
     assert session.in_transaction(), "read the body before leaving the caller's transaction"
     bodies = await read_bodies(session, record_ids=(record_id,))
-    assert record_id in bodies, "stored original body is missing"
-    return bodies[record_id].raw_body
+    if record_id in bodies:
+        return bodies[record_id].raw_body
+    from app.models import ReliableMessage
+
+    message = await session.scalar(
+        select(ReliableMessage).where(
+            (ReliableMessage.request_record_id == record_id)
+            | (ReliableMessage.terminal_response_record_id == record_id)
+            | (ReliableMessage.last_response_record_id == record_id)
+        )
+    )
+    if message is not None:
+        if message.request_record_id == record_id:
+            return message.frozen_request_wire
+        if message.terminal_response_record_id == record_id:
+            return message.terminal_response_wire
+        return message.last_response_wire
+    raise AssertionError("stored original body is missing")
 
 
 async def read_receipts(session):
@@ -2932,6 +2950,8 @@ async def set_message_bodies(session, message, **values):
     from app.integrations.runtime_authority import enabled
 
     if enabled():
+        from app.core.identifiers import uuid7
+
         for name, raw in values.items():
             field = {
                 "request_raw": "frozen_request_wire",
@@ -2939,6 +2959,19 @@ async def set_message_bodies(session, message, **values):
                 "last_response_raw": "last_response_wire",
             }[name]
             setattr(message, field, raw)
+            if raw is not None and name != "request_raw":
+                identity_field = {
+                    "response_raw": "terminal_response_record_id",
+                    "last_response_raw": "last_response_record_id",
+                }[name]
+                if getattr(message, identity_field) is None:
+                    setattr(message, identity_field, uuid7())
+            elif raw is None and name != "request_raw":
+                identity_field = {
+                    "response_raw": "terminal_response_record_id",
+                    "last_response_raw": "last_response_record_id",
+                }[name]
+                setattr(message, identity_field, None)
             if name == "request_raw" and raw is not None:
                 message.frozen_request_sha256 = sha256(raw).hexdigest()
         return
@@ -2984,7 +3017,15 @@ async def update_message_bodies(session, statement, **values):
 
 
 async def seed_transport_task(session, task):
+    from app.core.identifiers import uuid7
+    from app.integrations.runtime_authority import enabled
     from app.models import IntegrationExchange
+
+    if enabled():
+        task.submission_exchange_id = uuid7()
+        session.add(task)
+        await session.flush()
+        return task
 
     root = IntegrationExchange(
         role="OUTGOING",
@@ -3080,7 +3121,16 @@ async def get_receipt_by_id(session, receipt_id):
     from sqlalchemy import select
 
     from app.integrations.callback_receipts import find_receipt
-    from app.models import IntegrationExchange
+    from app.integrations.runtime_authority import enabled
+    from app.models import CallbackReceipt, IntegrationExchange
+
+    if enabled():
+        original = await session.get(CallbackReceipt, receipt_id)
+        return (
+            await find_receipt(session, original.operation, original.operation_id)
+            if original and original.active
+            else None
+        )
 
     original = (
         await session.execute(
@@ -3099,23 +3149,31 @@ async def get_receipt_by_id(session, receipt_id):
 async def set_submission_acceptance(session, task, evidence):
     from app.core.identifiers import uuid7
     from app.integrations.history import RecordDraft, write_record
+    from app.integrations.runtime_authority import enabled
 
-    for slot, field in (
-        ("request", "acceptance_request_record_id"),
-        ("response", "acceptance_response_record_id"),
-    ):
-        identity = await write_record(
-            session,
-            draft=RecordDraft(
-                exchange_id=task.submission_exchange_id,
-                record_kind="REQUEST_REGISTERED" if slot == "request" else "HTTP_RESPONSE_OBSERVED",
-                event_key="TEST_ACCEPTANCE:" + str(uuid7()),
-                direction="OUTBOUND" if slot == "request" else "INBOUND",
-                raw_body=evidence[slot + "_raw"].encode(),
-            ),
-        )
-        setattr(task, field, identity)
+    if not enabled():
+        for slot, field in (
+            ("request", "acceptance_request_record_id"),
+            ("response", "acceptance_response_record_id"),
+        ):
+            identity = await write_record(
+                session,
+                draft=RecordDraft(
+                    exchange_id=task.submission_exchange_id,
+                    record_kind="REQUEST_REGISTERED"
+                    if slot == "request"
+                    else "HTTP_RESPONSE_OBSERVED",
+                    event_key="TEST_ACCEPTANCE:" + str(uuid7()),
+                    direction="OUTBOUND" if slot == "request" else "INBOUND",
+                    raw_body=evidence[slot + "_raw"].encode(),
+                ),
+            )
+            setattr(task, field, identity)
     task.submission_acceptance = {
-        **{k: v for k, v in evidence.items() if k not in {"request_raw", "response_raw"}},
+        **(
+            evidence
+            if enabled()
+            else {k: v for k, v in evidence.items() if k not in {"request_raw", "response_raw"}}
+        ),
         "format_version": 2,
     }

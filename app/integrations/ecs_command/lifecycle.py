@@ -10,7 +10,13 @@ from sqlalchemy import select
 from app.http_client import DeliveryState
 from app.integrations.history import RecordDraft, read_bodies, write_record
 from app.integrations.runtime_authority import enabled
-from app.models import EcsCommand, EcsSendEvidence, IntegrationExchange, IntegrationRecord
+from app.models import (
+    EcsCommand,
+    EcsSendEvidence,
+    IntegrationExchange,
+    IntegrationRecord,
+    ReliableMessage,
+)
 from app.reliable.lifecycle import (
     EvidencePersistenceError,
     MissingDeliveryContext,
@@ -206,7 +212,10 @@ class EcsLifecycle:
                 )
             )
             if command is None:
-                return None
+                message = await session.get(ReliableMessage, claim.message_id)
+                if message is not None and message.dispatch_started_at is not None:
+                    return None
+                return AttemptOutcome(MessageStatus.HELD, pause_reason="CONFIG_DRIFT")
             await transaction_limits(session)
             device_code, route = command.device_code, command.route
             if route.get("origin") != claim.message.delivery_snapshot.origin:

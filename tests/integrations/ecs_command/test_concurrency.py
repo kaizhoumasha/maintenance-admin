@@ -3,13 +3,13 @@ import json
 import time
 
 import pytest
-from sqlalchemy import func, select, text
+from sqlalchemy import delete, func, select, text
 
 from app.integrations import history as history_records
 from app.integrations.ecs_command.lifecycle import EcsLifecycle
 from app.integrations.ecs_command.protocol import PROTOCOL
 from app.integrations.ecs_command.result import receive_ecs_result
-from app.models import IntegrationExchange, IntegrationRecord, ReliableMessage
+from app.models import EcsCommand, EcsResultEvidence, IntegrationExchange, ReliableMessage
 from app.reliable.store import MessageStore
 from tests.helpers import EcsMove, clear_integration_history
 
@@ -57,14 +57,7 @@ async def test_concurrent_create_and_result_apply_once(ecs):
     a, b = await asyncio.gather(receive(), receive())
     assert a.status_code == b.status_code == 200 and a.body == b.body
     async with ecs.factory() as session:
-        assert (
-            await session.scalar(
-                select(func.count())
-                .select_from(IntegrationRecord)
-                .where(IntegrationRecord.record_kind == "RESULT_EVIDENCE")
-            )
-            == 1
-        )
+        assert await session.scalar(select(func.count()).select_from(EcsResultEvidence)) == 1
         assert await session.scalar(select(func.count()).select_from(ReliableMessage)) == 1
 
 
@@ -93,34 +86,30 @@ async def test_projection_failure_rolls_back_both_records_and_maintenance_contin
     assert not records
     async with ecs.factory() as session:
         assert (await session.scalar(select(ReliableMessage))).status == "PENDING"
-        assert (
-            await session.scalar(
-                select(IntegrationExchange).where(IntegrationExchange.role == "ECS_COMMAND")
-            )
-        ).status == "QUEUED"
+        assert (await session.scalar(select(EcsCommand))).status == "QUEUED"
     store.snapshots.lifecycles = {PROTOCOL: EcsLifecycle(ecs.service)}
     await store.maintain_snapshots(100, ecs.targets, time.monotonic() + 0.2)
     await store.maintain_snapshots(100, ecs.targets, time.monotonic() + 0.2)
     async with ecs.factory() as session:
         assert (await session.scalar(select(ReliableMessage))).status == "PENDING"
-        assert (
-            await session.scalar(
-                select(IntegrationExchange).where(IntegrationExchange.role == "ECS_COMMAND")
-            )
-        ).status == "QUEUED"
+        assert (await session.scalar(select(EcsCommand))).status == "QUEUED"
 
 
 async def test_missing_command_quarantines_snapshot_without_repeated_error(
     ecs, caplog, monkeypatch
 ):
     from app.core import get_settings
+    from app.integrations.runtime_authority import enabled
 
     async with ecs.factory.begin() as session:
         await create(ecs, session)
-        exchange_ids = await session.scalars(
-            select(IntegrationExchange.id).where(IntegrationExchange.role == "ECS_COMMAND")
-        )
-        await clear_integration_history(session, exchange_ids)
+        if enabled():
+            await session.execute(delete(EcsCommand))
+        else:
+            exchange_ids = await session.scalars(
+                select(IntegrationExchange.id).where(IntegrationExchange.role == "ECS_COMMAND")
+            )
+            await clear_integration_history(session, exchange_ids)
     monkeypatch.setattr(get_settings(), "INTEGRATION_RUNTIME_AUTHORITY", True)
 
     store = MessageStore(
@@ -151,6 +140,7 @@ async def test_missing_command_does_not_clear_started_send(ecs, caplog, monkeypa
     from datetime import UTC, datetime, timedelta
 
     from app.core import get_settings
+    from app.integrations.runtime_authority import enabled
 
     async with ecs.factory.begin() as session:
         await create(ecs, session)
@@ -162,10 +152,13 @@ async def test_missing_command_does_not_clear_started_send(ecs, caplog, monkeypa
         message.lease_not_started = False
         message.dispatch_started_at = now - timedelta(seconds=2)
         message.delivery_uncertain = True
-        exchange_ids = await session.scalars(
-            select(IntegrationExchange.id).where(IntegrationExchange.role == "ECS_COMMAND")
-        )
-        await clear_integration_history(session, exchange_ids)
+        if enabled():
+            await session.execute(delete(EcsCommand))
+        else:
+            exchange_ids = await session.scalars(
+                select(IntegrationExchange.id).where(IntegrationExchange.role == "ECS_COMMAND")
+            )
+            await clear_integration_history(session, exchange_ids)
     monkeypatch.setattr(get_settings(), "INTEGRATION_RUNTIME_AUTHORITY", True)
 
     store = MessageStore(
@@ -216,9 +209,7 @@ async def test_missing_send_assembly_pauses_without_losing_maintenance_port(ecs)
     await store.maintain_snapshots(100, ecs.targets, time.monotonic() + 0.3)
     async with ecs.factory() as session:
         message = await session.scalar(select(ReliableMessage))
-        command = await session.scalar(
-            select(IntegrationExchange).where(IntegrationExchange.role == "ECS_COMMAND")
-        )
+        command = await session.scalar(select(EcsCommand))
         assert message.status == "HELD" and message.pause_reason == "ASSEMBLY_UNAVAILABLE"
         assert not message.delivery_uncertain and command.status == "RECONCILING"
 

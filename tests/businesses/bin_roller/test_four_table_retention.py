@@ -4,9 +4,9 @@ import pytest
 from sqlalchemy import select, update
 
 from app.integrations import history as history_records
-from app.integrations.callback_receipts import insert_receipt
+from app.integrations.callback_receipts import active_receipt, insert_receipt, receipt_model
 from app.integrations.ecs_callback import get_event
-from app.models import IntegrationExchange, ReliableMessage
+from app.models import ReliableMessage
 from app.reliable import ScopeRef
 
 
@@ -44,9 +44,7 @@ async def test_active_canonical_and_consumed_forward_anchor_survive_cleanup(
     cutoff = datetime.now(UTC) - timedelta(days=100)
     async with flow.factory.begin() as session:
         await session.execute(
-            update(IntegrationExchange)
-            .where(IntegrationExchange.role == "RECEIPT")
-            .values(created_at=cutoff)
+            update(receipt_model()).where(active_receipt(receipt_model())).values(created_at=cutoff)
         )
         await session.execute(update(ReliableMessage).values(updated_at=cutoff))
     await run_receipt_cleanup(flow.factory, 90, batch=1)
@@ -86,18 +84,17 @@ async def test_protected_first_page_does_not_starve_later_expired_rows(roller_cu
                 created_at=datetime.now(UTC) - timedelta(days=100),
             )
         await session.execute(
-            update(IntegrationExchange)
-            .where(IntegrationExchange.role == "RECEIPT")
-            .where(IntegrationExchange.receipt_id == anchor["scan1_event_id"])
+            update(receipt_model())
+            .where(active_receipt(receipt_model()))
+            .where(receipt_model().receipt_id == anchor["scan1_event_id"])
             .values(created_at=datetime.now(UTC) - timedelta(days=100))
         )
     assert await run_receipt_cleanup(flow.factory, 90, batch=1) == 5
     async with flow.factory() as session:
         assert list(
             await session.scalars(
-                select(IntegrationExchange.receipt_id).where(
-                    IntegrationExchange.role == "RECEIPT",
-                    IntegrationExchange.receipt_active.is_(True),
+                select(receipt_model().receipt_id).where(
+                    active_receipt(receipt_model()),
                 )
             )
         ) == [anchor["scan1_event_id"]]
@@ -195,8 +192,8 @@ async def test_finished_line_run_does_not_pin_the_last_point_forever(roller_curr
     assert (await flow.current_rows("workline_state"))[0]["line_run_id"] is None
     async with flow.factory.begin() as session:
         await session.execute(
-            update(IntegrationExchange)
-            .where(IntegrationExchange.role == "RECEIPT")
+            update(receipt_model())
+            .where(active_receipt(receipt_model()))
             .values(created_at=datetime.now(UTC) - timedelta(days=100))
         )
     assert await run_receipt_cleanup(flow.factory, 90, batch=1) >= 1
@@ -346,13 +343,11 @@ async def test_cleanup_and_new_passage_association_share_the_original_line_lock(
     old = datetime.now(UTC) - timedelta(days=100)
     async with flow.factory.begin() as session:
         await session.execute(
-            update(IntegrationExchange)
-            .where(IntegrationExchange.role == "RECEIPT")
-            .values(created_at=old)
+            update(receipt_model()).where(active_receipt(receipt_model())).values(created_at=old)
         )
         root = await session.scalar(
-            select(IntegrationExchange.id).where(
-                IntegrationExchange.receipt_id == original["scan1_event_id"]
+            select(receipt_model().id).where(
+                receipt_model().receipt_id == original["scan1_event_id"]
             )
         )
         body_id = await write_record(

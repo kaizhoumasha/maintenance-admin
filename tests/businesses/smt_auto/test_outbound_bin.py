@@ -48,18 +48,12 @@ async def test_original_bin_pick_put_report_survives_wait_and_disable(
         assert plate.pick_command_code
         pick_code = plate.pick_command_code
         command = await session.scalar(
-            select(IntegrationExchange).where(
-                IntegrationExchange.role == "ECS_COMMAND",
-                IntegrationExchange.command_code == pick_code,
+            select(EcsCommand).where(
+                EcsCommand.command_code == pick_code,
             )
         )
-        assert (
-            json.loads(await read_history_body(session, (command).request_record_id))["params"][
-                "source"
-            ]["reel_totalthickness"]
-            == 30.6
-        )
-        raw = json.loads(await read_history_body(session, command.request_record_id))
+        assert json.loads(command.request_wire)["params"]["source"]["reel_totalthickness"] == 30.6
+        raw = json.loads(command.request_wire)
         assert raw["params"]["source"]["bin_type"] == "8"
         assert raw["params"]["source"]["reel_diameter"] == 7
         assert plate.source_params["reel_diameter"] == 179
@@ -130,12 +124,11 @@ async def test_original_bin_pick_put_report_survives_wait_and_disable(
         assert plate.put_command_code
         put_code = plate.put_command_code
         command = await session.scalar(
-            select(IntegrationExchange).where(
-                IntegrationExchange.role == "ECS_COMMAND",
-                IntegrationExchange.command_code == put_code,
+            select(EcsCommand).where(
+                EcsCommand.command_code == put_code,
             )
         )
-        raw = json.loads(await read_history_body(session, command.request_record_id))
+        raw = json.loads(command.request_wire)
         assert raw["params"]["target"]["reel_diameter"] == 7
         assert raw["params"]["target"]["rack_side"] == "A"
         if disabled:
@@ -182,11 +175,4 @@ async def test_original_bin_pick_put_report_survives_wait_and_disable(
         work = await session.get(AutoBinWork, host.work_id)
         assert await host.outbound.bin_closed(session, work)
         await host.outbound.advance(session, work_line_id=1, plate_id=plate_id, now_ms=200)
-        assert (
-            await session.scalar(
-                select(func.count())
-                .select_from(IntegrationExchange)
-                .where(IntegrationExchange.role == "ECS_COMMAND")
-            )
-            == 2
-        )
+        assert await session.scalar(select(func.count()).select_from(EcsCommand)) == 2

@@ -112,8 +112,12 @@ def pg_url():
     url = os.environ.get("TEST_DATABASE_URL")
     if not url:
         pytest.skip("设置 TEST_DATABASE_URL 指向独立测试库后运行 PostgreSQL 测试")
+    alembic = [sys.executable, "-m", "alembic"]
+    if os.environ.get("INTEGRATION_RUNTIME_AUTHORITY", "true").lower() == "true":
+        alembic.extend(["-x", "fence_legacy_writes=true"])
+    alembic.extend(["upgrade", "head"])
     subprocess.run(
-        [sys.executable, "-m", "alembic", "upgrade", "head"],
+        alembic,
         cwd=Path(__file__).parents[1],
         env={**os.environ, "DATABASE_URL": url},
         check=True,
@@ -213,26 +217,37 @@ async def callback_db(request, tmp_path, monkeypatch, sqlite_tables):
     finally:
         if request.param == "postgres":
             async with factory.begin() as session:
-                from app.models import IntegrationExchange
+                from app.integrations.runtime_authority import enabled
+                from app.models import CallbackReceipt, IntegrationExchange
                 from tests.helpers import clear_integration_history
 
                 outgoing = list(await session.scalars(select(ReliableMessage.exchange_id)))
-                await session.execute(
-                    update(IntegrationExchange)
-                    .where(
-                        IntegrationExchange.role == "RECEIPT",
-                        IntegrationExchange.receipt_active.is_(True),
+                if enabled():
+                    await session.execute(
+                        update(CallbackReceipt)
+                        .where(CallbackReceipt.active.is_(True))
+                        .values(active=False)
                     )
-                    .values(receipt_active=False)
-                )
+                else:
+                    await session.execute(
+                        update(IntegrationExchange)
+                        .where(
+                            IntegrationExchange.role == "RECEIPT",
+                            IntegrationExchange.receipt_active.is_(True),
+                        )
+                        .values(receipt_active=False)
+                    )
                 await session.execute(delete(ReliableMessage))  # Transport 回调测试造的任务与消息
                 await session.execute(delete(TransportTask))
-                received = list(
-                    await session.scalars(
-                        select(IntegrationExchange.id).where(IntegrationExchange.id.is_not(None))
+                if not enabled():
+                    received = list(
+                        await session.scalars(
+                            select(IntegrationExchange.id).where(
+                                IntegrationExchange.id.is_not(None)
+                            )
+                        )
                     )
-                )
-                await clear_integration_history(session, set(outgoing + received))
+                    await clear_integration_history(session, set(outgoing + received))
         await engine.dispose()
 
 

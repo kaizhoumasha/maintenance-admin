@@ -248,9 +248,7 @@ async def test_same_transfer_rack_reenters_after_departure_without_replace(
         await host.outbound.advance(session, work_line_id=1, plate_id=plate_id, now_ms=101)
         assert plate.put_command_code and plate.target_preparation_action_id == enter.id
         command = await session.scalar(
-            select(IntegrationExchange).where(
-                IntegrationExchange.command_code == plate.put_command_code
-            )
+            select(EcsCommand).where(EcsCommand.command_code == plate.put_command_code)
         )
         assert command.device_code == "ARM04"
 
@@ -289,23 +287,9 @@ async def test_final_decision_put_and_work_plan_roll_back_together(decided_outbo
         assert plate.put_command_code is None
         assert plate.final_decision_round_id is None
         assert await session.scalar(rounds) == 1
-        assert (
-            await session.scalar(
-                select(func.count())
-                .select_from(IntegrationExchange)
-                .where(IntegrationExchange.role == "ECS_COMMAND")
-            )
-            == 1
-        )
+        assert await session.scalar(select(func.count()).select_from(EcsCommand)) == 1
         await host.outbound.advance(session, work_line_id=1, plate_id=host.plate_id, now_ms=70)
         assert plate.put_command_code
         await host.outbound.advance(session, work_line_id=1, plate_id=host.plate_id, now_ms=71)
         assert await session.scalar(rounds) == 2
-        assert (
-            await session.scalar(
-                select(func.count())
-                .select_from(IntegrationExchange)
-                .where(IntegrationExchange.role == "ECS_COMMAND")
-            )
-            == 2
-        )
+        assert await session.scalar(select(func.count()).select_from(EcsCommand)) == 2
