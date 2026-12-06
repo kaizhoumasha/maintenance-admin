@@ -49,7 +49,20 @@ async def read_receipts(session):
     from sqlalchemy import select
 
     from app.integrations.callback_receipts import find_receipt
-    from app.models import IntegrationExchange
+    from app.integrations.runtime_authority import enabled
+    from app.models import CallbackReceipt, IntegrationExchange
+
+    if enabled():
+        identities = list(
+            await session.execute(
+                select(CallbackReceipt.operation, CallbackReceipt.operation_id)
+                .where(CallbackReceipt.active.is_(True))
+                .order_by(CallbackReceipt.receipt_id)
+            )
+        )
+        return [
+            await find_receipt(session, operation, identity) for operation, identity in identities
+        ]
 
     identities = list(
         await session.execute(
