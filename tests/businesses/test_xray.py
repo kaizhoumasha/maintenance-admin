@@ -2029,7 +2029,7 @@ async def test_departure_wait_reuses_original_and_implicit_entry_requires_vacanc
 
 
 @pytest.mark.parametrize("xray", ["CTU03"], indirect=True)
-@pytest.mark.parametrize("runtime_authority", [False, True])
+@pytest.mark.parametrize("runtime_authority", [True])
 @pytest.mark.parametrize("after_gate", [False, True])
 async def test_ctu03_late_result_fences_queued_explicit_replace(
     xray, callback_store, monkeypatch, runtime_authority, after_gate

@@ -421,7 +421,7 @@ async def test_rack_move_cancellation_applies_to_the_original_rotation(
 
 
 @pytest.mark.parametrize("template", ["CTU01", "CTU02"])
-@pytest.mark.parametrize("runtime_authority", [False, True])
+@pytest.mark.parametrize("runtime_authority", [True])
 async def test_late_arrival_preserves_the_original_ctu_cancellation(
     callback_client, callback_store, monkeypatch, template, runtime_authority
 ):

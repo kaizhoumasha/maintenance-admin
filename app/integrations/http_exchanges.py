@@ -5,10 +5,9 @@ from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from uuid import UUID
 
-from sqlalchemy import Text, case, cast, delete, false, func, inspect, or_, select, tuple_, update
+from sqlalchemy import Text, case, cast, delete, false, func, or_, select, tuple_, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
-from sqlalchemy.orm import aliased
 
 from app.core.identifiers import validate_uuid7
 from app.core.strict_json import json_object
@@ -21,7 +20,6 @@ from app.models.http_exchange import (
     WmsHttpExchange,
     http_projection_pending,
 )
-from app.models.integration_history import IntegrationRecord
 from app.models.integration_runtime import RuntimeRetentionHold
 from app.models.reliable import ReliableMessage
 from app.reliable.store import TERMINAL
@@ -182,34 +180,6 @@ async def record_late_not_sent(session, *, claim, failure_kind):
         attempt.revision += 1
 
 
-def _legacy_attempt_opening(attempt):
-    gate = aliased(IntegrationRecord)
-    return select(gate.id).where(
-        gate.id == attempt.id,
-        gate.exchange_id == attempt.exchange_id,
-        gate.attempt_id == attempt.lease_id,
-        gate.parent_record_id == attempt.request_record_id,
-        gate.record_kind == "SEND_ATTEMPT_OPENED",
-        gate.direction == "OUTBOUND",
-        gate.occurred_at == attempt.started_at,
-    )
-
-
-def legacy_attempt_responses(attempt):
-    record = IntegrationRecord
-    return select(record.id, record.http_status, record.protocol_verdict).where(
-        _legacy_attempt_opening(attempt).exists(),
-        record.id == attempt.response_record_id,
-        record.exchange_id == attempt.exchange_id,
-        record.attempt_id == attempt.lease_id,
-        record.record_kind == "HTTP_RESPONSE_OBSERVED",
-        record.direction == "INBOUND",
-        record.network_state == DeliveryState.HTTP_RESPONSE_COMPLETE,
-        record.body_record_id.is_(None),
-        attempt.response_state == "RESPONSE_OBSERVED",
-    )
-
-
 def verified_attempt_response(body, status, verdict, message, adapter):
     if body is None or body.raw_body is None or body.body_state not in {"FULL", "LEGACY_REENCODED"}:
         return None
@@ -249,12 +219,7 @@ async def dispatch_attempt_summary(session, *, claim, within_budget=False) -> tu
     )
     declared_refusal = attempt.response_verdict == "NOT_RECEIVED"
     formal_wms = attempt.protocol.in_(WMS_PROTOCOLS)
-    use_runtime = enabled()
-    possible_refusal = (
-        declared_refusal
-        if use_runtime
-        else or_(declared_refusal, attempt.response_verdict.is_(None))
-    )
+    possible_refusal = declared_refusal
     counts = await session.execute(
         select(
             func.count(),
@@ -280,62 +245,11 @@ async def dispatch_attempt_summary(session, *, claim, within_budget=False) -> tu
             claim,
             (*exact, *period, *observed),
             possible_refusal,
-            use_runtime=use_runtime,
         )
     return total, unsent, declined
 
 
-async def legacy_dispatch_gate_count(session, *, claim, row) -> int | None:
-    attempt = ReliableDeliveryAttempt
-    opening = (
-        attempt.request_wire == claim.message.request_raw
-        if enabled()
-        else _legacy_attempt_opening(attempt).exists()
-    )
-    openings, first = (
-        await session.execute(
-            select(
-                func.count(), func.count().filter(attempt.started_at == row.dispatch_started_at)
-            ).where(
-                attempt.message_id == row.id,
-                attempt.exchange_id == row.exchange_id,
-                attempt.request_record_id == row.request_record_id,
-                attempt.operation == row.operation,
-                attempt.operation_id == row.operation_id,
-                attempt.protocol == row.protocol,
-                attempt.lease_id != row.lease_id,
-                attempt.finished_at <= row.last_attempt_at,
-                attempt.close_reason.in_(("FINISHED", "LEASE_EXPIRED", "LEASE_RELEASED")),
-                opening,
-            )
-        )
-    ).one()
-    if not first or openings > row.attempts:
-        return None
-    if openings < row.attempts and not enabled():
-        # Older recovery can count an unstarted lease. A retained opening without
-        # its matching attempt is evidence of a gap.
-        journal_openings = await session.scalar(
-            select(func.count()).where(*_legacy_dispatch_openings(row))
-        )
-        if journal_openings != openings:
-            return None
-    return openings
-
-
-def _legacy_dispatch_openings(row):
-    record = IntegrationRecord
-    return (
-        record.exchange_id == row.exchange_id,
-        record.parent_record_id == row.request_record_id,
-        record.record_kind == "SEND_ATTEMPT_OPENED",
-        record.direction == "OUTBOUND",
-    )
-
-
 async def dispatch_history_incomplete(session, *, claim, row, attempt_count) -> bool:
-    if not enabled():
-        return False
     open_lease = row.status == "SENDING" and row.lease_not_started is not True
     stopped_lease = row.scope_stopped_lease_id is not None
     if attempt_count < row.attempts - row.undispatched_attempts + open_lease + stopped_lease:
@@ -356,30 +270,7 @@ async def dispatch_history_incomplete(session, *, claim, row, attempt_count) -> 
             .limit(1)
         ):
             return True
-    if not await _has_legacy_journal(session):
-        return False
-    record = IntegrationRecord
-    attempt = ReliableDeliveryAttempt
-    matching_attempt = (
-        select(attempt.id)
-        .where(
-            attempt.id == record.id,
-            attempt.message_id == row.id,
-            attempt.lease_id == record.attempt_id,
-            attempt.exchange_id == record.exchange_id,
-            attempt.request_record_id == record.parent_record_id,
-            attempt.started_at == record.occurred_at,
-            attempt.operation == row.operation,
-            attempt.operation_id == row.operation_id,
-            attempt.protocol == row.protocol,
-            attempt.request_wire == claim.message.request_raw,
-        )
-        .exists()
-    )
-    unmatched = await session.scalar(
-        select(record.id).where(*_legacy_dispatch_openings(row), ~matching_attempt).limit(1)
-    )
-    return unmatched is not None
+    return False
 
 
 def stopped_dispatch_gate(attempt, stopped_lease_id, last_attempt_at):
@@ -393,19 +284,7 @@ def stopped_dispatch_gate(attempt, stopped_lease_id, last_attempt_at):
     )
 
 
-async def _has_legacy_journal(session):
-    def exists(connection):
-        table = IntegrationRecord.__table__
-        schema_map = connection.get_execution_options().get("schema_translate_map") or {}
-        return inspect(connection).has_table(
-            table.name, schema=schema_map.get(table.schema, table.schema)
-        )
-
-    return await (await session.connection()).run_sync(exists)
-
-
-async def _verified_decline_count(session, claim, exact, possible_refusal, *, use_runtime):
-    from app.integrations import history
+async def _verified_decline_count(session, claim, exact, possible_refusal):
     from app.integrations.wms_request.adapter import ADAPTERS as wms_adapters
     from app.integrations.wms_transport.adapter import ADAPTERS as transport_adapters
 
@@ -427,44 +306,14 @@ async def _verified_decline_count(session, claim, exact, possible_refusal, *, us
         attempt.protocol == protocol,
         attempt.protocol.in_(tuple(adapters)),
     )
-    if use_runtime:
-        replies = await session.execute(
-            select(attempt.response_wire, attempt.response_http_status, attempt.protocol).where(
-                *matches, attempt.request_wire == message.request_raw
-            )
+    replies = await session.execute(
+        select(attempt.response_wire, attempt.response_http_status, attempt.protocol).where(
+            *matches, attempt.request_wire == message.request_raw
         )
-        return sum(
-            verified_response_wire(wire, status, "NOT_RECEIVED", message, adapters[name])
-            is not None
-            for wire, status, name in replies
-        )
-    responses = (
-        await session.execute(
-            legacy_attempt_responses(attempt)
-            .add_columns(attempt.protocol)
-            .where(
-                *matches,
-                or_(attempt.request_wire.is_(None), attempt.request_wire == message.request_raw),
-                IntegrationRecord.protocol_verdict == "NOT_RECEIVED",
-            )
-        )
-    ).all()
-    try:
-        bodies = await history.read_bodies(
-            session, record_ids=tuple(reply.id for reply in responses)
-        )
-    except history.EvidenceIntegrityError:
-        return 0
+    )
     return sum(
-        verified_attempt_response(
-            bodies.get(reply.id),
-            reply.http_status,
-            reply.protocol_verdict,
-            message,
-            adapters[reply.protocol],
-        )
-        is not None
-        for reply in responses
+        verified_response_wire(wire, status, "NOT_RECEIVED", message, adapters[name]) is not None
+        for wire, status, name in replies
     )
 
 
@@ -478,14 +327,12 @@ async def note_response(session, *, claim, outcome, record_id, at, late=False):
     if attempt is None:
         return
     if attempt.response_record_id is None or (
-        enabled()
-        and attempt.response_state == "RESPONSE_INCOMPLETE"
+        attempt.response_state == "RESPONSE_INCOMPLETE"
         and outcome.result.delivery_state == DeliveryState.HTTP_RESPONSE_COMPLETE
     ):
         attempt.response_record_id = record_id
-        if enabled():
-            attempt.response_wire = outcome.result.body
-            attempt.response_http_status = outcome.result.status_code
+        attempt.response_wire = outcome.result.body
+        attempt.response_http_status = outcome.result.status_code
         attempt.response_verdict = outcome.verdict.kind if outcome.verdict else None
         attempt.response_state = (
             "RESPONSE_OBSERVED"

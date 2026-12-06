@@ -11,7 +11,7 @@ from app.core import error_responses, require_permission
 from app.core.errors import AppError, ErrorCode
 from app.core.request_context import get_trace_id
 from app.core.routing import new_router
-from app.integrations.runtime_authority import enabled
+from app.database import SCHEMA
 from app.models import User
 from app.schemas.integration_history import (
     ExchangeDetail,
@@ -40,7 +40,13 @@ async def _reader(request):
             await session.execute(
                 text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             )
+        else:
+            await session.connection(execution_options={"schema_translate_map": {SCHEMA: None}})
         yield session
+
+
+def _history_reader(session):
+    return http_exchange_history if session.get_bind().dialect.name == "postgresql" else history
 
 
 @router.get(
@@ -54,9 +60,7 @@ async def list_exchanges(
     user: Annotated[User, Depends(read_history)],
 ):
     async with _reader(request) as session:
-        return await (http_exchange_history if enabled() else history).list_exchanges(
-            session, params
-        )
+        return await _history_reader(session).list_exchanges(session, params)
 
 
 @router.get(
@@ -68,9 +72,7 @@ async def get_exchange(
     request: Request, exchange_id: UUID, user: Annotated[User, Depends(read_history)]
 ):
     async with _reader(request) as session:
-        return await (http_exchange_history if enabled() else history).get_exchange(
-            session, exchange_id
-        )
+        return await _history_reader(session).get_exchange(session, exchange_id)
 
 
 @router.get(
@@ -85,9 +87,7 @@ async def list_records(
     user: Annotated[User, Depends(read_history)],
 ):
     async with _reader(request) as session:
-        return await (http_exchange_history if enabled() else history).list_records(
-            session, exchange_id, params
-        )
+        return await _history_reader(session).list_records(session, exchange_id, params)
 
 
 @router.get(
@@ -110,7 +110,7 @@ async def get_body(
 ):
     exchange_id = side = peer = None
     async with _reader(request) as session:
-        if enabled():
+        if session.get_bind().dialect.name == "postgresql":
             exchange_id, peer, side = await http_exchange_history.locate_body(session, record_id)
             body, state, digest, size = await _body(session, peer, exchange_id, side, "wire")
         else:

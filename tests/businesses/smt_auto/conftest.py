@@ -34,6 +34,7 @@ from app.integrations.wms_request import operation as requests
 from app.integrations.wms_transport import ADAPTERS as TRANSPORT_ADAPTERS
 from app.integrations.wms_transport import TransportService
 from app.models import (
+    CallbackReceipt,
     Device,
     DeviceRoute,
     IntegrationExchange,
@@ -61,6 +62,7 @@ async def auto_receiver(request, monkeypatch, postgres_tables):
                 WorkLine,
                 DeviceRoute,
                 Device,
+                CallbackReceipt,
                 RackJob,
                 RackAction,
                 IntegrationExchange,
@@ -258,6 +260,7 @@ async def direction_host(monkeypatch, request, postgres_tables):
                 ReliableMessage,
                 WorkLinePosition,
                 Device,
+                CallbackReceipt,
                 DeviceRoute,
                 TransportTask,
                 RackJob,

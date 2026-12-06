@@ -323,7 +323,7 @@ async def stopped_sessions(request, sessions, postgres_tables):
             yield async_sessionmaker(engine, expire_on_commit=False)
 
 
-@pytest.mark.parametrize("runtime_authority", [False, True])
+@pytest.mark.parametrize("runtime_authority", [True])
 @pytest.mark.parametrize(
     "lease_state,legacy_attempt",
     [
@@ -698,7 +698,7 @@ async def test_legacy_wms_refusal_applies_retry_limit_after_lease_recovery(
             assert message.status == "PENDING" and message.delivery_uncertain
 
 
-@pytest.mark.parametrize("runtime_authority", [False, True])
+@pytest.mark.parametrize("runtime_authority", [True])
 @pytest.mark.parametrize("mixed_order", ["old_late", "old_gate"])
 async def test_mixed_senders_reconcile_refusals_before_a_third_request(
     stopped_sessions, wms, clock, monkeypatch, runtime_authority, mixed_order
@@ -799,7 +799,7 @@ settlement_schema = pytest.mark.parametrize(
 )
 
 
-@pytest.mark.parametrize("runtime_authority", [False, True])
+@pytest.mark.parametrize("runtime_authority", [True])
 @pytest.mark.parametrize("old_gate_count", [None, 1])
 @settlement_schema
 async def test_old_recovery_does_not_spend_a_third_wms_send(
@@ -902,7 +902,7 @@ async def test_old_recovery_does_not_spend_a_third_wms_send(
         assert not row.delivery_uncertain
 
 
-@pytest.mark.parametrize("runtime_authority", [False, True])
+@pytest.mark.parametrize("runtime_authority", [True])
 async def test_resume_keeps_prior_refusals_out_of_the_new_budget(
     stopped_sessions, wms, clock, monkeypatch, runtime_authority
 ):
@@ -1038,7 +1038,7 @@ class LegacyMessageStore(MessageStore):
             return active
 
 
-@pytest.mark.parametrize("runtime_authority", [False, True])
+@pytest.mark.parametrize("runtime_authority", [True])
 @pytest.mark.parametrize("missing_gate", [False, True])
 @settlement_schema
 async def test_legacy_gate_can_recover_original_after_two_refusals(
@@ -1104,7 +1104,7 @@ async def test_legacy_gate_can_recover_original_after_two_refusals(
     assert [json.loads(request.body)["operation_id"] for request in client.requests] == [oid] * 4
 
 
-@pytest.mark.parametrize("runtime_authority", [False, True])
+@pytest.mark.parametrize("runtime_authority", [True])
 @pytest.mark.parametrize(
     ("reply_order", "old_writer"),
     [("late_first", None)]

@@ -38,7 +38,7 @@ async def test_applied_pick_reconciliation_remains_readable_for_material_flow():
     )
 
 
-@pytest.mark.parametrize("runtime_authority", [False, True])
+@pytest.mark.parametrize("runtime_authority", [True])
 @pytest.mark.parametrize("correction", ["recorded", "missing", "different_slot", "valid_old"])
 async def test_return_face_pick_requires_recorded_correction_of_invalid_ready(
     outbound_host, monkeypatch, runtime_authority, correction

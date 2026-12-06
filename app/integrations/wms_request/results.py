@@ -9,21 +9,17 @@ from sqlalchemy.orm import aliased
 
 from app.core.clock import unix_ms
 from app.core.strict_json import json_object
-from app.integrations import history
 from app.integrations.http_exchanges import (
-    legacy_attempt_responses,
     stopped_dispatch_gate,
-    verified_attempt_response,
     verified_response_wire,
 )
-from app.integrations.runtime_authority import enabled
 from app.integrations.wms_envelope import (
     outgoing_message,
     response_projection,
     response_row,
     stored_response,
 )
-from app.models import IntegrationRecord, ReliableDeliveryAttempt, ReliableMessage
+from app.models import ReliableDeliveryAttempt, ReliableMessage
 
 from .adapter import ADAPTERS, PROTOCOL_OF
 from .operation import lookup
@@ -145,12 +141,9 @@ async def get_result(
 async def _stopped_attempt(session, row, message, adapter):
     attempt = ReliableDeliveryAttempt
     other = aliased(attempt)
-    use_runtime = enabled()
 
     def matches_original(candidate):
         request = candidate.request_wire == row["request_raw"]
-        if not use_runtime:
-            request = or_(candidate.request_wire.is_(None), request)
         return and_(
             candidate.exchange_id == row["exchange_id"],
             candidate.request_record_id == row["request_record_id"],
@@ -161,18 +154,7 @@ async def _stopped_attempt(session, row, message, adapter):
         )
 
     declined = other.response_verdict == "NOT_RECEIVED"
-    if not use_runtime:
-        legacy_responses = legacy_attempt_responses(other)
-        declined = legacy_responses.where(
-            IntegrationRecord.protocol_verdict == "NOT_RECEIVED"
-        ).exists()
-    observed_decline = (
-        attempt.response_verdict == "NOT_RECEIVED"
-        if use_runtime
-        else legacy_attempt_responses(attempt)
-        .where(IntegrationRecord.protocol_verdict == "NOT_RECEIVED")
-        .exists()
-    )
+    observed_decline = attempt.response_verdict == "NOT_RECEIVED"
 
     non_delivery = and_(
         matches_original(other),
@@ -228,9 +210,8 @@ async def _stopped_attempt(session, row, message, adapter):
                 ),
             ),
         )
-    if use_runtime:
-        complete = and_(complete, recorded_count >= closed_count)
-    if stopped_lease is not None or use_runtime and row["lease_not_started"] is not True:
+    complete = and_(complete, recorded_count >= closed_count)
+    if stopped_lease is not None or row["lease_not_started"] is not True:
         complete = and_(
             complete,
             select(1)
@@ -268,36 +249,20 @@ async def _stopped_attempt(session, row, message, adapter):
     if original is None or adapter is None:
         return None
     record_id = original.response_record_id
-    if use_runtime:
-        replies = await session.execute(
-            select(other.response_wire, other.response_http_status, other.response_verdict).where(
-                recorded, other.response_state == "RESPONSE_OBSERVED"
-            )
+    replies = await session.execute(
+        select(other.response_wire, other.response_http_status, other.response_verdict).where(
+            recorded, other.response_state == "RESPONSE_OBSERVED"
         )
-        if any(
-            verified_response_wire(wire, status, verdict, message, adapter) is None
-            for wire, status, verdict in replies
-        ):
-            return None
-        return (
-            record_id,
-            original.response_completed_at,
-            original.response_http_status,
-            original.response_wire,
-            original.response_verdict,
-        )
-    responses = (await session.execute(legacy_responses.where(recorded))).all()
-    try:
-        bodies = await history.read_bodies(
-            session, record_ids=tuple(reply.id for reply in responses)
-        )
-    except history.EvidenceIntegrityError:
+    )
+    if any(
+        verified_response_wire(wire, status, verdict, message, adapter) is None
+        for wire, status, verdict in replies
+    ):
         return None
-    observed = None
-    for reply_id, status, verdict in responses:
-        wire = verified_attempt_response(bodies.get(reply_id), status, verdict, message, adapter)
-        if wire is None:
-            return None
-        if reply_id == record_id:
-            observed = (record_id, original.response_completed_at, status, wire, verdict)
-    return observed
+    return (
+        record_id,
+        original.response_completed_at,
+        original.response_http_status,
+        original.response_wire,
+        original.response_verdict,
+    )

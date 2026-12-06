@@ -94,7 +94,7 @@ async def test_invalid_ack_preserves_uncertainty_and_retries_the_frozen_request(
     assert [request.body for request in client.requests] == [row.request_raw, row.request_raw]
 
 
-@pytest.mark.parametrize("runtime_authority", [False, True])
+@pytest.mark.parametrize("runtime_authority", [True])
 @pytest.mark.parametrize("through_send_gate", [False, True])
 async def test_replacement_requires_proof_the_current_lease_did_not_send(
     sessions, wms, clock, monkeypatch, runtime_authority, through_send_gate

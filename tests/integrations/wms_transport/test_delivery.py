@@ -100,7 +100,7 @@ async def test_legacy_gate_cannot_reopen_interrupted_xray_entry(
 
 
 @pytest.mark.parametrize("transport_storage", ["pg_transport_rig"], indirect=True)
-@pytest.mark.parametrize("runtime_authority", [False, True])
+@pytest.mark.parametrize("runtime_authority", [True])
 @pytest.mark.parametrize("old_gate", [False, True])
 @pytest.mark.parametrize(
     "reply",
@@ -241,7 +241,7 @@ def pause_before_finish(sender, monkeypatch):
 @pytest.mark.parametrize("previous", [None, "unknown", "unstarted"])
 @pytest.mark.parametrize("deadline", ["lease", "ttl"])
 @pytest.mark.parametrize("interruption", [None, "stop", "recover"])
-@pytest.mark.parametrize("runtime_authority", [False, True])
+@pytest.mark.parametrize("runtime_authority", [True])
 async def test_skipped_send_gate_keeps_only_possible_dispatches(
     transport_storage,
     transport_request,
@@ -331,7 +331,7 @@ async def test_skipped_send_gate_keeps_only_possible_dispatches(
 @pytest.mark.parametrize(
     "settlement", ["new_only_claimed", "older_first", "newer_first", "missing_older_attempt"]
 )
-@pytest.mark.parametrize("runtime_authority", [False, True])
+@pytest.mark.parametrize("runtime_authority", [True])
 async def test_unsent_evidence_closes_predecessor_in_either_lease_order(
     transport_storage, transport_request, monkeypatch, settlement, runtime_authority
 ):
@@ -419,7 +419,7 @@ async def test_unsent_evidence_closes_predecessor_in_either_lease_order(
         await newer.aclose()
 
 
-@pytest.mark.parametrize("runtime_authority", [False, True])
+@pytest.mark.parametrize("runtime_authority", [True])
 @pytest.mark.parametrize(
     "settlement",
     [
@@ -542,7 +542,7 @@ async def test_confirmed_non_delivery_applies_budget_after_lease_recovery(
 
 
 @pytest.mark.parametrize("older_first", [False, True])
-@pytest.mark.parametrize("runtime_authority", [False, True])
+@pytest.mark.parametrize("runtime_authority", [True])
 async def test_late_peer_decline_counts_once_in_current_retry_budget(
     transport_storage, transport_request, monkeypatch, older_first, runtime_authority
 ):
@@ -614,7 +614,7 @@ async def test_late_peer_decline_counts_once_in_current_retry_budget(
         await newer.aclose()
 
 
-@pytest.mark.parametrize("runtime_authority", [False, True])
+@pytest.mark.parametrize("runtime_authority", [True])
 @pytest.mark.parametrize("lease_state", ["unclaimed", "claimed", "expired"])
 @pytest.mark.parametrize(
     ("old_budget", "new_budget", "expected_status"),

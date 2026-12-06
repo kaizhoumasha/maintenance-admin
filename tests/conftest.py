@@ -80,6 +80,7 @@ def sqlite_tables(tmp_path_factory):
     async def populate(engine):
         nonlocal template
         assert engine.dialect.name == "sqlite"
+        engine.update_execution_options(schema_translate_map={SCHEMA: None, None: None})
         try:
             if template is None:
                 candidate = tmp_path_factory.mktemp("sqlite-schema") / "base.db"
@@ -95,6 +96,9 @@ def sqlite_tables(tmp_path_factory):
                 # Drain the source worker before resetting the destination on cancellation.
                 async with aiosqlite.connect(f"{template.as_uri()}?mode=ro", uri=True) as source:
                     await source.backup(raw.driver_connection)
+                from migrations.http_exchange_views_v1 import create_http_views
+
+                await connection.run_sync(create_http_views, initiator=True)
         except BaseException:
             await engine.dispose()
             raise
