@@ -57,6 +57,7 @@ from app.models import (  # noqa: E402
     role_permission,
 )
 from app.models import integration_history as _integration_history  # noqa: F401,E402
+from app.models import integration_runtime as _integration_runtime  # noqa: F401,E402
 from app.services.session_service import _ISSUE_TOKENS, _REVOKE_ALL  # noqa: E402
 from scripts.seed_admin import seed_admin  # noqa: E402
 

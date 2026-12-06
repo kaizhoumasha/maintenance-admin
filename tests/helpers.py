@@ -3043,10 +3043,15 @@ def copy_history_tables(metadata):
     from sqlalchemy import Sequence
 
     from app.models import (
+        CallbackReceipt,
+        EcsCommand,
+        EcsResultEvidence,
+        EcsSendEvidence,
         IntegrationExchange,
         IntegrationRecord,
         IntegrationReference,
         ReliableDeliveryAttempt,
+        RuntimeRetentionHold,
     )
     from app.models.integration_history import RECEIPT_SEQUENCE
 
@@ -3055,6 +3060,11 @@ def copy_history_tables(metadata):
         IntegrationRecord,
         IntegrationReference,
         ReliableDeliveryAttempt,
+        CallbackReceipt,
+        EcsCommand,
+        EcsSendEvidence,
+        EcsResultEvidence,
+        RuntimeRetentionHold,
     ):
         if model.__table__.key not in metadata.tables:
             model.__table__.to_metadata(metadata)
