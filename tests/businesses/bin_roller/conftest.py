@@ -699,13 +699,14 @@ async def roller_scans(roller_store, monkeypatch):
         if session is None:
             async with store.factory.begin() as current:
                 return await scan(point, raw, timestamp=timestamp, session=current)
-        return await receive_ecs_event(
+        result = await receive_ecs_event(
             session,
             body,
             resolve_binding=binding,
             resolve_input_target=lambda business, key: InputTarget("bin_roller", source),
             runtime=flow.runtime,
         )
+        return result
 
     async def rows(session, key):
         if key in ("rack_cycle", "rack_action", "departure"):
@@ -721,6 +722,11 @@ async def roller_scans(roller_store, monkeypatch):
         return [await message_history_view(session, row) for row in rows]
 
     async def command(session, command_code):
+        from app.integrations.runtime_authority import enabled
+        from app.models import EcsCommand
+
+        if enabled():
+            return await session.get(EcsCommand, command_code)
         return await session.scalar(
             select(IntegrationExchange).where(
                 IntegrationExchange.role == "ECS_COMMAND",

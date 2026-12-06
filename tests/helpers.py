@@ -2340,22 +2340,27 @@ def bin_roller_query(tables, key):
     """Read current checkpoints; host tests keep their responsibility-oriented helpers."""
     from sqlalchemy import BigInteger, case, literal, select, union_all
 
-    from app.models import IntegrationExchange
+    from app.integrations.runtime_authority import enabled
+    from app.models import CallbackReceipt, IntegrationExchange
 
-    receipt = (
-        select(
-            IntegrationExchange.receipt_id.label("id"),
-            IntegrationExchange.operation,
-            IntegrationExchange.operation_id,
-            IntegrationExchange.device_code,
-            IntegrationExchange.event_envelope,
-            IntegrationExchange.application_ref,
-            IntegrationExchange.event_context,
-            IntegrationExchange.created_at,
-        )
-        .where(IntegrationExchange.role == "RECEIPT", IntegrationExchange.receipt_active.is_(True))
-        .subquery()
+    receipt_model = CallbackReceipt if enabled() else IntegrationExchange
+    receipt = select(
+        receipt_model.receipt_id.label("id"),
+        receipt_model.operation,
+        receipt_model.operation_id,
+        receipt_model.device_code,
+        receipt_model.event_envelope,
+        receipt_model.application_ref,
+        receipt_model.event_context,
+        receipt_model.created_at,
     )
+    if enabled():
+        receipt = receipt.where(CallbackReceipt.active.is_(True))
+    else:
+        receipt = receipt.where(
+            IntegrationExchange.role == "RECEIPT", IntegrationExchange.receipt_active.is_(True)
+        )
+    receipt = receipt.subquery()
     if key == "scan2_release":
         c = tables["bin_passage"].c
         return (
