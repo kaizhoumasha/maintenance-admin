@@ -281,6 +281,9 @@ async def test_wrong_station_preserves_original_put_for_reconciliation(direct):
 async def test_retained_target_must_match_frozen_put_before_reporting(
     direct, monkeypatch, index, proof
 ):
+    from app.integrations.runtime_authority import enabled
+    from app.models import EcsCommand, ReliableMessage
+
     direct.peer.allocate = allocated(direct)
     row = await reach_allocate(direct)
     put = await dispatch_put(direct, row)
@@ -327,13 +330,14 @@ async def test_retained_target_must_match_frozen_put_before_reporting(
     assert actions[-1]["command_code"] == put["command_code"]
     assert actions[-1]["evidence_history"][-1]["data"]["result"] == outcome
 
-    from app.models import ReliableMessage
     from tests.helpers import clear_integration_history
 
     async with direct.factory.begin() as session:
         if proof in ("saved", "wrong-digest"):
             root_id = await session.scalar(
-                select(IntegrationExchange.id).where(
+                select(EcsCommand.id).where(EcsCommand.command_code == put["command_code"])
+                if enabled()
+                else select(IntegrationExchange.id).where(
                     IntegrationExchange.role == "ECS_COMMAND",
                     IntegrationExchange.command_code == put["command_code"],
                 )
@@ -342,7 +346,8 @@ async def test_retained_target_must_match_frozen_put_before_reporting(
             await session.execute(
                 delete(ReliableMessage).where(ReliableMessage.exchange_id == root_id)
             )
-            await clear_integration_history(session, (root_id,))
+            if not enabled():
+                await clear_integration_history(session, (root_id,))
         if proof == "wrong-digest":
             saved = actions[-1]["evidence_history"][-1]
             await session.execute(
