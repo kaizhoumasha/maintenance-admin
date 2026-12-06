@@ -66,14 +66,6 @@ async def test_return_face_pick_requires_recorded_correction_of_invalid_ready(
         else {**ready, "reel_thickness": None, "reel_diameter": None}
     )
     racks, member_id, _ = await return_face(host, ready=original_reply, consume=False)
-    if runtime_authority:
-        from app.models import EcsCommand, EcsResultEvidence, IntegrationReference
-
-        async with host.factory.kw["bind"].begin() as connection:
-            for model in (IntegrationReference, IntegrationRecord, IntegrationExchange):
-                await connection.run_sync(model.__table__.drop)
-            for model in (EcsCommand, EcsResultEvidence):
-                await connection.run_sync(model.__table__.create)
     monkeypatch.setattr(get_settings(), "INTEGRATION_RUNTIME_AUTHORITY", runtime_authority)
     from sqlalchemy.ext.asyncio import async_sessionmaker
 
@@ -143,6 +135,8 @@ async def test_return_face_pick_requires_recorded_correction_of_invalid_ready(
 
 @pytest.mark.parametrize("event_first", [False, True])
 async def test_return_rack_pick_uses_independent_platform_scan(outbound_host, event_first):
+    from app.models import EcsCommand
+
     host = outbound_host
     _, _, plate_id = await return_face(host)
     async with host.factory.begin() as session:
@@ -189,14 +183,7 @@ async def test_return_rack_pick_uses_independent_platform_scan(outbound_host, ev
         assert decision.request_data["slot_id"] == "S1"
         assert decision.request_data["barcode"] == "原始料盘," * 60
         assert decision.request_data["scanned_at"] == 88
-        assert (
-            await session.scalar(
-                select(func.count())
-                .select_from(IntegrationExchange)
-                .where(IntegrationExchange.role == "ECS_COMMAND")
-            )
-            == 1
-        )
+        assert await session.scalar(select(func.count()).select_from(EcsCommand)) == 1
 
 
 @pytest.mark.parametrize("event_first", [False, True])
