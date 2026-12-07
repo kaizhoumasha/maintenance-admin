@@ -441,10 +441,16 @@ async def test_sender_fences_unavailable_policy_without_unholding(ecs, change):
                 authorize_send=authorized_debug,
             )
         )[0]
+        from app.integrations.runtime_authority import enabled
+        from app.models import EcsCommand
+
+        command_table = EcsCommand if enabled() else IntegrationExchange
         row = await session.scalar(
-            select(IntegrationExchange).where(
-                IntegrationExchange.role == "ECS_COMMAND",
-                IntegrationExchange.command_code == command.command_code,
+            select(command_table).where(
+                command_table.command_code == command.command_code
+                if enabled()
+                else (command_table.role == "ECS_COMMAND")
+                & (command_table.command_code == command.command_code)
             )
         )
         if change in ("v1", "v2"):
@@ -465,28 +471,39 @@ async def test_sender_fences_unavailable_policy_without_unholding(ecs, change):
     assert not await store.before_send(claim, ecs.targets["ecs"])
     async with ecs.factory() as session:
         row = await session.scalar(
-            select(IntegrationExchange).where(
-                IntegrationExchange.role == "ECS_COMMAND",
-                IntegrationExchange.command_code == command.command_code,
+            select(command_table).where(
+                command_table.command_code == command.command_code
+                if enabled()
+                else (command_table.role == "ECS_COMMAND")
+                & (command_table.command_code == command.command_code)
             )
         )
         assert row.delivery_status == "HELD"
         original, frozen = (
-            (await read_history_body(session, (row).request_record_id)),
+            row.request_wire
+            if enabled()
+            else await read_history_body(session, row.request_record_id),
             dict(row.route),
         )
     ecs.service.routes = DevEcsRoutes()
     assert not await store.claim(1, ecs.targets)
     async with ecs.factory() as session:
         row = await session.scalar(
-            select(IntegrationExchange).where(
-                IntegrationExchange.role == "ECS_COMMAND",
-                IntegrationExchange.command_code == command.command_code,
+            select(command_table).where(
+                command_table.command_code == command.command_code
+                if enabled()
+                else (command_table.role == "ECS_COMMAND")
+                & (command_table.command_code == command.command_code)
             )
         )
         assert (
             row.delivery_status == "HELD"
-            and (await read_history_body(session, (row).request_record_id)) == original
+            and (
+                row.request_wire
+                if enabled()
+                else await read_history_body(session, row.request_record_id)
+            )
+            == original
             and row.route == frozen
         )
 
@@ -538,15 +555,25 @@ async def test_request_contexts_send_frozen_bytes_to_independent_simulators(ecs,
             async with asyncio.timeout(10):
                 await asyncio.gather(*list(sender.inflight))
             assert set(hits) == {"A", "B"}
+            from app.integrations.runtime_authority import enabled
+            from app.models import EcsCommand
+
+            command_table = EcsCommand if enabled() else IntegrationExchange
             async with ecs.factory() as session:
                 for key, code in commands.items():
                     row = await session.scalar(
-                        select(IntegrationExchange).where(
-                            IntegrationExchange.role == "ECS_COMMAND",
-                            IntegrationExchange.command_code == code,
+                        select(command_table).where(
+                            command_table.command_code == code
+                            if enabled()
+                            else (command_table.role == "ECS_COMMAND")
+                            & (command_table.command_code == code)
                         )
                     )
-                    assert hits[key] == (await read_history_body(session, (row).request_record_id))
+                    assert hits[key] == (
+                        row.request_wire
+                        if enabled()
+                        else await read_history_body(session, row.request_record_id)
+                    )
                     assert row.delivery_status == "DONE" and row.status == "WAITING_RESULT"
 
 
@@ -629,6 +656,10 @@ async def test_formal_route_provider_uses_automatic_channel_without_debug_defaul
         ("DEVICE_B", "http://127.0.0.1:9000"),
     ):
         ecs.routes.origin = origin
+        from app.integrations.runtime_authority import enabled
+        from app.models import EcsCommand
+
+        command_table = EcsCommand if enabled() else IntegrationExchange
         async with ecs.factory.begin() as session:
             command = await service.create(
                 session,
@@ -639,18 +670,16 @@ async def test_formal_route_provider_uses_automatic_channel_without_debug_defaul
                 command=EcsMove(qty=1),
             )
             row = await session.scalar(
-                select(IntegrationExchange).where(
-                    IntegrationExchange.role == "ECS_COMMAND",
-                    IntegrationExchange.command_code == command.command_code,
+                select(command_table).where(
+                    command_table.command_code == command.command_code
+                    if enabled()
+                    else (command_table.role == "ECS_COMMAND")
+                    & (command_table.command_code == command.command_code)
                 )
             )
             assert row.route["origin"] == origin and row.device_code == device
     async with ecs.factory() as session:
-        commands = (
-            await session.scalars(
-                select(IntegrationExchange).where(IntegrationExchange.role == "ECS_COMMAND")
-            )
-        ).all()
+        commands = (await session.scalars(select(command_table))).all()
         messages = (await session.scalars(select(ReliableMessage))).all()
         assert len(commands) == len(messages) == 2
         assert len({row.target for row in commands}) == 1
@@ -710,10 +739,16 @@ async def test_isolated_sender_rejects_unowned_origin_before_tcp(ecs, monkeypatc
             await asyncio.gather(*list(sender.inflight))
         assert connections == []
         async with ecs.factory() as session:
+            from app.integrations.runtime_authority import enabled
+            from app.models import EcsCommand
+
+            command_table = EcsCommand if enabled() else IntegrationExchange
             row = await session.scalar(
-                select(IntegrationExchange).where(
-                    IntegrationExchange.role == "ECS_COMMAND",
-                    IntegrationExchange.command_code == view.command_code,
+                select(command_table).where(
+                    command_table.command_code == view.command_code
+                    if enabled()
+                    else (command_table.role == "ECS_COMMAND")
+                    & (command_table.command_code == view.command_code)
                 )
             )
             assert row.route["origin"] == destination and row.delivery_status == "PENDING"

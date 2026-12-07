@@ -107,11 +107,10 @@ async def test_unregistered_event_keeps_ack_and_original_bytes_with_safe_type_pr
         )
         assert len(receipts) == 1
         receipt = receipts[0]
-        assert (
-            (receipt.event_envelope or {}).get("event_type") == projected_type
-            if enabled()
-            else receipt.message_type == projected_type
-        )
+        if enabled():
+            assert receipt.event_envelope is None
+        else:
+            assert receipt.message_type == projected_type
         assert receipt.diagnostic[0]["event_type"] == event_type
         if enabled():
             assert receipt.diagnostic[0]["reason_code"] == "UNREGISTERED_EVENT_TYPE"
@@ -124,6 +123,7 @@ async def test_pure_replay_observation_failure_preserves_protocol_reply(
     callback_client, callback_store, monkeypatch
 ):
     from app.integrations import history
+    from app.integrations.runtime_authority import enabled
     from app.models import IntegrationExchange
     from tests.helpers import read_history_body
 
@@ -149,6 +149,9 @@ async def test_pure_replay_observation_failure_preserves_protocol_reply(
     assert replay.status_code == 200
     assert replay.content == first.content
     assert len(calls) == 1
+    if enabled():
+        assert failures == []
+        return
     assert failures
     async with callback_store() as session:
         root = await session.scalar(

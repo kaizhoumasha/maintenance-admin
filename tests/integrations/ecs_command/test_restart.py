@@ -82,9 +82,11 @@ async def restart(ecs, request):
     if historical_window is not None and not xray:
         # A pre-upgrade formal snapshot fixture; no old dev policy is sent.
         async with ecs.factory.begin() as session:
-            row = await session.scalar(
-                select(IntegrationExchange).where(IntegrationExchange.role == "ECS_COMMAND")
-            )
+            from app.integrations.runtime_authority import enabled
+            from app.models import EcsCommand
+
+            command_table = EcsCommand if enabled() else IntegrationExchange
+            row = await session.scalar(select(command_table))
             row.route = {**row.route, "retry_window": historical_window}
             row.expires_at = row.created_at + timedelta(seconds=historical_window)
             message = await session.scalar(select(ReliableMessage))
@@ -146,13 +148,17 @@ async def retry_after_expiry(sender):
 
 async def state(ecs):
     async with ecs.factory() as session:
-        command = await session.scalar(
-            select(IntegrationExchange).where(IntegrationExchange.role == "ECS_COMMAND")
-        )
+        from app.integrations.runtime_authority import enabled
+        from app.models import EcsCommand
+
+        command_table = EcsCommand if enabled() else IntegrationExchange
+        command = await session.scalar(select(command_table))
         message = await session.scalar(
             select(ReliableMessage).where(ReliableMessage.target == "ecs")
         )
-        attempts = await ecs_attempt_evidence(session, command.command_code)
+        attempts = (
+            await ecs_attempt_evidence(session, command.command_code) if not enabled() else []
+        )
         evidence = [(a.lease_id, a.outcome, a.response_raw) for a in attempts]
         frozen = {
             name: getattr(command, name)
@@ -160,12 +166,16 @@ async def state(ecs):
                 "command_code",
                 "call_key",
                 "route",
-                "request_record_id",
+                "request_record_id" if not enabled() else "request_wire",
                 "delivery_snapshot",
                 "expires_at",
             )
         }
-        frozen["request_raw"] = await read_history_body(session, command.request_record_id)
+        frozen["request_raw"] = (
+            command.request_wire
+            if enabled()
+            else await read_history_body(session, command.request_record_id)
+        )
         return {
             "frozen": frozen,
             "status": message.status,

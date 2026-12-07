@@ -246,14 +246,22 @@ async def test_selected_business_example_keeps_generic_debug_snapshot_and_identi
     )
     assert conflict.status_code == 409
     async with app.state.audit_session_factory() as session:
+        from app.integrations.runtime_authority import enabled
+
         row = await session.scalar(
-            select(IntegrationExchange).where(
-                IntegrationExchange.role == "ECS_COMMAND", IntegrationExchange.command_code == code
+            select(EcsCommand if enabled() else IntegrationExchange).where(
+                EcsCommand.command_code == code
+                if enabled()
+                else (IntegrationExchange.role == "ECS_COMMAND")
+                & (IntegrationExchange.command_code == code)
             )
         )
-        assert json.loads(await read_history_body(session, row.request_record_id))["params"] == {
-            "barcode": "RAW-001"
-        }
+        raw = (
+            row.request_wire
+            if enabled()
+            else await read_history_body(session, row.request_record_id)
+        )
+        assert json.loads(raw)["params"] == {"barcode": "RAW-001"}
         assert row.route["version"] == "3"
         assert (row.route["annex_id"], row.route["annex_version"]) == ("ecs.dev.protocol", "1")
         assert row.route["retry_window"] == 300
@@ -351,11 +359,18 @@ async def test_requests_select_dynamic_origins_without_device_registration(clien
     )
     assert denied.status_code == 200
     async with app.state.audit_session_factory() as session:
+        from app.integrations.runtime_authority import enabled
+
+        command_table = EcsCommand if enabled() else IntegrationExchange
         assert (
             await session.scalar(
                 select(func.count())
-                .select_from(IntegrationExchange)
-                .where(IntegrationExchange.role == "ECS_COMMAND")
+                .select_from(command_table)
+                .where(
+                    command_table.command_code.is_not(None)
+                    if enabled()
+                    else command_table.role == "ECS_COMMAND"
+                )
             )
             == 2
         )
@@ -432,9 +447,14 @@ async def test_missing_protocol_policy_only_blocks_new_registration(
     a = await client.post("/api/v1/dev/ecs/commands", headers=dev_ecs, json=BODY)
     code = a.json()["command_code"]
     async with app.state.audit_session_factory.begin() as session:
+        from app.integrations.runtime_authority import enabled
+
+        command_table = EcsCommand if enabled() else IntegrationExchange
         row = await session.scalar(
-            select(IntegrationExchange).where(
-                IntegrationExchange.role == "ECS_COMMAND", IntegrationExchange.command_code == code
+            select(command_table).where(
+                command_table.command_code == code
+                if enabled()
+                else (command_table.role == "ECS_COMMAND") & (command_table.command_code == code)
             )
         )
         row.route = {**row.route, "version": version}
@@ -478,7 +498,9 @@ async def test_network_registration_requires_permission_and_replay_survives_revo
     result = await client.post("/api/v1/dev/ecs/commands", headers=bearer(user), json=body)
     assert result.status_code == (200 if permitted else 403), result.text
     async with app.state.audit_session_factory.begin() as session:
-        for table in (IntegrationExchange, ReliableMessage):
+        from app.integrations.runtime_authority import enabled
+
+        for table in (EcsCommand if enabled() else IntegrationExchange, ReliableMessage):
             assert await session.scalar(select(func.count()).select_from(table)) == permitted
         if permitted:
             role_id = await session.scalar(select(Role.id).where(Role.name == "r"))
@@ -580,15 +602,22 @@ async def test_debug_accepts_unregistered_actions_with_generic_json(
     )
     assert answer.status_code == 200, answer.text
     async with app.state.audit_session_factory() as session:
+        from app.integrations.runtime_authority import enabled
+
         row = await session.scalar(
-            select(IntegrationExchange).where(
-                IntegrationExchange.role == "ECS_COMMAND",
-                IntegrationExchange.command_code == answer.json()["command_code"],
+            select(EcsCommand if enabled() else IntegrationExchange).where(
+                EcsCommand.command_code == answer.json()["command_code"]
+                if enabled()
+                else (IntegrationExchange.role == "ECS_COMMAND")
+                & (IntegrationExchange.command_code == answer.json()["command_code"])
             )
         )
-        assert (
-            json.loads(await read_history_body(session, row.request_record_id))["params"] == params
+        raw = (
+            row.request_wire
+            if enabled()
+            else await read_history_body(session, row.request_record_id)
         )
+        assert json.loads(raw)["params"] == params
         assert row.route["version"] == "3"
         assert row.route["retry_window"] == 300
 
@@ -637,5 +666,7 @@ async def test_missing_or_malformed_protocol_policy_is_configuration_error(
     assert denied.status_code == 503
     assert "PROTOCOL_RETRY_WINDOW" in denied.json()["message"]
     async with app.state.audit_session_factory() as session:
-        for table in (IntegrationExchange, ReliableMessage):
+        from app.integrations.runtime_authority import enabled
+
+        for table in (EcsCommand if enabled() else IntegrationExchange, ReliableMessage):
             assert await session.scalar(select(func.count()).select_from(table)) == 1

@@ -80,13 +80,16 @@ async def test_debug_preserves_original_data_identity_receipt_and_diagnostics(ev
     assert state.json()["receipt"].get("device_code") == e.body["device_code"]
     assert state.json()["business"] is None
     async with e.factory() as session:
+        from app.integrations.runtime_authority import enabled
+        from app.models import CallbackReceipt
+
+        receipt_table = CallbackReceipt if enabled() else IntegrationExchange
         assert (
             await session.scalar(
                 select(func.count())
-                .select_from(IntegrationExchange)
+                .select_from(receipt_table)
                 .where(
-                    IntegrationExchange.role == "RECEIPT",
-                    IntegrationExchange.receipt_active.is_(True),
+                    receipt_table.active.is_(True) if enabled() else receipt_table.role == "RECEIPT"
                 )
             )
             == 1

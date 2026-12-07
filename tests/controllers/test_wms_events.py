@@ -82,15 +82,20 @@ async def test_unknown_operation_replays_its_original_rejection(
 async def test_wms_receipt_does_not_infer_device_from_payload(
     callback_client, callback_store, envelope
 ):
+    from app.integrations.runtime_authority import enabled
+    from app.models import CallbackReceipt
+
     body = envelope | {"data": {"device_code": "UNTRUSTED-DEVICE"}}
     assert (await callback_client.post(PATH, json=body)).status_code == 422
     async with callback_store() as session:
+        receipt_table = CallbackReceipt if enabled() else IntegrationExchange
         unknown_device = list(
             await session.scalars(
-                select(IntegrationExchange)
+                select(receipt_table)
                 .where(
-                    IntegrationExchange.role == "RECEIPT",
-                    IntegrationExchange.receipt_active.is_(True),
+                    receipt_table.active.is_(True)
+                    if enabled()
+                    else (receipt_table.role == "RECEIPT") & receipt_table.receipt_active.is_(True),
                 )
                 .filter_by(device_code=None)
             )
@@ -169,8 +174,19 @@ async def test_operation_at_length_limit_is_stored_and_replayed(
     ],
 )
 async def test_unassociated_invalid_requests_return_empty_400(callback_client, callback_store, raw):
+    from app.integrations.runtime_authority import enabled
+    from app.models import WmsHttpExchange
+
     response = await callback_client.post(PATH, content=raw)
     assert response.status_code == 400 and response.content == b""
+    if enabled():
+        async with callback_store() as session:
+            exchange = await session.scalar(
+                select(WmsHttpExchange).order_by(WmsHttpExchange.started_at.desc())
+            )
+            assert exchange.request_wire == raw
+            assert exchange.http_status == 400
+        return
     assert await stored(callback_store, IntegrationExchange) == []
     snapshot = (await stored(callback_store, IntegrationRecord))[0]
     assert base64.b64decode(snapshot.body_b64) == raw
@@ -199,6 +215,9 @@ async def test_missing_operation_returns_rejection_without_receipt(
 
 
 async def test_oversize_stream_is_bounded_and_snapshotted(callback_client, callback_store):
+    from app.integrations.runtime_authority import enabled
+    from app.models import WmsHttpExchange
+
     async def chunks():
         yield b"a" * 262144
         yield b"!"
@@ -206,6 +225,16 @@ async def test_oversize_stream_is_bounded_and_snapshotted(callback_client, callb
 
     response = await callback_client.post(PATH, content=chunks())
     assert response.status_code == 413 and response.content == b""
+    if enabled():
+        async with callback_store() as session:
+            exchange = await session.scalar(
+                select(WmsHttpExchange).order_by(WmsHttpExchange.started_at.desc())
+            )
+            assert exchange.request_wire_state == "PREVIEW"
+            assert len(exchange.request_wire) == 262145
+            assert exchange.request_wire.startswith(b"a")
+            assert exchange.http_status == 413
+        return
     assert await stored(callback_store, IntegrationExchange) == []
     snapshot = (await stored(callback_store, IntegrationRecord))[0]
     assert len(snapshot.body_b64.encode("ascii")) <= 65536 and snapshot.truncated
@@ -232,11 +261,18 @@ async def test_concurrent_same_identity_has_one_replayable_receipt(
 async def test_callback_has_no_rate_limit_and_snapshot_budget_does_not_change_ack(
     callback_client, callback_store, envelope, monkeypatch
 ):
+    from app.integrations.runtime_authority import enabled
+    from app.models import WmsHttpExchange
+
     monkeypatch.setattr(snapshots, "SNAPSHOTS_PER_MINUTE", 2)
     monkeypatch.setattr(snapshots, "monotonic", lambda: 100.0)
     responses = [await callback_client.post(PATH, json=envelope) for _ in range(105)]
     assert all(response.status_code == 422 for response in responses)
     assert all(response.json() == responses[0].json() for response in responses)
+    if enabled():
+        async with callback_store() as session:
+            assert len(list(await session.scalars(select(WmsHttpExchange)))) == 105
+        return
     assert len(await stored(callback_store, IntegrationRecord)) == 2
     monkeypatch.setattr(snapshots, "monotonic", lambda: 161.0)
     assert (await callback_client.post(PATH, json=envelope)).status_code == 422
@@ -246,6 +282,8 @@ async def test_callback_has_no_rate_limit_and_snapshot_budget_does_not_change_ac
 async def test_snapshot_storage_failure_does_not_change_committed_ack(
     callback_client, callback_store, envelope, monkeypatch, caplog
 ):
+    from app.integrations.runtime_authority import enabled
+
     calls = 0
 
     def factory():
@@ -261,6 +299,12 @@ async def test_snapshot_storage_failure_does_not_change_committed_ack(
     assert len(await stored(callback_store, IntegrationExchange)) == 1
     assert await stored(callback_store, IntegrationRecord) == []
 
+    if enabled():
+        records = [r for r in caplog.records if "HTTP exchange capture failed" in r.getMessage()]
+        assert records and records[0].component == "http_exchange" and records[0].phase == "capture"
+        assert "snapshot unavailable" not in caplog.text
+        return
+
     records = [r for r in caplog.records if "callback snapshot failed" in r.getMessage()]
     assert records and records[0].component == "callback" and records[0].phase == "snapshot"
     assert "snapshot unavailable" not in caplog.text
@@ -273,6 +317,7 @@ async def test_snapshot_timeout_rolls_back_diagnostics_without_changing_ack(
     from types import SimpleNamespace
 
     from app.integrations import history
+    from app.integrations.runtime_authority import enabled
 
     deadline = asyncio.timeout(None)
     original = history.write_record
@@ -293,6 +338,9 @@ async def test_snapshot_timeout_rolls_back_diagnostics_without_changing_ack(
     assert response.status_code == (400 if invalid_body else 422)
     assert len(await stored(callback_store, IntegrationExchange)) == (0 if invalid_body else 1)
     assert await stored(callback_store, IntegrationRecord) == []
+    if enabled():
+        assert not any("callback snapshot failed" in r.getMessage() for r in caplog.records)
+        return
     failures = [r for r in caplog.records if "callback snapshot failed" in r.getMessage()]
     assert len(failures) == 1 and failures[0].error_type == "TimeoutError"
 
@@ -350,6 +398,8 @@ async def test_unexpected_receiver_error_uses_protocol_503(
     callback_client, callback_store, envelope, monkeypatch, has_identity
 ):
     import app.controllers.wms_events as controller
+    from app.integrations.runtime_authority import enabled
+    from app.models import WmsHttpExchange
 
     async def broken(*args):
         raise RuntimeError("unexpected receiver failure")
@@ -364,6 +414,13 @@ async def test_unexpected_receiver_error_uses_protocol_503(
         assert response.json()["code"] == "UNAVAILABLE" and response.json()["data"] == {}
     else:
         assert response.content == b""
+    if enabled():
+        async with callback_store() as session:
+            exchange = await session.scalar(
+                select(WmsHttpExchange).order_by(WmsHttpExchange.started_at.desc())
+            )
+            assert exchange.http_status == 503
+        return
     assert await stored(callback_store, IntegrationExchange) == []
     assert (await stored(callback_store, IntegrationRecord))[0].outcome == "error"
 
@@ -627,12 +684,18 @@ async def test_input_notification_observes_committed_acceptance_only(
         == {"accept": 202, "reject": 422, "rollback": 503, "publish_failure": 202}[mode]
     )
     async with callback_store() as session:
+        from app.integrations.runtime_authority import enabled
+        from app.models import CallbackReceipt
+
+        receipt_table = CallbackReceipt if enabled() else IntegrationExchange
         receipt = await session.scalar(
-            select(IntegrationExchange)
+            select(receipt_table)
             .where(
-                IntegrationExchange.role == "RECEIPT", IntegrationExchange.receipt_active.is_(True)
+                receipt_table.active.is_(True)
+                if enabled()
+                else (receipt_table.role == "RECEIPT") & receipt_table.receipt_active.is_(True)
             )
-            .where(IntegrationExchange.operation_id == body["operation_id"])
+            .where(receipt_table.operation_id == body["operation_id"])
         )
     assert (receipt is not None) == (mode != "rollback")
     assert len(notices) == (1 if mode in {"accept", "publish_failure"} else 0)

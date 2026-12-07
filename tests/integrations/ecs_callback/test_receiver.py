@@ -41,12 +41,18 @@ async def receive(factory, raw: bytes):
 
 
 async def receipt_count(factory) -> int:
+    from app.integrations.runtime_authority import enabled
+    from app.models import CallbackReceipt
+
+    receipt_table = CallbackReceipt if enabled() else IntegrationExchange
     async with factory() as session:
         return await session.scalar(
             select(func.count())
-            .select_from(IntegrationExchange)
+            .select_from(receipt_table)
             .where(
-                IntegrationExchange.role == "RECEIPT", IntegrationExchange.receipt_active.is_(True)
+                receipt_table.active.is_(True)
+                if enabled()
+                else (receipt_table.role == "RECEIPT") & receipt_table.receipt_active.is_(True)
             )
         )
 
@@ -72,13 +78,19 @@ async def test_receipts_are_searchable_by_original_device_without_truncation(
     assert replay.outcome == "duplicate"
     assert receipt_values(await receipts(callback_store)) == before
     async with callback_store() as session:
+        from app.integrations.runtime_authority import enabled
+        from app.models import CallbackReceipt
+
+        receipt_table = CallbackReceipt if enabled() else IntegrationExchange
         for code in ("D1", long_code):
             matches = list(
                 await session.scalars(
-                    select(IntegrationExchange)
+                    select(receipt_table)
                     .where(
-                        IntegrationExchange.role == "RECEIPT",
-                        IntegrationExchange.receipt_active.is_(True),
+                        receipt_table.active.is_(True)
+                        if enabled()
+                        else (receipt_table.role == "RECEIPT")
+                        & receipt_table.receipt_active.is_(True),
                     )
                     .filter_by(device_code=code)
                 )

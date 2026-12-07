@@ -75,13 +75,18 @@ async def test_shared_event_dispatches_by_role_and_replays_before_binding_lookup
     async with callback_store.begin() as session:
         replay = await receive_ecs_event(session, raw, resolve_binding=forbidden)
         assert replay.outcome == "duplicate"
+        from app.integrations.runtime_authority import enabled
+        from app.models import CallbackReceipt
+
+        receipt_table = CallbackReceipt if enabled() else IntegrationExchange
         assert (
             await session.scalar(
                 select(func.count())
-                .select_from(IntegrationExchange)
+                .select_from(receipt_table)
                 .where(
-                    IntegrationExchange.role == "RECEIPT",
-                    IntegrationExchange.receipt_active.is_(True),
+                    receipt_table.active.is_(True)
+                    if enabled()
+                    else (receipt_table.role == "RECEIPT") & receipt_table.receipt_active.is_(True),
                 )
             )
             == 2

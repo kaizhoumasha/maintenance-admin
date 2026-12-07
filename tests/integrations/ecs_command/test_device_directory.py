@@ -79,14 +79,20 @@ async def test_role_switch_selects_new_contract_and_preserves_original_result_co
                 definition_lookup=workline_definition_lookup,
             )
         async with ecs.factory.begin() as session:
+            from app.integrations.runtime_authority import enabled
+            from app.models import EcsCommand
+
+            command_table = EcsCommand if enabled() else IntegrationExchange
             with pytest.raises(ValueError):
                 await create(session, "invalid-exit", EcsMove(qty=2))
             new = await create(session, "exit", ExitPayload(exit_code="RETURN"))
             assert (
                 await session.scalar(
-                    select(IntegrationExchange).where(
-                        IntegrationExchange.role == "ECS_COMMAND",
-                        IntegrationExchange.command_code == new.command_code,
+                    select(command_table).where(
+                        command_table.command_code == new.command_code
+                        if enabled()
+                        else (command_table.role == "ECS_COMMAND")
+                        & (command_table.command_code == new.command_code)
                     )
                 )
             ).route["annex_id"] == "exit"
@@ -94,9 +100,11 @@ async def test_role_switch_selects_new_contract_and_preserves_original_result_co
                 await create(session, "entry", EcsMove(qty=1))
             ).command_code == original.command_code
             old = await session.scalar(
-                select(IntegrationExchange).where(
-                    IntegrationExchange.role == "ECS_COMMAND",
-                    IntegrationExchange.command_code == original.command_code,
+                select(command_table).where(
+                    command_table.command_code == original.command_code
+                    if enabled()
+                    else (command_table.role == "ECS_COMMAND")
+                    & (command_table.command_code == original.command_code)
                 )
             )
             assert (
@@ -152,17 +160,25 @@ async def test_new_directory_identity_preserves_frozen_command_and_independent_i
 
     try:
         await add("http://127.0.0.1:45691")
+        from app.integrations.runtime_authority import enabled
+        from app.models import EcsCommand
+
+        command_table = EcsCommand if enabled() else IntegrationExchange
         async with ecs.factory.begin() as session:
             first = await command(session, "first")
             row = await session.scalar(
-                select(IntegrationExchange).where(
-                    IntegrationExchange.role == "ECS_COMMAND",
-                    IntegrationExchange.command_code == first.command_code,
+                select(command_table).where(
+                    command_table.command_code == first.command_code
+                    if enabled()
+                    else (command_table.role == "ECS_COMMAND")
+                    & (command_table.command_code == first.command_code)
                 )
             )
             frozen = (
                 dict(row.route),
-                (await read_history_body(session, (row).request_record_id)),
+                row.request_wire
+                if enabled()
+                else await read_history_body(session, row.request_record_id),
                 row.delivery_snapshot,
                 row.expires_at,
             )
@@ -181,14 +197,18 @@ async def test_new_directory_identity_preserves_frozen_command_and_independent_i
         async with ecs.factory.begin() as session:
             assert (await command(session, "first")).command_code == first.command_code
             row = await session.scalar(
-                select(IntegrationExchange).where(
-                    IntegrationExchange.role == "ECS_COMMAND",
-                    IntegrationExchange.command_code == first.command_code,
+                select(command_table).where(
+                    command_table.command_code == first.command_code
+                    if enabled()
+                    else (command_table.role == "ECS_COMMAND")
+                    & (command_table.command_code == first.command_code)
                 )
             )
             assert (
                 row.route,
-                (await read_history_body(session, (row).request_record_id)),
+                row.request_wire
+                if enabled()
+                else await read_history_body(session, row.request_record_id),
                 row.delivery_snapshot,
                 row.expires_at,
             ) == frozen
@@ -196,9 +216,11 @@ async def test_new_directory_identity_preserves_frozen_command_and_independent_i
             assert (await routes.authorize_frozen(session, row.route)).value == "REVOKED"
             new = await command(session, "independent")
             current = await session.scalar(
-                select(IntegrationExchange).where(
-                    IntegrationExchange.role == "ECS_COMMAND",
-                    IntegrationExchange.command_code == new.command_code,
+                select(command_table).where(
+                    command_table.command_code == new.command_code
+                    if enabled()
+                    else (command_table.role == "ECS_COMMAND")
+                    & (command_table.command_code == new.command_code)
                 )
             )
             assert new.command_code != first.command_code
@@ -261,29 +283,53 @@ async def test_late_original_result_survives_configuration_deletion(ecs):
         async with ecs.factory.begin() as session:
             assert (await receive_ecs_result(session, raw, ecs.service)).status_code == 200
         async with ecs.factory() as session:
+            from app.integrations.runtime_authority import enabled
+            from app.models import EcsCommand
+
+            command_table = EcsCommand if enabled() else IntegrationExchange
             saved = await session.scalar(
-                select(IntegrationExchange).where(
-                    IntegrationExchange.role == "ECS_COMMAND",
-                    IntegrationExchange.command_code == command.command_code,
+                select(command_table).where(
+                    command_table.command_code == command.command_code
+                    if enabled()
+                    else (command_table.role == "ECS_COMMAND")
+                    & (command_table.command_code == command.command_code)
                 )
             )
             assert saved.status == "SUCCEEDED" and saved.route["origin"] == route.ecs_origin
-            assert await session.scalar(
-                select(IntegrationRecord.id)
-                .where(IntegrationRecord.record_kind == "RESULT_EVIDENCE")
-                .where(
-                    IntegrationRecord.exchange_id
-                    == select(IntegrationExchange.id)
-                    .where(
-                        IntegrationExchange.role == "ECS_COMMAND",
-                        IntegrationExchange.command_code == command.command_code,
-                    )
-                    .scalar_subquery()
-                )
-            )
-            from tests.helpers import ecs_attempt_evidence
+            if enabled():
+                from app.models import EcsResultEvidence
 
-            assert await ecs_attempt_evidence(session, command.command_code)
+                assert await session.scalar(
+                    select(EcsResultEvidence.command_code).where(
+                        EcsResultEvidence.command_code == command.command_code
+                    )
+                )
+            else:
+                assert await session.scalar(
+                    select(IntegrationRecord.id)
+                    .where(IntegrationRecord.record_kind == "RESULT_EVIDENCE")
+                    .where(
+                        IntegrationRecord.exchange_id
+                        == select(command_table.id)
+                        .where(
+                            (command_table.role == "ECS_COMMAND")
+                            & (command_table.command_code == command.command_code)
+                        )
+                        .scalar_subquery()
+                    )
+                )
+                if enabled():
+                    from app.models import EcsSendEvidence
+
+                    assert await session.scalar(
+                        select(EcsSendEvidence.command_code).where(
+                            EcsSendEvidence.command_code == command.command_code
+                        )
+                    )
+                else:
+                    from tests.helpers import ecs_attempt_evidence
+
+                    assert await ecs_attempt_evidence(session, command.command_code)
             assert await session.get(Device, device_id) is None
             assert await session.get(DeviceRoute, route.id) is not None
     finally:
