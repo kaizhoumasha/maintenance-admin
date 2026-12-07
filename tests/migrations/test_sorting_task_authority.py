@@ -91,7 +91,7 @@ async def test_sorting_task_migration_preserves_original_work_and_references(sta
     ],
     indirect=True,
 )
-async def test_original_prepare_and_receipt_recover_after_cutover(state_migration):
+async def test_original_prepare_and_receipt_recover_after_cutover(state_migration, monkeypatch):
     import json
     from datetime import UTC, datetime
 
@@ -103,6 +103,7 @@ async def test_original_prepare_and_receipt_recover_after_cutover(state_migratio
     from app.businesses.runtime import build_runtime
     from app.businesses.smt_auto.models import AutoTaskRequest
     from app.businesses.smt_manual.models import ManualRequest
+    from app.core.config import get_settings
     from app.core.identifiers import uuid7
     from app.core.strict_json import canonical_digest
     from app.http_client import DeliveryState, HttpResult
@@ -119,6 +120,7 @@ async def test_original_prepare_and_receipt_recover_after_cutover(state_migratio
     from tests.migration_helpers import add_http_runtime_test_schema
 
     store = state_migration
+    monkeypatch.setattr(get_settings(), "INTEGRATION_RUNTIME_AUTHORITY", False)
     await add_http_runtime_test_schema(store.engine)
     factory = async_sessionmaker(store.engine, expire_on_commit=False)
     legacy_shapes = {

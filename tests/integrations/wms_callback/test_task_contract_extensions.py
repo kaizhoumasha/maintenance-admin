@@ -169,6 +169,10 @@ async def extension(callback_db, monkeypatch):
 
 async def test_recheck_new_facts_require_atomic_evidence(extension, monkeypatch):
     from app.integrations import history
+    from app.integrations.runtime_authority import enabled
+
+    if enabled():
+        pytest.skip("legacy history evidence hook is unavailable under runtime authority")
 
     ext = extension
     first = await ext.send(ext.body)

@@ -205,8 +205,11 @@ async def test_legacy_bytes_and_unknown_links_keep_their_limits(legacy):
     [("NOT_RECEIVED", b"reject"), ("NOT_RECEIVED", None), ("UNKNOWN", None)],
 )
 async def test_command_result_and_per_lease_conclusion_survive_copy(
-    legacy, state_migration, conclusion, response_raw
+    legacy, state_migration, conclusion, response_raw, monkeypatch
 ):
+    from app.core.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "INTEGRATION_RUNTIME_AUTHORITY", False)
     from app.integrations.ecs_command.lifecycle import get_attempt_conclusions
     from scripts.backfill_integration_history import (
         SOURCES,
@@ -331,7 +334,10 @@ async def test_other_database_transaction_blocks_attested_final(legacy):
             assert report.writer_status == "RUNNING" and not report.eligible
 
 
-async def test_transport_acceptance_copy_keeps_legacy_source_and_public_basis(legacy):
+async def test_transport_acceptance_copy_keeps_legacy_source_and_public_basis(legacy, monkeypatch):
+    from app.core.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "INTEGRATION_RUNTIME_AUTHORITY", False)
     from dataclasses import asdict
     from types import SimpleNamespace
 
@@ -741,6 +747,9 @@ async def test_backfill_cannot_restore_old_response_after_new_authority(legacy, 
 async def test_cleanup_preserves_uncut_sources_and_only_removes_verified_old_copies(
     legacy, state_migration, monkeypatch
 ):
+    from app.core.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "INTEGRATION_RUNTIME_AUTHORITY", False)
     from datetime import timedelta
 
     from app.businesses.smt_auto import retention as auto_retention

@@ -464,7 +464,7 @@ async def test_contract_refuses_unmigrated_or_inconsistent_evidence(
 
 
 async def test_contract_keeps_numeric_event_reads_and_long_result_replay(
-    state_migration, contract_evidence
+    state_migration, contract_evidence, monkeypatch
 ):
     import json
     from types import SimpleNamespace
@@ -480,6 +480,10 @@ async def test_contract_keeps_numeric_event_reads_and_long_result_replay(
     from app.models import IntegrationExchange
 
     state = state_migration
+    from app.core.config import get_settings
+
+    # The pre-contract fixture uses the legacy callback_receipt schema.
+    monkeypatch.setattr(get_settings(), "INTEGRATION_RUNTIME_AUTHORITY", False)
     factory, code, digest = await prepare_contract(state)
     async with factory.begin() as session:
         root = await session.scalar(
@@ -518,8 +522,10 @@ async def test_contract_keeps_numeric_event_reads_and_long_result_replay(
             raw_body=b"live-input",
         )
         assert new_id > 501
+    monkeypatch.setattr(get_settings(), "INTEGRATION_RUNTIME_AUTHORITY", True)
     result = await contract_migrate(state, contract_evidence)
     assert result.returncode == 0, result.stdout + result.stderr
+    monkeypatch.setattr(get_settings(), "INTEGRATION_RUNTIME_AUTHORITY", False)
     async with factory() as session:
         assert (await find_receipt(session, "live@v1", "live")).id == new_id
         row = await session.scalar(
@@ -592,10 +598,11 @@ async def test_contract_maintenance_fence_covers_new_authoritative_writers(
 
 @pytest.mark.parametrize("headers_only", [False, True])
 async def test_contract_preserves_live_unavailable_response_observation(
-    state_migration, contract_evidence, headers_only
+    state_migration, contract_evidence, headers_only, monkeypatch
 ):
     import asyncio
 
+    from app.core.config import get_settings
     from app.http_client import DeliveryState, FailureKind, HttpResult
     from app.integrations import history
     from app.models import IntegrationRecord, ReliableMessage
@@ -606,6 +613,8 @@ async def test_contract_preserves_live_unavailable_response_observation(
     from app.reliable.testing import ScriptedHttpClient
     from tests.helpers import OpaqueHistoryAdapter
     from tests.migration_helpers import add_http_runtime_test_schema
+
+    monkeypatch.setattr(get_settings(), "INTEGRATION_RUNTIME_AUTHORITY", False)
 
     state = state_migration
     factory, _, _ = await prepare_contract(state)
@@ -656,7 +665,7 @@ async def test_contract_preserves_live_unavailable_response_observation(
 @pytest.mark.parametrize("pending", [False, True])
 @pytest.mark.parametrize("damaged_payload", [False, True])
 async def test_contract_checks_live_transport_adopted_payload(
-    state_migration, contract_evidence, pending, damaged_payload
+    state_migration, contract_evidence, pending, damaged_payload, monkeypatch
 ):
     import json
 
@@ -679,6 +688,9 @@ async def test_contract_checks_live_transport_adopted_payload(
     from tests.migration_helpers import add_http_runtime_test_schema
 
     state = state_migration
+    from app.core.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "INTEGRATION_RUNTIME_AUTHORITY", False)
     factory, _, _ = await prepare_contract(state)
     await add_http_runtime_test_schema(state.engine)
     target = TargetConfig("live-transport", "http://example.test", PROTOCOL)
@@ -764,6 +776,7 @@ async def test_contract_checks_live_transport_adopted_payload(
             )
             fact.effective_payload = {"different": "adopted-fact"}
     result = await contract_migrate(state, contract_evidence)
+    monkeypatch.setattr(get_settings(), "INTEGRATION_RUNTIME_AUTHORITY", True)
     if damaged_payload:
         assert result.returncode != 0
         async with factory() as session:
@@ -790,6 +803,7 @@ async def test_delivered_wms_summary_keeps_original_response_source(state_migrat
     import asyncio
     import json
 
+    from app.core.config import get_settings
     from app.core.identifiers import uuid7
     from app.http_client import DeliveryState, HttpResult
     from app.integrations import history
@@ -810,6 +824,8 @@ async def test_delivered_wms_summary_keeps_original_response_source(state_migrat
     from app.reliable.testing import ScriptedHttpClient
     from app.services.integration_history_service import get_exchange
     from tests.migration_helpers import add_http_runtime_test_schema
+
+    monkeypatch.setattr(get_settings(), "INTEGRATION_RUNTIME_AUTHORITY", False)
 
     state = state_migration
     factory, code, _ = await prepare_contract(state)
@@ -881,13 +897,16 @@ async def test_delivered_wms_summary_keeps_original_response_source(state_migrat
         assert str(sql_source).replace("-", "") == acknowledgement.hex
 
 
-async def test_sql_and_api_share_canonical_body_descriptors(state_migration):
+async def test_sql_and_api_share_canonical_body_descriptors(state_migration, monkeypatch):
     from app.integrations import history
     from app.models import IntegrationExchange, IntegrationRecord
     from app.schemas.integration_history import RecordListParams
     from app.services.integration_history_service import list_records
 
     state = state_migration
+    from app.core.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "INTEGRATION_RUNTIME_AUTHORITY", False)
     factory, _, _ = await prepare_contract(state)
     async with factory.begin() as session:
         root = IntegrationExchange(

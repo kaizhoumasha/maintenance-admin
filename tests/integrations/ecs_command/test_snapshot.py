@@ -331,11 +331,13 @@ async def test_scope_stop_fences_snapshot_and_preserves_original_execution_evide
 ):
     from app.integrations.ecs_command.lifecycle import EcsLifecycle
     from app.integrations.ecs_command.protocol import PROTOCOL
-    from app.models import IntegrationExchange
+    from app.integrations.runtime_authority import enabled
+    from app.models import EcsCommand, IntegrationExchange
     from app.reliable import ScopeRef
     from app.reliable.store import MessageStore
 
     scope = ScopeRef(ecs.owner.domain, "TASK", "original")
+    command_table = EcsCommand if enabled() else IntegrationExchange
     async with ecs.factory.begin() as session:
         command = await ecs.service.create(
             session,
@@ -360,9 +362,11 @@ async def test_scope_stop_fences_snapshot_and_preserves_original_execution_evide
         (stopped,) = await ecs.outbox.stop_scope(session, scope, reason="TASK_COMPLETED")
         assert stopped.dispatch == ("MAY_HAVE_DISPATCHED" if gate_first else "NEVER_DISPATCHED")
         current = await session.scalar(
-            select(IntegrationExchange).where(
-                IntegrationExchange.role == "ECS_COMMAND",
-                IntegrationExchange.command_code == command.command_code,
+            select(command_table).where(
+                command_table.command_code == command.command_code
+                if enabled()
+                else (command_table.role == "ECS_COMMAND")
+                & (command_table.command_code == command.command_code)
             )
         )
         assert current.status == ("DISPATCHING" if gate_first else "QUEUED")
@@ -372,15 +376,28 @@ async def test_scope_stop_fences_snapshot_and_preserves_original_execution_evide
     async with ecs.factory() as session:
         message = await session.get(ReliableMessage, claim.message_id)
         assert message.status == "ABANDONED" and message.next_attempt_at is None
-        from tests.helpers import ecs_attempt_evidence
+        if enabled():
+            from app.models import EcsSendEvidence
 
-        evidence = await ecs_attempt_evidence(session, command.command_code)
+            evidence = list(
+                await session.scalars(
+                    select(EcsSendEvidence).where(
+                        EcsSendEvidence.command_code == command.command_code
+                    )
+                )
+            )
+        else:
+            from tests.helpers import ecs_attempt_evidence
+
+            evidence = await ecs_attempt_evidence(session, command.command_code)
         assert bool(evidence) == gate_first
     assert not await store.claim(1, ecs.targets)
 
 
 async def test_unscoped_snapshot_preserves_native_dispatch_without_scope_evidence(ecs, delivery):
-    from app.models import IntegrationExchange
+    from app.integrations.runtime_authority import enabled
+    from app.models import EcsCommand, IntegrationExchange
+    command_table = EcsCommand if enabled() else IntegrationExchange
 
     delivery.client.results[0] = replace(
         delivery.client.results[0], headers=(("Content-Type", "application/json"),)
@@ -391,15 +408,26 @@ async def test_unscoped_snapshot_preserves_native_dispatch_without_scope_evidenc
         assert message.status == "DONE" and message.terminal_response_record_id is not None
         assert message.scope_owner is None and message.dispatch_started_at is None
         command = await session.scalar(
-            select(IntegrationExchange).where(
-                IntegrationExchange.role == "ECS_COMMAND",
-                IntegrationExchange.command_code == delivery.claim.message.operation_id,
+            select(command_table).where(
+                command_table.command_code == delivery.claim.message.operation_id
+                if enabled()
+                else (command_table.role == "ECS_COMMAND")
+                & (command_table.command_code == delivery.claim.message.operation_id)
             )
         )
         assert command.dispatch_started_at is not None
         from tests.helpers import ecs_attempt_evidence
 
-        assert await ecs_attempt_evidence(session, command.command_code)
+        if enabled():
+            from app.models import EcsSendEvidence
+
+            assert await session.scalar(
+                select(EcsSendEvidence).where(
+                    EcsSendEvidence.command_code == command.command_code
+                )
+            )
+        else:
+            assert await ecs_attempt_evidence(session, command.command_code)
 
 
 async def test_scope_stop_before_snapshot_send_makes_no_http_request(ecs):

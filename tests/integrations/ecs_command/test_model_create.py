@@ -508,19 +508,30 @@ async def test_restart_keeps_original_result_contract_after_current_route_change
 ):
     from app.integrations.ecs_command.lifecycle import EcsLifecycle
     from app.integrations.ecs_command.protocol import PROTOCOL
+    from app.integrations.runtime_authority import enabled
+    from app.models import EcsCommand
     from app.reliable.store import MessageStore
+
+    command_table = EcsCommand if enabled() else IntegrationExchange
 
     async with ecs.factory.begin() as session:
         original = await ecs.service.create(session, **arguments(ecs))
         row = await session.scalar(
-            select(IntegrationExchange).where(
-                IntegrationExchange.role == "ECS_COMMAND",
-                IntegrationExchange.command_code == original.command_code,
+            select(command_table).where(
+                command_table.command_code == original.command_code
+                if enabled()
+                else (command_table.role == "ECS_COMMAND")
+                & (command_table.command_code == original.command_code)
             )
+        )
+        raw = (
+            row.request_wire
+            if enabled()
+            else await read_history_body(session, row.request_record_id)
         )
         frozen = (
             row.input_raw,
-            (await read_history_body(session, (row).request_record_id)),
+            raw,
             row.route,
             row.delivery_snapshot,
             row.expires_at,
@@ -601,14 +612,21 @@ async def test_restart_keeps_original_result_contract_after_current_route_change
         view = await service.get_by_call(session, owner=ecs.owner, call_key="model-call")
         assert view.status == "SUCCEEDED" and view.result["data"] == {"qty": 7}
         row = await session.scalar(
-            select(IntegrationExchange).where(
-                IntegrationExchange.role == "ECS_COMMAND",
-                IntegrationExchange.command_code == original.command_code,
+            select(command_table).where(
+                command_table.command_code == original.command_code
+                if enabled()
+                else (command_table.role == "ECS_COMMAND")
+                & (command_table.command_code == original.command_code)
             )
+        )
+        raw = (
+            row.request_wire
+            if enabled()
+            else await read_history_body(session, row.request_record_id)
         )
         assert (
             row.input_raw,
-            (await read_history_body(session, (row).request_record_id)),
+            raw,
             row.route,
             row.delivery_snapshot,
             row.expires_at,
@@ -768,6 +786,10 @@ async def test_model_creation_preserves_declared_json_output(ecs, declared, kind
 
 async def test_new_authorization_is_enforced_but_original_replay_keeps_identity(ecs, declared):
     from app.integrations.ecs_command import EcsCommands
+    from app.integrations.runtime_authority import enabled
+    from app.models import EcsCommand
+
+    command_table = EcsCommand if enabled() else IntegrationExchange
 
     calls = []
     permitted = True
@@ -798,8 +820,12 @@ async def test_new_authorization_is_enforced_but_original_replay_keeps_identity(
         assert (
             await session.scalar(
                 select(func.count())
-                .select_from(IntegrationExchange)
-                .where(IntegrationExchange.role == "ECS_COMMAND")
+                .select_from(command_table)
+                .where(
+                    command_table.command_code.is_not(None)
+                    if enabled()
+                    else command_table.role == "ECS_COMMAND"
+                )
             )
             == 1
         )

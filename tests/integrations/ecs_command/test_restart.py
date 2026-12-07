@@ -149,17 +149,29 @@ async def retry_after_expiry(sender):
 async def state(ecs):
     async with ecs.factory() as session:
         from app.integrations.runtime_authority import enabled
-        from app.models import EcsCommand
+        from app.models import EcsCommand, EcsSendEvidence
 
         command_table = EcsCommand if enabled() else IntegrationExchange
         command = await session.scalar(select(command_table))
         message = await session.scalar(
             select(ReliableMessage).where(ReliableMessage.target == "ecs")
         )
-        attempts = (
-            await ecs_attempt_evidence(session, command.command_code) if not enabled() else []
-        )
-        evidence = [(a.lease_id, a.outcome, a.response_raw) for a in attempts]
+        if enabled():
+            attempts = list(
+                await session.scalars(
+                    select(EcsSendEvidence).where(
+                        EcsSendEvidence.command_code == command.command_code
+                    )
+                )
+            )
+            evidence = [
+                (a.lease_id, a.outcome, a.response_wire)
+                for a in attempts
+                if a.outcome != "OPEN_ATTEMPT"
+            ]
+        else:
+            attempts = await ecs_attempt_evidence(session, command.command_code)
+            evidence = [(a.lease_id, a.outcome, a.response_raw) for a in attempts]
         frozen = {
             name: getattr(command, name)
             for name in (
