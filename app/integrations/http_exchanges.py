@@ -707,6 +707,7 @@ async def cleanup_exchanges(factory, days, *, now=None, limit=500):
     cutoff = (now or datetime.now(UTC)) - timedelta(days=days)
     attempt = ReliableDeliveryAttempt
     models = (WmsHttpExchange, EcsHttpExchange, TransportHttpExchange)
+    total = 0
     while True:
         async with factory.begin() as session:
             ids = (
@@ -732,6 +733,7 @@ async def cleanup_exchanges(factory, days, *, now=None, limit=500):
                 delete(http_projection_pending).where(http_projection_pending.c.attempt_id.in_(ids))
             )
             await session.execute(delete(attempt).where(attempt.id.in_(ids)))
+            total += len(ids)
         if len(ids) < limit:
             break
     for model in models:
@@ -748,5 +750,7 @@ async def cleanup_exchanges(factory, days, *, now=None, limit=500):
                     .limit(limit)
                 )
                 result = await session.execute(delete(model).where(model.id.in_(batch)))
+            total += result.rowcount or 0
             if result.rowcount < limit:
                 break
+    return total
