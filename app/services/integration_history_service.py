@@ -1166,6 +1166,17 @@ async def list_records(session, exchange_id, params):
             ]
         filter_group = parse_filter(params.filter)
         if filter_group is not None:
+            allowed_fields = {"record_kind", "evidence_class", "direction", "capture_origin"}
+
+            def record_filter_fields(group):
+                for child in group.conditions:
+                    if hasattr(child, "conditions"):
+                        yield from record_filter_fields(child)
+                    else:
+                        yield child.field
+
+            if set(record_filter_fields(filter_group)) - allowed_fields:
+                raise _invalid()
             records = [item for item in records if _runtime_filter_matches(item, filter_group)]
         records.sort(key=lambda item: (_utc(item["recorded_at"]), item["id"]), reverse=True)
         total = len(records)
