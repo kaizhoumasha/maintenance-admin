@@ -9,9 +9,11 @@ import pytest
         "app.integrations.ecs_command.lifecycle",
         "app.integrations.ecs_command.result",
         "app.integrations.ecs_command.results",
+        "app.integrations.ecs_command.dev",
+        "app.services.http_exchange_diagnostics",
     ],
 )
-def test_ecs_runtime_modules_do_not_import_retired_history_models(module_name):
+def test_runtime_modules_do_not_import_retired_history_models(module_name):
     module = importlib.import_module(module_name)
 
     assert not any(
