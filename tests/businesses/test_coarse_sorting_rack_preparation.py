@@ -983,17 +983,24 @@ async def test_original_saved_put_outcome_is_required_when_command_was_removed(r
             assert await flow.dispatch() == 1
             assert await flow.service.advance(first["id"]) == "COMPLETED"
     async with flow.factory.begin() as session:
-        from app.models import ReliableMessage
+        from app.integrations.runtime_authority import enabled
+        from app.models import EcsCommand, ReliableMessage
         from tests.helpers import clear_integration_history
 
+        command_table = EcsCommand if enabled() else IntegrationExchange
         root_id = await session.scalar(
-            select(IntegrationExchange.id).where(
-                IntegrationExchange.role == "ECS_COMMAND",
-                IntegrationExchange.command_code == put["command_code"],
+            select(command_table.id).where(
+                command_table.command_code == put["command_code"],
+                *(() if enabled() else (command_table.role == "ECS_COMMAND",)),
             )
         )
         await session.execute(delete(ReliableMessage).where(ReliableMessage.exchange_id == root_id))
-        await clear_integration_history(session, (root_id,))
+        if enabled():
+            await session.execute(
+                delete(EcsCommand).where(EcsCommand.command_code == put["command_code"])
+            )
+        else:
+            await clear_integration_history(session, (root_id,))
         if proof == "missing":
             await session.execute(
                 flow.actions.update()
