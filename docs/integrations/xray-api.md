@@ -834,12 +834,12 @@ SUCCESS 的 `data` 包含原 `reel_id`、`barcode`、`decision` 和 `mode`。复
 <a id="xray-outlet-conflict"></a>
 #### 2.8.3 出料证据核对
 
-按原设备、reel_id 和 mode 找到本次进机保存的正常出料动作：COUNTED 对应 APPLY_VERIFY_DECISION（OK），BYPASS 对应 APPLY_PKG_DECISION（BYPASS_COUNT）。COUNTED 的 barcode 和 new_barcode 均须与同盘已复核的 CCD 实读新码一致。BYPASS 的 barcode 须与入口一致，省略 new_barcode。
+按原设备、reel_id 和 mode 找到本次进机保存的正常出料动作：COUNTED 对应 APPLY_VERIFY_DECISION（OK），BYPASS 对应 APPLY_PKG_DECISION（BYPASS_COUNT）。COUNTED 的 barcode 和 new_barcode 使用同盘已复核的 CCD 实读新码，BYPASS 使用入口实读码。
 
 | 证据 | 推进 |
 | --- | --- |
 | 可取 Event 有效，原 Result 未到或为一致 SUCCESS | 按到料身份登记一次选位；单独出料 SUCCESS 等待 Event。 |
-| 出料 FAILED 与可取 Event 并存，或码、模式、原命令不符 | 暂停选位、应用已返回选位及新取放，按 3.1 留证待核对。 |
+| 出料 FAILED 与可取 Event 并存，或阶段证据尚未完成关联 | 留存各自证据并等待原结果或事实补齐。 |
 
 此规则适用于 COUNTED 和 BYPASS。消费到料、应用目标及登记取放时均复核本盘证据。
 
@@ -1461,7 +1461,7 @@ SUCCESS 的 `data` 包含 `reel_id`、原排料命令冻结的旧码 `barcode`�
 | 有效 NG_DISCHARGED，或原 NG 命令 SUCCESS | 确认本盘实际排出，仅登记一个 ng_report。两种证据先后到达时补入同一去向记录，不重复报告。 |
 | NG_DISCHARGED 与某条命令 FAILED 并存 | 分别保存实际排出和原命令失败，不能仅因并存判定同一动作矛盾，也不能把 FAILED 改成 SUCCESS。 |
 | 已确认实际排出，原命令结果未知 | 可以报告实际去向，继续保留原命令及资源责任，等待原 Result，不自动结算或换号重做。 |
-| 本盘、旧码、实际阶段等事实矛盾，或同时有正常落位与排出证据 | 留证待核对，暂停新去向报告。已登记或已收妥报告保持原身份和内容。 |
+| 本盘、旧码、实际阶段等事实无法关联，或同时有正常落位与排出证据 | 留证待核对，暂停新去向报告。已登记或已收妥报告保持原身份和内容。 |
 | NG 满、堵塞或尚无实际排出证据 | 保留原责任，不生成成功报告。 |
 
 排出事件先于入口上下文到达时先保存待关联，暂停本盘新物理动作。上下文补齐后按实际排出报告，前序失败和迟到 Result 独立保存，不靠它们推断本次排出的命令来源。实际去向确认后的终态及恢复规则见 3.1。
