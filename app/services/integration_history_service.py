@@ -189,14 +189,18 @@ def _runtime_filter_matches(row, group):
 
     def condition_matches(condition):
         value = row.get(condition.field)
+        if condition.field in {"created_at", "recorded_at"} and value is not None:
+            value = _utc(value)
         expected = condition.value
         if condition.op == "eq":
             return value == expected
         if condition.op == "in":
             return value in expected
         if condition.op == "ilike":
-            pattern = expected.replace("%", "")
-            return pattern.lower() in str(value or "").lower()
+            import re
+
+            pattern = re.escape(expected).replace(r"%", ".*").replace(r"_", ".")
+            return re.fullmatch(pattern, str(value or ""), flags=re.IGNORECASE) is not None
         if condition.op == "ge":
             return value is not None and value >= expected
         if condition.op == "le":
@@ -224,9 +228,43 @@ def _runtime_filter_matches(row, group):
 
 async def _runtime_page(session, params, rows):
     from_at, until_at = params.from_at, params.until_at
+    explicit = from_at is not None or until_at is not None
+    if explicit and (from_at is None or until_at is None):
+        raise _invalid()
+    if explicit and not timedelta(0) < until_at - from_at <= timedelta(days=90):
+        raise _invalid()
+    if not explicit and params.start != 1:
+        raise _invalid()
     if from_at is None and until_at is None:
-        until_at = datetime.now(UTC)
+        until_at = utc_now()
         from_at = until_at - timedelta(days=90)
+    filter_group = parse_filter(params.filter)
+    allowed_fields = {
+        "peer_system",
+        "direction",
+        "operation",
+        "device_code",
+        "owner_domain",
+        "identity_kind",
+        "identity_value",
+        "role",
+        "protocol",
+        "coverage",
+        "created_at",
+        "recorded_at",
+    }
+    if filter_group is not None:
+
+        def fields(group):
+            for child in group.conditions:
+                if hasattr(child, "conditions"):
+                    yield from fields(child)
+                else:
+                    yield child.field
+
+        unsupported = set(fields(filter_group)) - allowed_fields
+        if unsupported:
+            raise _invalid()
     rows = [
         row
         for row in rows
@@ -243,7 +281,7 @@ async def _runtime_page(session, params, rows):
                 "identity_value",
             )
         )
-        and _runtime_filter_matches(row, parse_filter(params.filter))
+        and _runtime_filter_matches(row, filter_group)
     ]
     rows.sort(key=lambda row: (_utc(row["created_at"]), row["id"]), reverse=True)
     total = len(rows)
@@ -283,6 +321,7 @@ async def _runtime_reference_rows(session, params):
                     operation_id=receipt.operation_id,
                     created_at=receipt.created_at,
                     device_code=receipt.device_code,
+                    owner_domain=receipt.owner_domain,
                     status_code=receipt.status_code,
                     application_ref=receipt.application_ref,
                 )
@@ -300,6 +339,22 @@ async def _runtime_reference_rows(session, params):
                     owner_domain=(message.business_key or "").removeprefix("business:") or None,
                     delivery_status=message.status,
                 )
+        elif hold.subject_kind == "TRANSPORT_TASK":
+            task = await session.scalar(
+                select(TransportTask).where(TransportTask.transport_task_id == hold.subject_id)
+            )
+            if task is not None:
+                rows[task.submission_exchange_id] = _runtime_row(
+                    identity=task.submission_exchange_id,
+                    role="OUTGOING",
+                    protocol="wms-transport",
+                    operation="transport.task.submit@v1",
+                    operation_id=task.operation_id,
+                    created_at=task.created_at,
+                    owner_domain=task.owner_domain,
+                    device_code=task.station_id,
+                    delivery_status="UNKNOWN",
+                )
     command_codes.update(
         message.operation_id for message in source_messages if message.operation == "ecs.command"
     )
@@ -315,6 +370,7 @@ async def _runtime_reference_rows(session, params):
             operation_id=command.command_code,
             created_at=command.created_at,
             owner_domain=command.owner_domain,
+            device_code=command.device_code,
             command_code=command.command_code,
             task_type=command.task_type,
             delivery_status=command.delivery_status,
@@ -343,34 +399,85 @@ async def _runtime_reference_rows(session, params):
 
 
 async def _runtime_row_by_id(session, exchange_id):
-    receipt = await session.get(CallbackReceipt, exchange_id)
+    receipt = (
+        (
+            await session.execute(
+                select(
+                    CallbackReceipt.id,
+                    CallbackReceipt.operation,
+                    CallbackReceipt.operation_id,
+                    CallbackReceipt.protocol,
+                    CallbackReceipt.created_at,
+                    CallbackReceipt.device_code,
+                    CallbackReceipt.owner_domain,
+                    CallbackReceipt.status_code,
+                    CallbackReceipt.application_ref,
+                ).where(CallbackReceipt.id == exchange_id)
+            )
+        )
+        .mappings()
+        .one_or_none()
+    )
     if receipt is not None:
         return _runtime_row(
-            identity=receipt.id,
+            identity=receipt["id"],
             role="RECEIPT",
-            protocol=receipt.protocol,
-            operation=receipt.operation,
-            operation_id=receipt.operation_id,
-            created_at=receipt.created_at,
-            device_code=receipt.device_code,
-            status_code=receipt.status_code,
-            application_ref=receipt.application_ref,
+            protocol=receipt["protocol"],
+            operation=receipt["operation"],
+            operation_id=receipt["operation_id"],
+            created_at=receipt["created_at"],
+            device_code=receipt["device_code"],
+            owner_domain=receipt["owner_domain"],
+            status_code=receipt["status_code"],
+            application_ref=receipt["application_ref"],
         )
-    command = await session.get(EcsCommand, exchange_id)
+    command = (
+        (
+            await session.execute(
+                select(
+                    EcsCommand.id,
+                    EcsCommand.command_code,
+                    EcsCommand.owner_domain,
+                    EcsCommand.task_type,
+                    EcsCommand.created_at,
+                    EcsCommand.delivery_status,
+                    EcsCommand.status,
+                    EcsCommand.applied_result_id,
+                ).where(EcsCommand.id == exchange_id)
+            )
+        )
+        .mappings()
+        .one_or_none()
+    )
     if command is not None:
         return _runtime_row(
-            identity=command.id,
+            identity=command["id"],
             role="ECS_COMMAND",
             protocol="ecs-command",
             operation="ecs.command",
-            operation_id=command.command_code,
-            created_at=command.created_at,
-            owner_domain=command.owner_domain,
-            command_code=command.command_code,
-            task_type=command.task_type,
-            delivery_status=command.delivery_status,
-            status=command.status,
-            applied_result_id=command.applied_result_id,
+            operation_id=command["command_code"],
+            created_at=command["created_at"],
+            owner_domain=command["owner_domain"],
+            command_code=command["command_code"],
+            task_type=command["task_type"],
+            delivery_status=command["delivery_status"],
+            status=command["status"],
+            applied_result_id=command["applied_result_id"],
+        )
+    task = await session.scalar(
+        select(TransportTask).where(TransportTask.submission_exchange_id == exchange_id)
+    )
+    if task is not None:
+        return _runtime_row(
+            identity=task.submission_exchange_id,
+            role="OUTGOING",
+            protocol="wms-transport",
+            operation="transport.task.submit@v1",
+            operation_id=task.operation_id,
+            created_at=task.created_at,
+            owner_domain=task.owner_domain,
+            device_code=task.station_id,
+            delivery_status="UNKNOWN",
         )
     message = await session.scalar(
         select(ReliableMessage).where(ReliableMessage.exchange_id == exchange_id)
@@ -676,10 +783,32 @@ async def get_exchange(session, exchange_id):
         row = await _runtime_row_by_id(session, exchange_id)
         if row is not None:
             (result,) = await _summaries(session, (row,))
+            subject_ids = {str(exchange_id)}
+            if row["role"] == "RECEIPT":
+                receipt_id = await session.scalar(
+                    select(CallbackReceipt.receipt_id).where(CallbackReceipt.id == exchange_id)
+                )
+                if receipt_id is not None:
+                    subject_ids.add(str(receipt_id))
+            elif row["role"] == "ECS_COMMAND":
+                subject_ids.add(str(row["operation_id"]))
+            else:
+                message_id = await session.scalar(
+                    select(ReliableMessage.id).where(ReliableMessage.exchange_id == exchange_id)
+                )
+                if message_id is not None:
+                    subject_ids.add(str(message_id))
+                task_id = await session.scalar(
+                    select(TransportTask.transport_task_id).where(
+                        TransportTask.submission_exchange_id == exchange_id
+                    )
+                )
+                if task_id is not None:
+                    subject_ids.add(task_id)
             holds = list(
                 await session.scalars(
                     select(RuntimeRetentionHold).where(
-                        RuntimeRetentionHold.subject_id == str(exchange_id)
+                        RuntimeRetentionHold.subject_id.in_(subject_ids)
                     )
                 )
             )
@@ -756,10 +885,84 @@ async def get_exchange(session, exchange_id):
 
 
 async def list_records(session, exchange_id, params):
-    if enabled() and await _runtime_row_by_id(session, exchange_id) is not None:
+    runtime_row = await _runtime_row_by_id(session, exchange_id) if enabled() else None
+    if runtime_row is not None:
+        records = []
+        message = await session.scalar(
+            select(ReliableMessage).where(ReliableMessage.exchange_id == exchange_id)
+        )
+        if message is not None:
+            records.append(
+                {
+                    "id": message.request_record_id,
+                    "exchange_id": exchange_id,
+                    "record_kind": "REQUEST_REGISTERED",
+                    "evidence_class": "CORE",
+                    "attempt_id": None,
+                    "parent_record_id": None,
+                    "occurred_at": message.created_at,
+                    "recorded_at": message.created_at,
+                    "capture_origin": "LIVE",
+                    "http_status": None,
+                    "network_state": None,
+                    "protocol_verdict": None,
+                    "protocol_code": None,
+                    "business_result": None,
+                    "application_state": None,
+                    "late": None,
+                    "outcome_revision": None,
+                    "body_record_id": None,
+                    "body_state": "UNAVAILABLE",
+                    "body_sha256": message.frozen_request_sha256,
+                    "stored_bytes": len(message.frozen_request_wire or b""),
+                    "source_kind": None,
+                    "source_key": None,
+                    "source_version": None,
+                    "response_record_id": None,
+                    "metadata": None,
+                    "side": "request",
+                }
+            )
+        receipt = await session.scalar(
+            select(CallbackReceipt).where(CallbackReceipt.id == exchange_id)
+        )
+        if receipt is not None:
+            records.append(
+                {
+                    "id": receipt.id,
+                    "exchange_id": exchange_id,
+                    "record_kind": "RESPONSE_PREPARED",
+                    "evidence_class": "CORE",
+                    "attempt_id": receipt.reply_attempt_id,
+                    "parent_record_id": None,
+                    "occurred_at": receipt.created_at,
+                    "recorded_at": receipt.created_at,
+                    "capture_origin": "LIVE",
+                    "http_status": receipt.status_code,
+                    "network_state": None,
+                    "protocol_verdict": None,
+                    "protocol_code": None,
+                    "business_result": None,
+                    "application_state": None,
+                    "late": None,
+                    "outcome_revision": None,
+                    "body_record_id": None,
+                    "body_state": "FULL" if receipt.reply_wire is not None else "UNAVAILABLE",
+                    "body_sha256": receipt.reply_sha256,
+                    "stored_bytes": len(receipt.reply_wire or b""),
+                    "source_kind": None,
+                    "source_key": None,
+                    "source_version": None,
+                    "response_record_id": None,
+                    "metadata": None,
+                    "side": "response",
+                }
+            )
+        records.sort(key=lambda item: (_utc(item["recorded_at"]), item["id"]), reverse=True)
+        records = records[params.offset : params.offset + params.window_size]
         return {
-            "items": [],
-            "total": 0,
+            "items": records,
+            "total": len(records),
             "start": params.start,
             "end": params.end,
             "from_at": params.from_at,
