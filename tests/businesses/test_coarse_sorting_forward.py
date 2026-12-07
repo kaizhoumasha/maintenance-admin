@@ -312,7 +312,8 @@ async def test_coarse_result_settles_without_ack(coarse_forward):
 async def test_missing_original_outcome_never_registers_replacement(coarse_forward, stage):
     from sqlalchemy import delete, select
 
-    from app.models import IntegrationExchange, ReliableMessage
+    from app.integrations.runtime_authority import enabled
+    from app.models import EcsCommand, IntegrationExchange, ReliableMessage
 
     flow = coarse_forward
     if stage == "command":
@@ -320,16 +321,22 @@ async def test_missing_original_outcome_never_registers_replacement(coarse_forwa
 
         row = await flow.prepare_command()
         async with flow.factory.begin() as session:
+            command_table = EcsCommand if enabled() else IntegrationExchange
             root_id = await session.scalar(
-                select(IntegrationExchange.id).where(
-                    IntegrationExchange.role == "ECS_COMMAND",
-                    IntegrationExchange.command_code == row["command_code"],
+                select(command_table.id).where(
+                    command_table.command_code == row["command_code"],
+                    *(() if enabled() else (command_table.role == "ECS_COMMAND",)),
                 )
             )
             await session.execute(
                 delete(ReliableMessage).where(ReliableMessage.exchange_id == root_id)
             )
-            await clear_integration_history(session, (root_id,))
+            if enabled():
+                await session.execute(
+                    delete(EcsCommand).where(EcsCommand.command_code == row["command_code"])
+                )
+            else:
+                await clear_integration_history(session, (root_id,))
     else:
         assert (await flow.post(flow.event())).status_code == 200
         await flow.service.advance((await flow.rows())[0]["id"])
