@@ -8,21 +8,13 @@ from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.strict_json import canonical_digest, json_object
-from app.integrations import history
-from app.integrations.runtime_authority import enabled
 from app.integrations.wms_envelope import (
     outgoing_message,
     response_projection,
     response_row,
     stored_response,
 )
-from app.models import (
-    IntegrationExchange,
-    IntegrationRecord,
-    IntegrationReference,
-    ReliableMessage,
-    TransportTask,
-)
+from app.models import ReliableMessage, TransportTask
 
 from .adapter import TransportSubmitAdapter, is_ctu03_storage_rejection
 from .callback.payloads import RackPositionRef, Resulted
@@ -139,32 +131,15 @@ async def read_rows(
     columns.update({n: message.c[n] for n in ("dispatch_started_at", "scope_owner")})
     if check_conflicts:
         columns["delivery_snapshot"] = message.c.delivery_snapshot
-    fields = {
-        "submission_acceptance",
-        "pending_result_source_unknown",
-        "pending_result_receipt_id",
-        "applied_result_receipt_id",
-        "applied_trigger_receipt_id",
-    }
-    if enabled():
-        fields = {"submission_acceptance"}
+    fields = {"submission_acceptance"}
     task_columns = [c for c in task.c if c.name not in fields]
     task_columns.append(task.c.submission_acceptance.is_not(None).label("has_acceptance"))
     if check_conflicts:
         task_columns.append(task.c.submission_acceptance)
-    acceptance_columns = {}
     task_from = task
-    if check_conflicts and not enabled():
-        for name, reference in (
-            ("acceptance_request", task.c.acceptance_request_record_id),
-            ("acceptance_response", task.c.acceptance_response_record_id),
-        ):
-            task_from, body_columns = history.body_projection(task_from, reference, name=name)
-            acceptance_columns.update(body_columns)
     query = (
         select(
             *[c.label("task_" + c.name) for c in task_columns],
-            *acceptance_columns.values(),
             *[c.label("submit_" + n) for n, c in columns.items()],
         )
         .select_from(
@@ -188,7 +163,6 @@ async def read_rows(
         key = row["task_transport_task_id"]
         if key not in grouped:
             task_row = {c.name: row["task_" + c.name] for c in task_columns}
-            task_row.update({n: row[n] for n in acceptance_columns})
             grouped[key] = (task_row, [])
         if row["submit_id"] is not None:
             grouped[key][1].append(response_row({n: row["submit_" + n] for n in columns}))
@@ -592,29 +566,6 @@ async def latest_rack_arrival_cycle(
     """Read the original receipt order of an applied rack arrival, including closed cycles."""
     task = TransportTask.__table__
     receipt_id = task.c.applied_result_receipt_id
-    if not enabled():
-        receipt_id = (
-            select(func.min(IntegrationExchange.receipt_id))
-            .select_from(IntegrationRecord)
-            .join(
-                IntegrationReference, IntegrationReference.source_record_id == IntegrationRecord.id
-            )
-            .join(
-                IntegrationExchange,
-                IntegrationExchange.id == IntegrationReference.related_exchange_id,
-            )
-            .where(
-                IntegrationRecord.exchange_id == task.c.submission_exchange_id,
-                IntegrationRecord.record_kind == "RESULT_APPLIED",
-                IntegrationRecord.outcome_revision == task.c.applied_outcome_revision,
-                IntegrationReference.relation_role == "RESULT_SOURCE",
-                IntegrationExchange.role == "RECEIPT",
-                IntegrationExchange.operation == "transport.task.resulted@v1",
-            )
-            .having(func.count(IntegrationExchange.receipt_id) == 1)
-            .correlate(task)
-            .scalar_subquery()
-        )
     late_receipt = task.c.position_observation["arrival_receipt_id"].as_integer()
     position_order = func.coalesce(late_receipt, receipt_id)
     newer = (

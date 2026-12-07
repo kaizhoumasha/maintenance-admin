@@ -125,7 +125,7 @@ rg -n "IntegrationExchange|IntegrationRecord|IntegrationReference|runtime_author
 
 Classify every match as runtime, migration-only, test-only, or documentation-only. Runtime matches must be removed or replaced before proceeding.
 
-- [ ] **Step 2: Add regression assertions against legacy imports**
+- [x] **Step 2: Add regression assertions against legacy imports**
 
 Add a test that imports the production runtime modules and asserts they do not import or select the three retired models. Test behavior through public service or HTTP entry points.
 
@@ -168,19 +168,19 @@ git commit -m "refactor: remove legacy integration history runtime paths"
 **Interfaces:**
 - Produces: migration history that upgrades directly to new authority and refuses legacy downgrade or reconstruction.
 
-- [ ] **Step 1: Add tests proving old backfill is unavailable**
+- [x] **Step 1: Add tests proving old backfill is unavailable**
 
 The old backfill entry point must return a clear retirement error or be removed from the executable surface. Tests must assert no old rows are recreated.
 
-- [ ] **Step 2: Remove old compatibility branches**
+- [x] **Step 2: Remove old compatibility branches**
 
 Delete legacy schema readers, old evidence reconstruction, and tests whose only purpose is to preserve old-table reads. Keep tests for new runtime evidence, cleanup protection, and failure atomicity.
 
-- [ ] **Step 3: Make downgrade behavior explicit**
+- [x] **Step 3: Make downgrade behavior explicit**
 
 A downgrade that would recreate or depend on deleted history must fail with a stable command error. Do not add a reverse migration that invents old rows.
 
-- [ ] **Step 4: Run migration tests**
+- [x] **Step 4: Run migration tests**
 
 Run:
 
@@ -191,7 +191,7 @@ uv run alembic check
 
 Expected result is no migration drift and no test that requires old history rows.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add migrations scripts tests/migrations tests/scripts
@@ -212,11 +212,11 @@ git commit -m "chore: retire legacy history backfill paths"
 - Consumes: retirement evidence contract from Task 1.
 - Produces: one Alembic migration that verifies empty old tables and drops them with `RESTRICT`.
 
-- [ ] **Step 1: Write migration precondition tests**
+- [x] **Step 1: Write migration precondition tests**
 
 Cover non-empty table refusal, foreign-key dependency refusal, missing retirement marker refusal, and successful empty-table drop.
 
-- [ ] **Step 2: Implement the migration**
+- [x] **Step 2: Implement the migration**
 
 Inside one transaction:
 
@@ -228,11 +228,11 @@ Inside one transaction:
 
 Do not use `CASCADE`, do not delete rows implicitly, and do not recreate the tables in downgrade.
 
-- [ ] **Step 3: Test PostgreSQL and SQLite separately**
+- [x] **Step 3: Test PostgreSQL and SQLite separately**
 
 Run the migration contract on PostgreSQL when `TEST_DATABASE_URL` is configured. Run SQLite-compatible unit checks for the command and precondition logic. PostgreSQL is authoritative for dependency and `RESTRICT` behavior.
 
-- [ ] **Step 4: Commit**
+- [x] **Step 4: Commit**
 
 ```bash
 git add migrations tests/migrations
@@ -252,23 +252,23 @@ git add migrations tests/migrations
 **Interfaces:**
 - Produces: startup that always assembles new runtime authority and rejects obsolete configuration.
 
-- [ ] **Step 1: Add configuration tests**
+- [x] **Step 1: Add configuration tests**
 
 Assert the obsolete flag is ignored only if absent from configuration, and explicitly set legacy values fail startup with a clear configuration error during the transition release. After deletion migration lands, remove the setting completely.
 
-- [ ] **Step 2: Remove branching from assembly**
+- [x] **Step 2: Remove branching from assembly**
 
 Delete flag reads and legacy runtime injection. Keep one `records` or evidence port implementation for the new authority.
 
-- [ ] **Step 3: Update deployment configuration**
+- [x] **Step 3: Update deployment configuration**
 
 Remove the obsolete variable from `.env.example`, Compose interpolation, release checks, and startup documentation. Do not silently map `false` to a legacy mode.
 
-- [ ] **Step 4: Run startup and configuration tests**
+- [x] **Step 4: Run startup and configuration tests**
 
 Run the configuration, app startup, readiness, and runtime assembly tests. Expected result is a single new-authority path.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add app compose*.yml .env.example docs tests
@@ -287,19 +287,19 @@ git add app compose*.yml .env.example docs tests
 **Interfaces:**
 - Produces: an operator command that cleans old rows before the application upgrade and emits machine-readable evidence.
 
-- [ ] **Step 1: Add cleanup tests**
+- [x] **Step 1: Add cleanup tests**
 
 Cover idempotent empty cleanup, refusal when writers are active, refusal when rows are non-zero, backup checksum recording, and no partial deletion when one table check fails.
 
-- [ ] **Step 2: Implement cleanup transaction**
+- [x] **Step 2: Implement cleanup transaction**
 
 The command must lock the three tables, verify the database is in the approved maintenance window, delete their rows in dependency order, verify all counts are zero, insert the retirement marker, and commit once. Failure rolls back the whole cleanup.
 
-- [ ] **Step 3: Run the command in an isolated clone**
+- [x] **Step 3: Run the command in an isolated clone**
 
 Restore a production-like backup into a separate Compose project. Execute dry-run and apply modes. Verify all three tables are empty, new runtime tables are unchanged, and the evidence JSON is complete.
 
-- [ ] **Step 4: Commit**
+- [x] **Step 4: Commit**
 
 ```bash
 git add scripts tests/scripts docs

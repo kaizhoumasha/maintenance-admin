@@ -411,14 +411,11 @@ async def test_rack_move_cancellation_applies_to_the_original_rotation(
 
 
 @pytest.mark.parametrize("template", ["CTU01", "CTU02"])
-@pytest.mark.parametrize("runtime_authority", [True])
 async def test_late_arrival_preserves_the_original_ctu_cancellation(
-    callback_client, callback_store, monkeypatch, template, runtime_authority
+    callback_client, callback_store, template
 ):
-    from app.core.config import get_settings
     from app.integrations.wms_transport.results import latest_rack_arrival_cycle
 
-    monkeypatch.setattr(get_settings(), "INTEGRATION_RUNTIME_AUTHORITY", runtime_authority)
     point = RackPosition("TEST-WORK")
     frozen = (
         move_rack_data("R1", RackPosition("STORAGE"), point, "90", template)

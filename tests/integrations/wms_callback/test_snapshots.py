@@ -1,8 +1,10 @@
 from datetime import UTC, datetime
 
+from sqlalchemy import select
+
 from app.integrations.wms_callback import snapshots
 from app.integrations.wms_callback.receiver import CallbackResponse
-from tests.helpers import read_diagnostic_snapshots
+from app.models import WmsHttpExchange
 
 
 def test_each_source_has_its_own_quota(callback_store, monkeypatch):
@@ -31,5 +33,10 @@ async def test_record_snapshot_stores_source(callback_store):
             **({"source": source} if source else {}),
         )
     async with callback_store() as session:
-        rows = await read_diagnostic_snapshots(session)
-    assert [row.source for row in rows] == ["ecs", None]
+        rows = list(
+            await session.scalars(
+                select(WmsHttpExchange).order_by(WmsHttpExchange.started_at, WmsHttpExchange.id)
+            )
+        )
+    assert [row.trace_id for row in rows] == ["req-0", "req-1"]
+    assert all(row.interaction_kind == "CALLBACK" for row in rows)
