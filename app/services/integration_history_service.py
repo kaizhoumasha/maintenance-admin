@@ -1177,6 +1177,16 @@ async def list_records(session, exchange_id, params):
 
             if set(record_filter_fields(filter_group)) - allowed_fields:
                 raise _invalid()
+
+            def record_filter_ops(group):
+                for child in group.conditions:
+                    if hasattr(child, "conditions"):
+                        yield from record_filter_ops(child)
+                    else:
+                        if child.op not in {"eq", "in"}:
+                            raise _invalid()
+
+            tuple(record_filter_ops(filter_group))
             records = [item for item in records if _runtime_filter_matches(item, filter_group)]
         records.sort(key=lambda item: (_utc(item["recorded_at"]), item["id"]), reverse=True)
         total = len(records)
