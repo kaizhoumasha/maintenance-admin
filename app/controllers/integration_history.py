@@ -12,6 +12,7 @@ from app.core.errors import AppError, ErrorCode
 from app.core.request_context import get_trace_id
 from app.core.routing import new_router
 from app.database import SCHEMA
+from app.integrations.runtime_authority import enabled
 from app.models import User
 from app.schemas.integration_history import (
     ExchangeDetail,
@@ -46,7 +47,11 @@ async def _reader(request):
 
 
 def _history_reader(session):
-    return http_exchange_history if session.get_bind().dialect.name == "postgresql" else history
+    return (
+        http_exchange_history
+        if session.get_bind().dialect.name == "postgresql" and enabled()
+        else history
+    )
 
 
 @router.get(
@@ -110,7 +115,7 @@ async def get_body(
 ):
     exchange_id = side = peer = None
     async with _reader(request) as session:
-        if session.get_bind().dialect.name == "postgresql":
+        if session.get_bind().dialect.name == "postgresql" and enabled():
             exchange_id, peer, side = await http_exchange_history.locate_body(session, record_id)
             body, state, digest, size = await _body(session, peer, exchange_id, side, "wire")
         else:

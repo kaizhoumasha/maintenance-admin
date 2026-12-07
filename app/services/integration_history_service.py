@@ -277,7 +277,6 @@ async def _runtime_page(session, params, rows):
         "protocol",
         "coverage",
         "created_at",
-        "recorded_at",
     }
     if filter_group is not None:
 
@@ -291,6 +290,15 @@ async def _runtime_page(session, params, rows):
         unsupported = set(fields(filter_group)) - allowed_fields
         if unsupported:
             raise _invalid()
+
+        def operators(group):
+            for child in group.conditions:
+                if hasattr(child, "conditions"):
+                    yield from operators(child)
+                elif child.op not in {"eq", "in"}:
+                    raise _invalid()
+
+        tuple(operators(filter_group))
     rows = [
         row
         for row in rows
