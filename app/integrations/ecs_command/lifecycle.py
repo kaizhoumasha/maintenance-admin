@@ -8,15 +8,7 @@ from uuid import UUID
 from sqlalchemy import select
 
 from app.http_client import DeliveryState
-from app.integrations.history import RecordDraft, read_bodies, write_record
-from app.integrations.runtime_authority import enabled
-from app.models import (
-    EcsCommand,
-    EcsSendEvidence,
-    IntegrationExchange,
-    IntegrationRecord,
-    ReliableMessage,
-)
+from app.models import EcsCommand, EcsSendEvidence, ReliableMessage
 from app.reliable.lifecycle import (
     EvidencePersistenceError,
     MissingDeliveryContext,
@@ -37,41 +29,25 @@ from .routing import RouteAuthorization
 async def get_attempt_conclusions(
     session, *, exchange_id: UUID, require_open: bool = False
 ) -> dict[str, str | None]:
-    if enabled():
-        with session.no_autoflush:
-            rows = await session.execute(
-                select(
-                    EcsSendEvidence.lease_id,
-                    EcsSendEvidence.attempt_revision,
-                    EcsSendEvidence.outcome,
-                )
-                .join(EcsCommand, EcsCommand.command_code == EcsSendEvidence.command_code)
-                .where(EcsCommand.id == exchange_id)
+    with session.no_autoflush:
+        rows = await session.execute(
+            select(
+                EcsSendEvidence.lease_id,
+                EcsSendEvidence.attempt_revision,
+                EcsSendEvidence.outcome,
             )
-        rows = [
-            (
-                lease,
-                "SEND_ATTEMPT_OPENED" if revision == 0 else "ECS_ATTEMPT_CONCLUSION",
-                revision,
-                outcome,
-            )
-            for lease, revision, outcome in rows
-        ]
-    else:
-        with session.no_autoflush:
-            rows = await session.execute(
-                select(
-                    IntegrationRecord.attempt_id,
-                    IntegrationRecord.record_kind,
-                    IntegrationRecord.attempt_revision,
-                    IntegrationRecord.ecs_attempt_outcome,
-                ).where(
-                    IntegrationRecord.exchange_id == exchange_id,
-                    IntegrationRecord.record_kind.in_(
-                        ("SEND_ATTEMPT_OPENED", "ECS_ATTEMPT_CONCLUSION")
-                    ),
-                )
-            )
+            .join(EcsCommand, EcsCommand.command_code == EcsSendEvidence.command_code)
+            .where(EcsCommand.id == exchange_id)
+        )
+    rows = [
+        (
+            lease,
+            "SEND_ATTEMPT_OPENED" if revision == 0 else "ECS_ATTEMPT_CONCLUSION",
+            revision,
+            outcome,
+        )
+        for lease, revision, outcome in rows
+    ]
     opened, conclusions = set(), {}
     for attempt, kind, revision, outcome in rows:
         if kind == "SEND_ATTEMPT_OPENED":
@@ -91,13 +67,8 @@ async def get_attempt_conclusions(
 
 
 async def original_request_wire(session, command):
-    if isinstance(command, EcsCommand):
-        wire = command.request_wire
-    else:
-        bodies = await read_bodies(session, record_ids=(command.request_record_id,))
-        stored = bodies.get(command.request_record_id)
-        wire = stored.raw_body if stored is not None else None
-    return wire if wire is not None and sha256(wire).hexdigest() == command.request_sha256 else None
+    wire = command.request_wire
+    return wire if sha256(wire).hexdigest() == command.request_sha256 else None
 
 
 class EcsLifecycle:
@@ -107,10 +78,9 @@ class EcsLifecycle:
         self.authorize_dispatch = authorize_dispatch
 
     async def lock_context(self, session, identity, *, nowait=False):
-        model = EcsCommand if enabled() else IntegrationExchange
         command = await session.scalar(
-            select(model)
-            .where(model.command_code == identity)
+            select(EcsCommand)
+            .where(EcsCommand.command_code == identity)
             .with_for_update(nowait=nowait)
             .execution_options(populate_existing=True)
         )
@@ -139,12 +109,11 @@ class EcsLifecycle:
             if self.authorize_dispatch is not None:
                 async with evidence_transaction(factory) as session:
                     await transaction_limits(session)
-                    model = EcsCommand if enabled() else IntegrationExchange
                     # Result may arrive before ACK and needs the command and lease rows itself.
                     command = await session.scalar(
-                        select(model).where(
-                            model.command_code == claim.message.operation_id,
-                            model.id == claim.message.exchange_id,
+                        select(EcsCommand).where(
+                            EcsCommand.command_code == claim.message.operation_id,
+                            EcsCommand.id == claim.message.exchange_id,
                         )
                     )
                     if command is None:
@@ -203,10 +172,9 @@ class EcsLifecycle:
         )
 
     async def check_dispatch(self, factory, claim, clock):
-        model = EcsCommand if enabled() else IntegrationExchange
         async with evidence_transaction(factory) as session:
             command = await session.scalar(
-                select(model).where(model.command_code == claim.message.operation_id)
+                select(EcsCommand).where(EcsCommand.command_code == claim.message.operation_id)
             )
             if command is None:
                 message = await session.get(ReliableMessage, claim.message_id)
@@ -258,10 +226,6 @@ class EcsLifecycle:
             return command.hold_reason or "PRE_GATE_VALIDATION"
         if (
             command.id != claim.message.exchange_id
-            or (
-                isinstance(command, IntegrationExchange)
-                and command.request_record_id != claim.message.request_record_id
-            )
             or command.delivery_snapshot != asdict(claim.message.delivery_snapshot)
             or await original_request_wire(session, command) != claim.message.request_raw
         ):
@@ -272,16 +236,7 @@ class EcsLifecycle:
         return None
 
     async def record(self, session, command, claim, outcome, *, late=False):
-        if isinstance(command, EcsCommand):
-            evidence = await session.get(EcsSendEvidence, (command.command_code, claim.lease_id, 0))
-        else:
-            evidence = await session.scalar(
-                select(IntegrationRecord).where(
-                    IntegrationRecord.exchange_id == command.id,
-                    IntegrationRecord.record_kind == "SEND_ATTEMPT_OPENED",
-                    IntegrationRecord.attempt_id == claim.lease_id,
-                )
-            )
+        evidence = await session.get(EcsSendEvidence, (command.command_code, claim.lease_id, 0))
         if evidence is None:
             # A pre-gate failure has no possible-dispatch evidence.
             return
@@ -301,76 +256,37 @@ class EcsLifecycle:
             kind = "NOT_RECEIVED"
         else:
             kind = "UNKNOWN"
-        if isinstance(command, EcsCommand):
-            last = await session.scalar(
-                select(EcsSendEvidence)
-                .where(
-                    EcsSendEvidence.command_code == command.command_code,
-                    EcsSendEvidence.lease_id == claim.lease_id,
-                )
-                .order_by(EcsSendEvidence.attempt_revision.desc())
-                .limit(1)
-            )
-            response = result.body if result else None
-            if (
-                last.attempt_revision == 0
-                or last.outcome != kind
-                or last.observation_id != outcome.observation_record_id
-                or last.late != late
-            ):
-                session.add(
-                    EcsSendEvidence(
-                        command_code=command.command_code,
-                        lease_id=claim.lease_id,
-                        attempt_revision=last.attempt_revision + 1,
-                        outcome=kind,
-                        observation_id=outcome.observation_record_id,
-                        occurred_at=datetime.now(UTC),
-                        http_status=result.status_code if result else None,
-                        response_wire=response,
-                        late=late,
-                    )
-                )
-            if kind == "ACK":
-                command.ack_record_id = outcome.observation_record_id
-                command.ack_wire = response
-            if late and command.applied_result_id and kind in ("REJECTED", "NOT_RECEIVED"):
-                command.needs_reconciliation = True
-            return
         last = await session.scalar(
-            select(IntegrationRecord)
+            select(EcsSendEvidence)
             .where(
-                IntegrationRecord.exchange_id == command.id,
-                IntegrationRecord.record_kind == "ECS_ATTEMPT_CONCLUSION",
-                IntegrationRecord.attempt_id == claim.lease_id,
+                EcsSendEvidence.command_code == command.command_code,
+                EcsSendEvidence.lease_id == claim.lease_id,
             )
-            .order_by(IntegrationRecord.attempt_revision.desc())
+            .order_by(EcsSendEvidence.attempt_revision.desc())
             .limit(1)
         )
+        response = result.body if result else None
         if last is None or (
-            last.ecs_attempt_outcome != kind
-            or last.parent_record_id != outcome.observation_record_id
+            last.outcome != kind
+            or last.observation_id != outcome.observation_record_id
             or last.late != late
         ):
-            revision = 1 if last is None else last.attempt_revision + 1
-            await write_record(
-                session,
-                draft=RecordDraft(
-                    exchange_id=command.id,
-                    record_kind="ECS_ATTEMPT_CONCLUSION",
-                    event_key=f"ECS:{claim.lease_id}:{revision}",
-                    attempt_id=claim.lease_id,
-                    attempt_revision=revision,
-                    ecs_attempt_outcome=kind,
-                    direction="INTERNAL",
-                    parent_record_id=outcome.observation_record_id,
+            session.add(
+                EcsSendEvidence(
+                    command_code=command.command_code,
+                    lease_id=claim.lease_id,
+                    attempt_revision=last.attempt_revision + 1,
+                    outcome=kind,
+                    observation_id=outcome.observation_record_id,
                     occurred_at=datetime.now(UTC),
                     http_status=result.status_code if result else None,
+                    response_wire=response,
                     late=late,
-                ),
+                )
             )
         if kind == "ACK":
             command.ack_record_id = outcome.observation_record_id
+            command.ack_wire = response
         if late and command.applied_result_id and kind in ("REJECTED", "NOT_RECEIVED"):
             command.needs_reconciliation = True
 
