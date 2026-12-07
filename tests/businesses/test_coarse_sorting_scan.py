@@ -204,32 +204,49 @@ async def test_scan_survives_public_receipt_cleanup_and_service_rebuild(coarse_s
     assert (await scan.post(body)).status_code == 200
     original = (await scan.rows())[0]
     async with scan.factory.begin() as session:
+        from app.integrations.runtime_authority import enabled
+        from app.models import CallbackReceipt
+
         await session.execute(
             update(scan.table).values(pending=False, wait_reason="RETAINED_NEXT_STAGE_STATE")
         )
-        await session.execute(
-            update(IntegrationExchange)
-            .where(
-                IntegrationExchange.role == "RECEIPT", IntegrationExchange.receipt_active.is_(True)
+        if enabled():
+            await session.execute(
+                update(CallbackReceipt).where(CallbackReceipt.active.is_(True)).values(active=False)
             )
-            .values(receipt_active=False)
-            .where(IntegrationExchange.receipt_id == original["receipt_id"])
-        )
+        else:
+            await session.execute(
+                update(IntegrationExchange)
+                .where(
+                    IntegrationExchange.role == "RECEIPT",
+                    IntegrationExchange.receipt_active.is_(True),
+                )
+                .values(receipt_active=False)
+                .where(IntegrationExchange.receipt_id == original["receipt_id"])
+            )
     retained = (await scan.rows())[0]
     scan.install()
     replay = {**body, "unrelated_top_level": "ignored", "is_debug": True}
     assert (await scan.post(replay)).status_code == 200
     assert await scan.rows() == [retained]
     async with scan.factory() as session:
-        assert (
-            await session.scalar(
-                select(IntegrationExchange.receipt_id).where(
-                    IntegrationExchange.role == "RECEIPT",
-                    IntegrationExchange.receipt_active.is_(True),
+        if enabled():
+            assert (
+                await session.scalar(
+                    select(CallbackReceipt.receipt_id).where(CallbackReceipt.active.is_(True))
                 )
+                is not None
             )
-            is not None
-        )
+        else:
+            assert (
+                await session.scalar(
+                    select(IntegrationExchange.receipt_id).where(
+                        IntegrationExchange.role == "RECEIPT",
+                        IntegrationExchange.receipt_active.is_(True),
+                    )
+                )
+                is not None
+            )
 
 
 async def test_same_barcode_on_two_lines_has_separate_acceptance(coarse_scan):
