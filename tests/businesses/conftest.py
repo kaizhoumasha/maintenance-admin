@@ -480,13 +480,20 @@ async def coarse_scan(callback_store, monkeypatch):
     async def outbound_counts():
         from sqlalchemy import func
 
+        from app.integrations.runtime_authority import enabled
+        from app.models import EcsCommand
+
         async with callback_store() as session:
             return (
                 await session.scalar(select(func.count()).select_from(ReliableMessage)),
                 await session.scalar(
                     select(func.count())
-                    .select_from(IntegrationExchange)
-                    .where(IntegrationExchange.role == "ECS_COMMAND")
+                    .select_from(EcsCommand if enabled() else IntegrationExchange)
+                    .where(
+                        EcsCommand.command_code.is_not(None)
+                        if enabled()
+                        else IntegrationExchange.role == "ECS_COMMAND"
+                    )
                 ),
             )
 
