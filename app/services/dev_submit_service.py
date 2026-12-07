@@ -6,8 +6,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.dev_scenarios import DevOutcome, DevRequest, DevScenario
 from app.core.errors import AppError, ErrorCode
-from app.integrations.history import read_bodies
-from app.integrations.runtime_authority import enabled
 from app.models import ReliableMessage
 from app.schemas.dev_console import DevMessageOut
 
@@ -78,38 +76,8 @@ async def messages_where(
     messages = (await session.scalars(query)).all()
     if not messages:
         raise AppError(ErrorCode.NOT_FOUND, not_found)
-    if enabled():
-        return [
-            message_out(m, m.frozen_request_wire, m.terminal_response_wire, m.last_response_wire)
-            for m in messages
-        ]
-    bodies = await read_bodies(
-        session,
-        record_ids=tuple(
-            {
-                identity
-                for m in messages
-                for identity in (
-                    m.request_record_id,
-                    m.terminal_response_record_id,
-                    m.last_response_record_id,
-                )
-                if identity is not None
-            }
-        ),
-    )
-
-    def wire(identity):
-        body = bodies.get(identity)
-        return body.raw_body if body is not None else None
-
     return [
-        message_out(
-            m,
-            wire(m.request_record_id),
-            wire(m.terminal_response_record_id),
-            wire(m.last_response_record_id),
-        )
+        message_out(m, m.frozen_request_wire, m.terminal_response_wire, m.last_response_wire)
         for m in messages
     ]
 
