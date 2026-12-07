@@ -8,16 +8,9 @@ from app.core.database import session_factory
 from app.core.identifiers import uuid7
 from app.core.ratelimit import RateLimit
 from app.core.request_body import read_body_capped
-from app.core.request_context import get_trace_id
 from app.diagnostics import log_exception
 from app.integrations.ecs_command.result import receive_ecs_result, reply
 from app.integrations.http_exchanges import capture_callback
-from app.integrations.runtime_authority import enabled
-from app.integrations.wms_callback.snapshots import (
-    SNAPSHOT_PREVIEW_BYTES,
-    allow_snapshot,
-    record_snapshot,
-)
 
 logger = logging.getLogger(__name__)
 router = APIRouter(tags=["ECS callbacks"], dependencies=[Depends(RateLimit(None))])
@@ -109,18 +102,6 @@ async def result_callback(request: Request, background_tasks: BackgroundTasks):
         result=result,
         commit_unknown=commit_pending and result.status_code == 503 and transaction_failed,
     )
-    if not enabled() and allow_snapshot("ecs_result"):
-        background_tasks.add_task(
-            record_snapshot,
-            factory,
-            preview=raw[:SNAPSHOT_PREVIEW_BYTES],
-            truncated=len(raw) > SNAPSHOT_PREVIEW_BYTES,
-            response=result,
-            request_id=get_trace_id() or "",
-            received_at=received_at,
-            source="ecs_result",
-            body_available=body_available,
-        )
     return Response(
         result.prepared_body,
         status_code=result.status_code,

@@ -77,6 +77,13 @@ ln -sfn "releases/$(basename "$PWD")" /srv/enterprise-backend/current
 
 ### 旧三表删除窗口
 
+本项目采用破坏性退役策略。升级前在停写维护窗口清理
+`integration_reference`、`integration_record`、`integration_exchange` 的全部数据。
+清理完成后不再提供旧历史查询、回放、归档读取或降级恢复能力。升级后的运行时只读取新权威表。
+
+清理必须先完成异机备份并记录摘要。清理命令在同一事务内锁定旧表、核对所有写入者已经排空、删除三表数据并确认计数为零。
+清理失败时回滚，不允许只清理其中一张表。清理完成后才能执行删除准入检查。
+
 旧表写入围栏及查询迁移须已完成。验收证据 JSON 包含 `isolated_acceptance`、`integration_acceptance`、`running_version`、`backup` 的实际记录编号。将 `api`、`sender`、`worker`、`beat`、`background`、`one_off`、`manual`、`database_transactions` 逐项核对为 `DRAINED`，将 `cleanup`、`backfill`、`scripts` 逐项核对为 `RETIRED`。未确认项会阻止删除。
 
 在独立删除窗口，用当前固定发布镜像挂载已核实的证据文件。预检在保存点内试行同一组 `RESTRICT` 检查并回滚。数据库依赖可自动阻止删除，字符串 SQL、人工脚本和外部调用由操作者核对留证。预检通过后，实际删除命令再次检查准入并在同一事务删表和留证。
