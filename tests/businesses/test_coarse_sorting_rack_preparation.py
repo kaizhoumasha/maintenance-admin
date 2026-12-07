@@ -376,18 +376,27 @@ async def test_new_preparation_rechecks_placed_put_while_report_is_pending(rack,
         assert conflict.status_code == 409
         assert conflict.json()["message"] == "IDEMPOTENCY_CONFLICT"
     elif proof == "contradictory-saved":
+        from app.integrations.runtime_authority import enabled
+        from app.models import EcsCommand
+
         async with flow.factory.begin() as session:
+            command_table = EcsCommand if enabled() else IntegrationExchange
             root_id = await session.scalar(
-                select(IntegrationExchange.id).where(
-                    IntegrationExchange.role == "ECS_COMMAND",
-                    IntegrationExchange.command_code == put["command_code"],
+                select(command_table.id).where(
+                    command_table.command_code == put["command_code"],
+                    *(() if enabled() else (command_table.role == "ECS_COMMAND",)),
                 )
             )
             assert root_id is not None
             await session.execute(
                 delete(ReliableMessage).where(ReliableMessage.exchange_id == root_id)
             )
-            await clear_integration_history(session, (root_id,))
+            if enabled():
+                await session.execute(
+                    delete(EcsCommand).where(EcsCommand.command_code == put["command_code"])
+                )
+            else:
+                await clear_integration_history(session, (root_id,))
             saved = original_put["evidence_history"][-1]
             data = {
                 **saved["data"],
