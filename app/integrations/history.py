@@ -745,7 +745,11 @@ async def link_source(
                 await _save_retention_hold(
                     session, source.kind, str(source.identity), reference_kind, namespace, value
                 )
-                return getattr(subject, "exchange_id", None) or getattr(subject, "id", None)
+                return (
+                    getattr(subject, "exchange_id", None)
+                    or getattr(subject, "submission_exchange_id", None)
+                    or getattr(subject, "id", None)
+                )
         return None
     exchange_id, _ = await _source_fact(session, source, owner_domain)
     if exchange_id is None:
