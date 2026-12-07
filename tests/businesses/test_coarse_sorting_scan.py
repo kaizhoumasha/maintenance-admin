@@ -140,12 +140,23 @@ async def test_business_configuration_rejection_is_diagnostic_only(coarse_scan, 
     assert response.status_code == 200
     assert await scan.rows() == []
     async with scan.factory() as session:
-        receipt = await session.scalar(
-            select(IntegrationExchange).where(
-                IntegrationExchange.role == "RECEIPT", IntegrationExchange.receipt_active.is_(True)
+        from app.integrations.runtime_authority import enabled
+
+        if enabled():
+            from app.models import CallbackReceipt
+
+            receipt = await session.scalar(
+                select(CallbackReceipt).where(CallbackReceipt.active.is_(True))
             )
-        )
-        assert receipt.diagnostic == [{"reason_code": reason}]
+            assert receipt.diagnostic == [{"reason_code": reason}]
+        else:
+            receipt = await session.scalar(
+                select(IntegrationExchange).where(
+                    IntegrationExchange.role == "RECEIPT",
+                    IntegrationExchange.receipt_active.is_(True),
+                )
+            )
+            assert receipt.diagnostic == [{"reason_code": reason}]
 
 
 async def test_extra_data_is_ignored_by_payload_but_retained_in_event_identity(coarse_scan):
