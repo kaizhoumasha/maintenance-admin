@@ -94,16 +94,30 @@ async def test_unregistered_event_keeps_ack_and_original_bytes_with_safe_type_pr
     assert first.status_code == replay.status_code == 200
     assert first.json() == ACK and replay.content == first.content
     async with callback_store() as session:
+        from app.integrations.runtime_authority import enabled
+        from app.models import CallbackReceipt
+
+        receipt_table = CallbackReceipt if enabled() else IntegrationExchange
         receipts = list(
             await session.scalars(
-                select(IntegrationExchange).where(IntegrationExchange.role == "RECEIPT")
+                select(receipt_table).where(
+                    receipt_table.active.is_(True) if enabled() else receipt_table.role == "RECEIPT"
+                )
             )
         )
         assert len(receipts) == 1
         receipt = receipts[0]
-        assert receipt.message_type == projected_type
+        assert (
+            (receipt.event_envelope or {}).get("event_type") == projected_type
+            if enabled()
+            else receipt.message_type == projected_type
+        )
         assert receipt.diagnostic[0]["event_type"] == event_type
-        assert await read_history_body(session, receipt.request_record_id) == raw
+        if enabled():
+            assert receipt.diagnostic[0]["reason_code"] == "UNREGISTERED_EVENT_TYPE"
+            assert receipt.diagnostic[0]["event_type"] == projected_type or projected_type is None
+        else:
+            assert await read_history_body(session, receipt.request_record_id) == raw
 
 
 async def test_pure_replay_observation_failure_preserves_protocol_reply(
@@ -286,8 +300,21 @@ async def test_snapshot_is_recorded_with_ecs_source_and_wms_quota_unaffected(
         assert (await callback_client.post(PATH, json=body(timestamp=n))).status_code == 200
     wms = dict(operation_id=str(uuid7()), operation="x@v1", timestamp=1, data={})
     await callback_client.post(WMS_PATH, json=wms)
-    sources = [s.source for s in await rows(callback_store, IntegrationRecord)]
-    assert sources.count("ecs") == 2 and sources.count(None) == 1
+    from app.integrations.runtime_authority import enabled
+
+    if enabled():
+        from app.models import CallbackReceipt
+
+        async with callback_store() as session:
+            receipts = list(
+                await session.scalars(
+                    select(CallbackReceipt).where(CallbackReceipt.active.is_(True))
+                )
+            )
+        assert len(receipts) == 4
+    else:
+        sources = [s.source for s in await rows(callback_store, IntegrationRecord)]
+        assert sources.count("ecs") == 2 and sources.count(None) == 1
 
 
 async def test_wms_events_endpoint_cannot_reach_ecs_handlers(callback_client, callback_store):

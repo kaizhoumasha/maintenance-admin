@@ -121,11 +121,16 @@ def request(kind, code, *, timestamp=1):
 
 async def stored(factory, state):
     async with factory() as session:
+        from app.integrations.runtime_authority import enabled
+        from app.models import CallbackReceipt
+
+        receipt_table = CallbackReceipt if enabled() else IntegrationExchange
         receipts = list(
             await session.scalars(
-                select(IntegrationExchange).where(
-                    IntegrationExchange.role == "RECEIPT",
-                    IntegrationExchange.receipt_active.is_(True),
+                select(receipt_table).where(
+                    receipt_table.active.is_(True)
+                    if enabled()
+                    else receipt_table.receipt_active.is_(True)
                 )
             )
         )
