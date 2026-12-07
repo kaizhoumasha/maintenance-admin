@@ -1,3 +1,4 @@
+import os
 from functools import lru_cache
 
 from pydantic import Field, field_validator, model_validator
@@ -20,9 +21,6 @@ class Settings(BaseSettings):
     AUDIT_RETENTION_DAYS: int = 90
     CALLBACK_SNAPSHOT_RETENTION_DAYS: int = Field(default=7, gt=0)
     INTEGRATION_HISTORY_RETENTION_DAYS: int = Field(default=90, gt=0)
-    # Kept for migration checks and isolated legacy fixtures.
-    INTEGRATION_RUNTIME_AUTHORITY: bool = True
-
     # Transport 任务创建后超过该时长仍无确定终态就输出卡住告警(暂定 2 小时,按现场 SOP 调整)
     TRANSPORT_STUCK_ALERT_MINUTES: int = Field(default=120, gt=0)
 
@@ -59,6 +57,13 @@ class Settings(BaseSettings):
             raise ValueError("JWT_SECRET_KEY 在非 local 环境至少 32 个字符(openssl rand -hex 32)")
         return self
 
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_retired_runtime_authority(cls, values):
+        if isinstance(values, dict) and "INTEGRATION_RUNTIME_AUTHORITY" in values:
+            raise ValueError("INTEGRATION_RUNTIME_AUTHORITY is retired")
+        return values
+
     @property
     def cors_origins(self) -> list[str]:
         return [o.strip() for o in self.CORS_ORIGINS.split(",") if o.strip()]
@@ -70,4 +75,6 @@ class Settings(BaseSettings):
 
 @lru_cache
 def get_settings() -> Settings:
+    if "INTEGRATION_RUNTIME_AUTHORITY" in os.environ:
+        raise ValueError("INTEGRATION_RUNTIME_AUTHORITY is retired")
     return Settings()  # pyright: ignore[reportCallIssue] -- 必填项由环境变量注入

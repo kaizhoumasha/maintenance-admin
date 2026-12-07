@@ -4,8 +4,6 @@ from pathlib import Path
 from alembic.script import ScriptDirectory
 from sqlalchemy import inspect, text
 
-from app.core.config import get_settings
-
 PREVIOUS_QUERY_REVISION = "http_exchange_query_views"
 QUERY_REVISION = "http_exchange_initiator"
 LEGACY_TABLES = ("integration_exchange", "integration_record", "integration_reference")
@@ -23,7 +21,7 @@ def query_revisions() -> tuple[str, ...]:
 
 
 def enabled() -> bool:
-    return get_settings().INTEGRATION_RUNTIME_AUTHORITY
+    return True
 
 
 def check_reconciled(connection, *, use_runtime, query_revision=QUERY_REVISION):
@@ -162,5 +160,5 @@ async def require_reconciled(factory):
         )
         if connection.dialect.name == "sqlite" and not has_ledger:
             return
-        await connection.run_sync(check_reconciled, use_runtime=enabled())
+        await connection.run_sync(check_reconciled, use_runtime=True)
         await connection.run_sync(_require_current_schema)

@@ -35,6 +35,23 @@ def test_cors_origins_parsed_from_comma_list():
     assert _settings(JWT_SECRET_KEY="k", CORS_ORIGINS="").cors_origins == []
 
 
+def test_retired_runtime_authority_setting_is_rejected():
+    with pytest.raises(ValidationError, match="INTEGRATION_RUNTIME_AUTHORITY is retired"):
+        _settings(JWT_SECRET_KEY="k", INTEGRATION_RUNTIME_AUTHORITY="false")
+
+
+def test_retired_runtime_authority_environment_setting_is_rejected(monkeypatch):
+    from app.core.config import get_settings
+
+    monkeypatch.setenv("INTEGRATION_RUNTIME_AUTHORITY", "true")
+    get_settings.cache_clear()
+    try:
+        with pytest.raises(ValueError, match="INTEGRATION_RUNTIME_AUTHORITY is retired"):
+            get_settings()
+    finally:
+        get_settings.cache_clear()
+
+
 def test_app_name_drives_title_celery_and_logger():
     # 子进程里设置 APP_NAME:模块导入时就取名,当前进程已导入过,没法再改
     import json
