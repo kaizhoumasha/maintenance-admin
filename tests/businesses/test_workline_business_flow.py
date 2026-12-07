@@ -46,9 +46,15 @@ async def test_business_mismatch_never_creates_intent(flow, client):
     assert response.status_code == 422, response.text
     assert await flow.rows() == []
     async with flow.factory() as session:
+        from app.integrations.runtime_authority import enabled
+        from app.models import CallbackReceipt
+
+        receipt_table = CallbackReceipt if enabled() else IntegrationExchange
         receipt = await session.scalar(
-            select(IntegrationExchange).where(
-                IntegrationExchange.role == "RECEIPT", IntegrationExchange.receipt_active.is_(True)
+            select(receipt_table).where(
+                receipt_table.active.is_(True)
+                if enabled()
+                else receipt_table.receipt_active.is_(True)
             )
         )
         assert receipt.status_code == 422
