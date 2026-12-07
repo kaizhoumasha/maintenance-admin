@@ -12,7 +12,6 @@ from app.core.errors import AppError, ErrorCode
 from app.core.request_context import get_trace_id
 from app.core.routing import new_router
 from app.database import SCHEMA
-from app.integrations.runtime_authority import enabled
 from app.models import User
 from app.schemas.integration_history import (
     ExchangeDetail,
@@ -26,7 +25,6 @@ from app.schemas.integration_history import (
     RecordSummary,
 )
 from app.services import audit_service, http_exchange_history
-from app.services import integration_history_service as history
 from app.services.http_exchange_diagnostics import EXCHANGES
 
 router = new_router(prefix="/integrations", tags=["integration-history"])
@@ -46,14 +44,6 @@ async def _reader(request):
         yield session
 
 
-def _history_reader(session):
-    return (
-        http_exchange_history
-        if session.get_bind().dialect.name == "postgresql" and enabled()
-        else history
-    )
-
-
 @router.get(
     "/exchanges",
     response_model=HistoryPage[HttpExchangeSummary | ExchangeSummary],
@@ -65,7 +55,7 @@ async def list_exchanges(
     user: Annotated[User, Depends(read_history)],
 ):
     async with _reader(request) as session:
-        return await _history_reader(session).list_exchanges(session, params)
+        return await http_exchange_history.list_exchanges(session, params)
 
 
 @router.get(
@@ -77,7 +67,7 @@ async def get_exchange(
     request: Request, exchange_id: UUID, user: Annotated[User, Depends(read_history)]
 ):
     async with _reader(request) as session:
-        return await _history_reader(session).get_exchange(session, exchange_id)
+        return await http_exchange_history.get_exchange(session, exchange_id)
 
 
 @router.get(
@@ -92,7 +82,7 @@ async def list_records(
     user: Annotated[User, Depends(read_history)],
 ):
     async with _reader(request) as session:
-        return await _history_reader(session).list_records(session, exchange_id, params)
+        return await http_exchange_history.list_records(session, exchange_id, params)
 
 
 @router.get(
@@ -115,17 +105,8 @@ async def get_body(
 ):
     exchange_id = side = peer = None
     async with _reader(request) as session:
-        if session.get_bind().dialect.name == "postgresql" and enabled():
-            exchange_id, peer, side = await http_exchange_history.locate_body(session, record_id)
-            body, state, digest, size = await _body(session, peer, exchange_id, side, "wire")
-        else:
-            stored = await history.get_body(session, record_id)
-            body, state, digest, size = (
-                stored.raw_body,
-                stored.body_state,
-                stored.body_sha256,
-                stored.stored_bytes,
-            )
+        exchange_id, peer, side = await http_exchange_history.locate_body(session, record_id)
+        body, state, digest, size = await _body(session, peer, exchange_id, side, "wire")
     _audit_body(
         request,
         background,

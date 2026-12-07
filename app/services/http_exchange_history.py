@@ -1,5 +1,6 @@
-"""Compatibility queries for one exchange and its request and response sides."""
+"""Queries for the HTTP exchange projection and its request and response sides."""
 
+from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 from sqlalchemy import (
@@ -12,6 +13,7 @@ from sqlalchemy import (
     column,
     exists,
     false,
+    func,
     or_,
     select,
     table,
@@ -22,8 +24,79 @@ from app.database import SCHEMA
 from app.models import RuntimeRetentionHold, TransportTask
 from app.schemas.integration_history import HttpInitiator
 from app.schemas.query import parse_filter
-from app.services import integration_history_service as legacy
 from app.services.filtering import FieldSpec, apply_filter
+
+RECORD_FIELDS = (
+    "id",
+    "exchange_id",
+    "record_kind",
+    "evidence_class",
+    "attempt_id",
+    "parent_record_id",
+    "direction",
+    "occurred_at",
+    "recorded_at",
+    "capture_origin",
+    "http_status",
+    "network_state",
+    "protocol_verdict",
+    "protocol_code",
+    "business_result",
+    "application_state",
+    "late",
+    "outcome_revision",
+    "body_record_id",
+    "source_kind",
+    "source_key",
+    "source_version",
+    "response_record_id",
+)
+
+
+def _utc(value):
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+
+
+def utc_now():
+    return datetime.now(UTC)
+
+
+def _invalid():
+    raise AppError(ErrorCode.INVALID_REQUEST, "历史查询参数无效")
+
+
+async def _page(session, statement, *, params, at, identity, exact):
+    explicit = params.from_at is not None or params.until_at is not None
+    if explicit and (params.from_at is None or params.until_at is None):
+        _invalid()
+    if explicit and not timedelta(0) < params.until_at - params.from_at <= timedelta(days=90):
+        _invalid()
+    default_window = not explicit and not exact
+    if default_window and params.start != 1:
+        _invalid()
+    until = params.until_at if explicit else utc_now()
+    since = params.from_at if explicit else until - timedelta(days=90)
+    if explicit or default_window:
+        statement = statement.where(at >= (params.from_at if explicit else since), at <= until)
+    total = await session.scalar(
+        select(func.count()).select_from(statement.order_by(None).subquery())
+    )
+    rows = list(
+        (
+            await session.execute(
+                statement.order_by(at.desc(), identity.desc())
+                .offset(params.offset)
+                .limit(params.window_size)
+            )
+        ).mappings()
+    )
+    return (
+        rows,
+        total or 0,
+        since if default_window or explicit else None,
+        until if default_window or explicit else None,
+    )
+
 
 SUMMARY = (
     "id",
@@ -80,7 +153,7 @@ SUMMARY_EXTRA = (
     "attempt_state",
 )
 RECORDS = (
-    *(name for name in legacy.RECORD_FIELDS if name != "direction"),
+    *(name for name in RECORD_FIELDS if name != "direction"),
     "initiator",
     "body_state",
     "body_sha256",
@@ -149,7 +222,7 @@ def _summary(row):
     item = {name: row[name] for name in SUMMARY}
     for name in ("created_at", "recorded_at", "late_response_at"):
         if item[name] is not None:
-            item[name] = legacy._utc(item[name])
+            item[name] = _utc(item[name])
     item["delivery"] = {
         "state": row["delivery_state"],
         "uncertain": row["delivery_uncertain"],
@@ -237,7 +310,7 @@ def _reference(kind, namespace, value):
 
 async def list_exchanges(session, params):
     if params.direction is not None:
-        raise legacy._invalid()
+        _invalid()
     h = EXCHANGE.c
     statement = select(EXCHANGE)
     for name in (
@@ -254,7 +327,7 @@ async def list_exchanges(session, params):
     reference = (params.reference_kind, params.reference_namespace, params.reference_value)
     if any(value is not None for value in reference):
         if any(value is None for value in reference):
-            raise legacy._invalid()
+            _invalid()
         statement = statement.where(_reference(*reference))
     fields = {
         name: FieldSpec(h[name], HttpInitiator if name == "initiator" else str, ("eq", "in"))
@@ -270,7 +343,7 @@ async def list_exchanges(session, params):
         )
     }
     statement = apply_filter(statement, parse_filter(params.filter), fields)
-    rows, total, from_at, until_at = await legacy._page(
+    rows, total, from_at, until_at = await _page(
         session,
         statement,
         params=params,
@@ -413,7 +486,7 @@ async def list_records(session, exchange_id, params):
             for name in ("record_kind", "evidence_class", "initiator", "capture_origin")
         },
     )
-    rows, total, from_at, until_at = await legacy._page(
+    rows, total, from_at, until_at = await _page(
         session,
         statement,
         params=params,
@@ -425,8 +498,8 @@ async def list_records(session, exchange_id, params):
     for row in rows:
         item = {name: row[name] for name in RECORDS}
         item.update(
-            recorded_at=legacy._utc(row["recorded_at"]),
-            occurred_at=legacy._utc(row["occurred_at"]),
+            recorded_at=_utc(row["recorded_at"]),
+            occurred_at=_utc(row["occurred_at"]),
             metadata={name: row[name] for name in ("trace_id", "reason_code") if row[name]} or None,
         )
         items.append(item)
