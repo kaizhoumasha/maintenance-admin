@@ -466,7 +466,7 @@ ECS 从同一份已持久化的清点终态生成 Event 和原命令 Result，�
 | --- | --- |
 | 点料 OK，原 Result 未到或为同量 SUCCESS | 按 Event 发起一次 count_decide，0 为有效实测值。Result 单独到达时仅关闭原命令，即使带 qty 也不触发决定。 |
 | 原 Result FAILED 或点料 NG，且无相反证据 | 保存失败，不请求标签决定；技术异常处置见 2.14。 |
-| FAILED 与点料 OK、SUCCESS 与点料 NG，或两份成功 qty 不同 | 本盘待核对，停止新标签决定，暂缓应用已返回决定及新的贴标动作。 |
+| FAILED 与点料 OK、SUCCESS 与点料 NG，或两份成功 qty 不同 | 分别保存原 Result 与点料事实，等待后续关联处理。 |
 
 <a id="xray-count-decision"></a>
 ### 2.4 清点后决定与标签
@@ -670,7 +670,7 @@ WES 按原设备、`reel_id` 和 `scan_stage=VERIFY` 找到本次进机保存的
 | --- | --- |
 | 原贴标关联成立，CCD 有效，原 Result 未到或为 SUCCESS | 按 CCD Event 请求一次 verify_decide。读码 NG 也送业务判定；正常放行仍须合法双码。单独贴标 SUCCESS 等待 CCD。 |
 | 只有贴标 FAILED | 保存失败，不请求复核、不自动补打，实际处置见 2.14。 |
-| 贴标 FAILED 与有效 CCD 同时存在 | CCD 的前提是已完成原贴标，两份证据冲突，暂停新复核及其后继动作，按 3.1 待核对。 |
+| 贴标 FAILED 与有效 CCD 同时存在 | 分别保存贴标 Result 与 CCD 事实，等待后续关联处理。 |
 
 <a id="xray-verify-decision"></a>
 ### 2.7 复核决定及出料
@@ -834,12 +834,12 @@ SUCCESS 的 `data` 包含原 `reel_id`、`barcode`、`decision` 和 `mode`。复
 <a id="xray-outlet-conflict"></a>
 #### 2.8.3 出料证据核对
 
-按原设备、reel_id 和 mode 找到本次进机保存的正常出料动作：COUNTED 对应 APPLY_VERIFY_DECISION（OK），BYPASS 对应 APPLY_PKG_DECISION（BYPASS_COUNT）。COUNTED 的 barcode 和 new_barcode 均须与同盘已复核的 CCD 实读新码一致。BYPASS 的 barcode 须与入口一致，省略 new_barcode。
+按原设备、reel_id 和 mode 找到本次进机保存的正常出料动作：COUNTED 对应 APPLY_VERIFY_DECISION（OK），BYPASS 对应 APPLY_PKG_DECISION（BYPASS_COUNT）。COUNTED 的 barcode 和 new_barcode 使用同盘已复核的 CCD 实读新码，BYPASS 使用入口实读码。
 
 | 证据 | 推进 |
 | --- | --- |
 | 可取 Event 有效，原 Result 未到或为一致 SUCCESS | 按到料身份登记一次选位；单独出料 SUCCESS 等待 Event。 |
-| 出料 FAILED 与可取 Event 并存，或码、模式、原命令不符 | 暂停选位、应用已返回选位及新取放，按 3.1 留证待核对。 |
+| 出料 FAILED 与可取 Event 并存，或阶段证据尚未完成关联 | 留存各自证据并等待原结果或事实补齐。 |
 
 此规则适用于 COUNTED 和 BYPASS。消费到料、应用目标及登记取放时均复核本盘证据。
 
@@ -1461,7 +1461,7 @@ SUCCESS 的 `data` 包含 `reel_id`、原排料命令冻结的旧码 `barcode`�
 | 有效 NG_DISCHARGED，或原 NG 命令 SUCCESS | 确认本盘实际排出，仅登记一个 ng_report。两种证据先后到达时补入同一去向记录，不重复报告。 |
 | NG_DISCHARGED 与某条命令 FAILED 并存 | 分别保存实际排出和原命令失败，不能仅因并存判定同一动作矛盾，也不能把 FAILED 改成 SUCCESS。 |
 | 已确认实际排出，原命令结果未知 | 可以报告实际去向，继续保留原命令及资源责任，等待原 Result，不自动结算或换号重做。 |
-| 本盘、旧码、实际阶段等事实矛盾，或同时有正常落位与排出证据 | 留证待核对，暂停新去向报告。已登记或已收妥报告保持原身份和内容。 |
+| 本盘、旧码、实际阶段等事实无法关联，或同时有正常落位与排出证据 | 留证待核对，暂停新去向报告。已登记或已收妥报告保持原身份和内容。 |
 | NG 满、堵塞或尚无实际排出证据 | 保留原责任，不生成成功报告。 |
 
 排出事件先于入口上下文到达时先保存待关联，暂停本盘新物理动作。上下文补齐后按实际排出报告，前序失败和迟到 Result 独立保存，不靠它们推断本次排出的命令来源。实际去向确认后的终态及恢复规则见 3.1。
@@ -1774,7 +1774,7 @@ ECS 对已接纳命令提供跨重启的接纳及结果恢复保证。同号同�
 | 公共合同 | 六个 Operation、五种 Event、五种 Command 正确注册。WMS 请求省略 ECS 身份。ECS 命令用 `barcode` 和 `source_event_id`，Result 回显原 `reel_id` 和命令冻结的 `barcode`。APPLY SUCCESS 回显原 decision。 |
 | 需清点链路 | 按进机身份及阶段记录关联清点、贴标、CCD 和出口，不按最近命令猜测；实测 0 有效；同码并行使用各自 SPKG，另一盘合法新码及未读出新码均不得放行。清点出料和放料报告均使用已复核的实读新码，WES 在内部保留取放与原选位 Operation 的关联。 |
 | 免清点链路 | 只走入口、BYPASS 出口及后续取放；不生成清点、贴标或 CCD，不构造数量或新码。重复到料只触发一次选位。 |
-| Result／Event 乱序和冲突 | 清点双回调使用同一实测值，覆盖两种顺序及重复。按 2.3.3、2.6.1、2.8.3、2.14.3 核对成功／失败、数量、模式和实际去向冲突。冲突留证，暂停登记新动作，已登记动作保留原责任。 |
+| Result／Event 乱序和冲突 | 清点双回调使用同一实测值，覆盖两种顺序及重复。按 2.3.3、2.6.1、2.8.3、2.14.3 关联成功／失败、数量、模式和实际去向事实。各自证据保留原身份。 |
 | 退料架工作位 | 覆盖补架、换面、换架、仅退架及回库。首盘显式准备或确认空位后只登记一次进场。已知占位、错工作位、配置变化或冲突责任时留证。原架、工作位和面一致后沿原选位授权取放。 |
 | 同点并发 | 多盘共享一次架准备。用隔离 PostgreSQL 验证取放与换面、离场互斥，回滚和 40001 后只登记一次原意图。 |
 | 随机 Mock | 同码独立进料分别抽取，同号重发和进程重启沿用原决定。清点使用实测数量，短码可发标，重启后可继续核对 CCD。两条路径均进入通箱。 |
