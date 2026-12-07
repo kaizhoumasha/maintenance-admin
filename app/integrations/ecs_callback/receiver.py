@@ -11,7 +11,7 @@ from datetime import UTC, datetime
 from functools import partial
 
 from pydantic import ValidationError
-from sqlalchemy import select, update
+from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.clock import unix_ms
@@ -26,7 +26,6 @@ from app.integrations.callback_receipts import (
     receipt_model,
 )
 from app.integrations.http_exchanges import operation_uuid
-from app.integrations.runtime_authority import enabled
 from app.integrations.wms_callback.receiver import CallbackResponse
 from app.transactions import after_commit
 
@@ -292,23 +291,6 @@ async def receive_ecs_event(
                 },
             )
         )
-        if not enabled():
-            from app.integrations.history import write_reference
-
-            receipt_root = await session.scalar(
-                select(receipt_table).where(
-                    active_receipt(receipt_table), receipt_table.receipt_id == receipt_id
-                )
-            )
-            await write_reference(
-                session,
-                exchange_id=receipt_root.id,
-                reference_kind="WORKLINE",
-                namespace="id",
-                value=str(binding.work_line_id),
-                relation_role="EVENT_CONTEXT",
-                created_at=receipt_root.created_at,
-            )
         # 不捕获异常:控制器映射 503,整个事务(含收据)回滚
         await registered.func(ctx, data)
         if ctx._applications:
