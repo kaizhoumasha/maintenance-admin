@@ -184,6 +184,7 @@ def test_runtime_model_import_does_not_load_retired_history_models(tmp_path):
         """
 import sys
 
+import app.tasks.reliable_tasks
 import app.models as models
 
 assert not {"IntegrationExchange", "IntegrationRecord", "IntegrationReference"} & set(
