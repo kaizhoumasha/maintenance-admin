@@ -9,10 +9,18 @@ from sqlalchemy import case, func, or_, select, tuple_
 from app.core.errors import AppError, ErrorCode
 from app.integrations.ecs_callback import EventApplicationRef
 from app.integrations.history import read_bodies
+from app.integrations.runtime_authority import enabled
+from app.models import (
+    CallbackReceipt,
+    EcsCommand,
+    EcsResultEvidence,
+    ReliableMessage,
+    RuntimeRetentionHold,
+    TransportTask,
+)
 from app.models import IntegrationExchange as Exchange
 from app.models import IntegrationRecord as Record
 from app.models import IntegrationReference as Reference
-from app.models import ReliableMessage, TransportTask
 from app.schemas.query import parse_filter
 from app.services.filtering import FieldSpec, apply_filter
 
@@ -145,6 +153,131 @@ async def _page(session, statement, *, params, at, identity, exact):
 
 def _exchange_statement():
     return select(*(getattr(Exchange, name) for name in EXCHANGE_FIELDS))
+
+
+def _runtime_row(*, identity, role, protocol, operation, operation_id, created_at, **values):
+    row = {name: None for name in EXCHANGE_FIELDS}
+    row.update(
+        {
+            "id": identity,
+            "schema_version": 1,
+            "role": role,
+            "peer_system": "ECS" if protocol.startswith("ecs-") else "WMS",
+            "protocol": protocol,
+            "direction": "INBOUND" if role == "RECEIPT" else "OUTBOUND",
+            "interaction_kind": "RECEIPT" if role == "RECEIPT" else "REQUEST",
+            "operation": operation,
+            "operation_id": operation_id,
+            "identity_kind": "OPERATION_ID",
+            "identity_value": operation_id,
+            "created_at": created_at,
+            "recorded_at": created_at,
+            "capture_origin": "LIVE",
+            "coverage": "COMPLETE",
+            "status": "UNKNOWN",
+            "delivery_status": "UNKNOWN",
+            "needs_reconciliation": False,
+            **values,
+        }
+    )
+    return row
+
+
+async def _runtime_reference_rows(session, params):
+    if not enabled():
+        return None
+    reference = (params.reference_kind, params.reference_namespace, params.reference_value)
+    if reference != ("BUSINESS_TASK", "coarse_sorting", params.reference_value):
+        return None
+    holds = list(
+        await session.scalars(
+            select(RuntimeRetentionHold).where(
+                RuntimeRetentionHold.owner_kind == reference[0],
+                RuntimeRetentionHold.owner_domain == reference[1],
+                RuntimeRetentionHold.owner_id == reference[2],
+            )
+        )
+    )
+    if not holds:
+        return None
+    rows = {}
+    source_messages = []
+    for hold in holds:
+        if hold.subject_kind == "RECEIPT":
+            receipt = await session.get(CallbackReceipt, int(hold.subject_id))
+            if receipt is not None and receipt.active:
+                rows[receipt.id] = _runtime_row(
+                    identity=receipt.id,
+                    role="RECEIPT",
+                    protocol=receipt.protocol,
+                    operation=receipt.operation,
+                    operation_id=receipt.operation_id,
+                    created_at=receipt.created_at,
+                    device_code=receipt.device_code,
+                    status_code=receipt.status_code,
+                    application_ref=receipt.application_ref,
+                )
+        elif hold.subject_kind == "WMS_MESSAGE":
+            message = await session.get(ReliableMessage, int(hold.subject_id))
+            if message is not None:
+                source_messages.append(message)
+                rows[message.exchange_id] = _runtime_row(
+                    identity=message.exchange_id,
+                    role="OUTGOING",
+                    protocol=message.protocol or "wms-decisions",
+                    operation=message.operation,
+                    operation_id=message.operation_id,
+                    created_at=message.created_at,
+                    owner_domain=(message.business_key or "").removeprefix("business:") or None,
+                    delivery_status=message.status,
+                )
+    command_codes = {
+        message.operation_id for message in source_messages if message.operation == "ecs.command"
+    }
+    if source_messages:
+        command_codes.update(
+            command.command_code
+            for command in await session.scalars(
+                select(EcsCommand).where(EcsCommand.owner_domain == reference[1])
+            )
+        )
+    commands = list(
+        await session.scalars(select(EcsCommand).where(EcsCommand.command_code.in_(command_codes)))
+    )
+    for command in commands:
+        rows[command.id] = _runtime_row(
+            identity=command.id,
+            role="ECS_COMMAND",
+            protocol="ecs-command",
+            operation="ecs.command",
+            operation_id=command.command_code,
+            created_at=command.created_at,
+            owner_domain=command.owner_domain,
+            command_code=command.command_code,
+            task_type=command.task_type,
+            delivery_status=command.delivery_status,
+            status=command.status,
+            applied_result_id=command.applied_result_id,
+        )
+        evidence = await session.scalar(
+            select(EcsResultEvidence)
+            .where(EcsResultEvidence.command_code == command.command_code)
+            .order_by(EcsResultEvidence.occurred_at.desc())
+        )
+        if evidence and evidence.receipt_id is not None:
+            receipt = await session.get(CallbackReceipt, evidence.receipt_id)
+            if receipt is not None and receipt.active:
+                rows[receipt.id] = _runtime_row(
+                    identity=receipt.id,
+                    role="RECEIPT",
+                    protocol="ecs-result",
+                    operation=receipt.operation,
+                    operation_id=receipt.operation_id,
+                    created_at=receipt.created_at,
+                    status_code=receipt.status_code,
+                    application_ref=receipt.application_ref,
+                )
+    return list(rows.values())
 
 
 async def _summaries(session, rows):
@@ -335,6 +468,16 @@ async def _summaries(session, rows):
 async def list_exchanges(session, params):
     if params.initiator is not None:
         raise _invalid()
+    runtime_rows = await _runtime_reference_rows(session, params)
+    if runtime_rows is not None:
+        return {
+            "items": await _summaries(session, runtime_rows),
+            "total": len(runtime_rows),
+            "start": params.start,
+            "end": params.end,
+            "from_at": None,
+            "until_at": None,
+        }
     statement = _exchange_statement()
     for name in (
         "peer_system",
