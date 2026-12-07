@@ -725,15 +725,27 @@ async def link_source(
     session, *, source, owner_domain, reference_kind, namespace, value, relation_role, at
 ):
     if enabled():
-        if source.kind == "WMS_MESSAGE" and reference_kind.startswith("BUSINESS_"):
-            from app.models import ReliableMessage
+        if reference_kind.startswith("BUSINESS_"):
+            from app.models import EcsCommand, ReliableMessage, TransportTask
 
-            message = await session.get(ReliableMessage, int(source.identity), with_for_update=True)
-            if message is not None:
-                await _save_retention_hold(
-                    session, source.kind, source.identity, reference_kind, namespace, value
+            subject = None
+            if source.kind == "WMS_MESSAGE":
+                subject = await session.get(
+                    ReliableMessage, int(source.identity), with_for_update=True
                 )
-                return message.exchange_id
+            elif source.kind == "ECS_COMMAND":
+                subject = await session.get(EcsCommand, source.identity, with_for_update=True)
+            elif source.kind == "TRANSPORT_TASK":
+                subject = await session.scalar(
+                    select(TransportTask)
+                    .where(TransportTask.transport_task_id == source.identity)
+                    .with_for_update()
+                )
+            if subject is not None:
+                await _save_retention_hold(
+                    session, source.kind, str(source.identity), reference_kind, namespace, value
+                )
+                return getattr(subject, "exchange_id", None) or getattr(subject, "id", None)
         return None
     exchange_id, _ = await _source_fact(session, source, owner_domain)
     if exchange_id is None:

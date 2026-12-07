@@ -183,11 +183,79 @@ def _runtime_row(*, identity, role, protocol, operation, operation_id, created_a
     return row
 
 
+def _runtime_filter_matches(row, group):
+    if group is None:
+        return True
+
+    def condition_matches(condition):
+        value = row.get(condition.field)
+        expected = condition.value
+        if condition.op == "eq":
+            return value == expected
+        if condition.op == "in":
+            return value in expected
+        if condition.op == "ilike":
+            pattern = expected.replace("%", "")
+            return pattern.lower() in str(value or "").lower()
+        if condition.op == "ge":
+            return value is not None and value >= expected
+        if condition.op == "le":
+            return value is not None and value <= expected
+        if condition.op == "between":
+            return value is not None and expected[0] <= value <= expected[1]
+        if condition.op == "is_null":
+            return value is None
+        if condition.op == "not_null":
+            return value is not None
+        return False
+
+    results = [
+        _runtime_filter_matches(row, child)
+        if hasattr(child, "couple")
+        else condition_matches(child)
+        for child in group.conditions
+    ]
+    if group.couple == "or":
+        return any(results)
+    if group.couple == "not":
+        return not results[0]
+    return all(results)
+
+
+async def _runtime_page(session, params, rows):
+    from_at, until_at = params.from_at, params.until_at
+    if from_at is None and until_at is None:
+        until_at = datetime.now(UTC)
+        from_at = until_at - timedelta(days=90)
+    rows = [
+        row
+        for row in rows
+        if from_at <= _utc(row["created_at"]) <= until_at
+        and all(
+            getattr(params, field) is None or row.get(field) == getattr(params, field)
+            for field in (
+                "peer_system",
+                "direction",
+                "operation",
+                "device_code",
+                "owner_domain",
+                "identity_kind",
+                "identity_value",
+            )
+        )
+        and _runtime_filter_matches(row, parse_filter(params.filter))
+    ]
+    rows.sort(key=lambda row: (_utc(row["created_at"]), row["id"]), reverse=True)
+    total = len(rows)
+    rows = rows[params.offset : params.offset + params.window_size]
+    return rows, total, from_at, until_at
+
+
 async def _runtime_reference_rows(session, params):
     if not enabled():
         return None
     reference = (params.reference_kind, params.reference_namespace, params.reference_value)
-    if reference != ("BUSINESS_TASK", "coarse_sorting", params.reference_value):
+    if any(value is None for value in reference):
         return None
     holds = list(
         await session.scalars(
@@ -202,6 +270,7 @@ async def _runtime_reference_rows(session, params):
         return None
     rows = {}
     source_messages = []
+    command_codes = {hold.subject_id for hold in holds if hold.subject_kind == "ECS_COMMAND"}
     for hold in holds:
         if hold.subject_kind == "RECEIPT":
             receipt = await session.get(CallbackReceipt, int(hold.subject_id))
@@ -231,16 +300,9 @@ async def _runtime_reference_rows(session, params):
                     owner_domain=(message.business_key or "").removeprefix("business:") or None,
                     delivery_status=message.status,
                 )
-    command_codes = {
+    command_codes.update(
         message.operation_id for message in source_messages if message.operation == "ecs.command"
-    }
-    if source_messages:
-        command_codes.update(
-            command.command_code
-            for command in await session.scalars(
-                select(EcsCommand).where(EcsCommand.owner_domain == reference[1])
-            )
-        )
+    )
     commands = list(
         await session.scalars(select(EcsCommand).where(EcsCommand.command_code.in_(command_codes)))
     )
@@ -278,6 +340,53 @@ async def _runtime_reference_rows(session, params):
                     application_ref=receipt.application_ref,
                 )
     return list(rows.values())
+
+
+async def _runtime_row_by_id(session, exchange_id):
+    receipt = await session.get(CallbackReceipt, exchange_id)
+    if receipt is not None:
+        return _runtime_row(
+            identity=receipt.id,
+            role="RECEIPT",
+            protocol=receipt.protocol,
+            operation=receipt.operation,
+            operation_id=receipt.operation_id,
+            created_at=receipt.created_at,
+            device_code=receipt.device_code,
+            status_code=receipt.status_code,
+            application_ref=receipt.application_ref,
+        )
+    command = await session.get(EcsCommand, exchange_id)
+    if command is not None:
+        return _runtime_row(
+            identity=command.id,
+            role="ECS_COMMAND",
+            protocol="ecs-command",
+            operation="ecs.command",
+            operation_id=command.command_code,
+            created_at=command.created_at,
+            owner_domain=command.owner_domain,
+            command_code=command.command_code,
+            task_type=command.task_type,
+            delivery_status=command.delivery_status,
+            status=command.status,
+            applied_result_id=command.applied_result_id,
+        )
+    message = await session.scalar(
+        select(ReliableMessage).where(ReliableMessage.exchange_id == exchange_id)
+    )
+    if message is not None:
+        return _runtime_row(
+            identity=message.exchange_id,
+            role="OUTGOING",
+            protocol=message.protocol or "wms-decisions",
+            operation=message.operation,
+            operation_id=message.operation_id,
+            created_at=message.created_at,
+            owner_domain=(message.business_key or "").removeprefix("business:") or None,
+            delivery_status=message.status,
+        )
+    return None
 
 
 async def _summaries(session, rows):
@@ -470,13 +579,14 @@ async def list_exchanges(session, params):
         raise _invalid()
     runtime_rows = await _runtime_reference_rows(session, params)
     if runtime_rows is not None:
+        runtime_rows, total, from_at, until_at = await _runtime_page(session, params, runtime_rows)
         return {
             "items": await _summaries(session, runtime_rows),
-            "total": len(runtime_rows),
+            "total": total,
             "start": params.start,
             "end": params.end,
-            "from_at": None,
-            "until_at": None,
+            "from_at": from_at,
+            "until_at": until_at,
         }
     statement = _exchange_statement()
     for name in (
@@ -562,6 +672,38 @@ async def list_exchanges(session, params):
 
 
 async def get_exchange(session, exchange_id):
+    if enabled():
+        row = await _runtime_row_by_id(session, exchange_id)
+        if row is not None:
+            (result,) = await _summaries(session, (row,))
+            holds = list(
+                await session.scalars(
+                    select(RuntimeRetentionHold).where(
+                        RuntimeRetentionHold.subject_id == str(exchange_id)
+                    )
+                )
+            )
+            result.update(
+                command_code=row["command_code"],
+                receipt_id=row["receipt_id"],
+                receipt_active=row["receipt_active"],
+                request_record_id=row["request_record_id"],
+                ack_record_id=row["ack_record_id"],
+                current_response_record_id=row["current_response_record_id"],
+                references=[
+                    {
+                        "reference_kind": hold.owner_kind,
+                        "namespace": hold.owner_domain,
+                        "reference_value": hold.owner_id,
+                        "relation_role": "OWNER",
+                        "source_record_id": None,
+                        "related_exchange_id": None,
+                    }
+                    for hold in holds
+                ],
+                references_truncated=False,
+            )
+            return result
     with session.no_autoflush:
         row = (
             (await session.execute(_exchange_statement().where(Exchange.id == exchange_id)))
@@ -614,6 +756,15 @@ async def get_exchange(session, exchange_id):
 
 
 async def list_records(session, exchange_id, params):
+    if enabled() and await _runtime_row_by_id(session, exchange_id) is not None:
+        return {
+            "items": [],
+            "total": 0,
+            "start": params.start,
+            "end": params.end,
+            "from_at": params.from_at,
+            "until_at": params.until_at,
+        }
     with session.no_autoflush:
         if await session.scalar(select(Exchange.id).where(Exchange.id == exchange_id)) is None:
             raise AppError(ErrorCode.NOT_FOUND, "交互记录不存在")
