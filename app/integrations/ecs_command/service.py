@@ -3,7 +3,7 @@ import json
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import select, text
+from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -11,8 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.identifiers import uuid7
 from app.core.strict_json import canonical_digest
 from app.integrations.model_payload import validated_model_payload
-from app.integrations.runtime_authority import enabled
-from app.models import EcsCommand, EcsResultEvidence, IntegrationExchange, IntegrationRecord
+from app.models import EcsCommand, EcsResultEvidence
 from app.reliable import MessageDraft
 from app.reliable.lifecycle import ensure_savepoint_transaction
 from app.reliable.types import RETRY_ACK_TIMEOUT, DeliverySnapshot
@@ -122,12 +121,10 @@ class EcsCommands:
             separators=(",", ":"),
             allow_nan=False,
         ).encode()
-        model = EcsCommand if enabled() else IntegrationExchange
+        model = EcsCommand
         query = select(model).where(
             model.owner_domain == owner.domain, model.call_key_digest == key
         )
-        if model is IntegrationExchange:
-            query = query.where(model.role == "ECS_COMMAND")
 
         def compare(row):
             if row.call_key != call_key or row.input_raw != raw_input:
@@ -207,9 +204,8 @@ class EcsCommands:
             blocked=False,
             needs_reconciliation=False,
         )
-        if model is EcsCommand:
-            values = {key: value for key, value in values.items() if key in model.__table__.c}
-            values.update(id=uuid7(), request_wire=raw)
+        values = {key: value for key, value in values.items() if key in model.__table__.c}
+        values.update(id=uuid7(), request_wire=raw)
         insert = pg_insert if session.get_bind().dialect.name == "postgresql" else sqlite_insert
         # Savepoint isolates a failed enqueue without rolling back the caller's work.
         await ensure_savepoint_transaction(session)
@@ -219,9 +215,7 @@ class EcsCommands:
                 .values(**values)
                 .on_conflict_do_nothing(
                     index_elements=["owner_domain", "call_key_digest"],
-                    index_where=text("role='ECS_COMMAND'")
-                    if model is IntegrationExchange
-                    else None,
+                    index_where=None,
                 )
                 .returning(model.id)
             )
@@ -254,7 +248,7 @@ class EcsCommands:
         return await self._view(session, row)
 
     @staticmethod
-    async def _view(session: AsyncSession, row: IntegrationExchange) -> CommandView:
+    async def _view(session: AsyncSession, row: EcsCommand) -> CommandView:
         from app.models import ReliableMessage
 
         message_id = await session.scalar(
@@ -266,18 +260,9 @@ class EcsCommands:
         )
         result = None
         if row.applied_result_id:
-            if isinstance(row, EcsCommand):
-                evidence = await session.get(
-                    EcsResultEvidence, (row.command_code, row.applied_result_id)
-                )
-            else:
-                evidence = await session.scalar(
-                    select(IntegrationRecord).where(
-                        IntegrationRecord.exchange_id == row.id,
-                        IntegrationRecord.record_kind == "RESULT_EVIDENCE",
-                        IntegrationRecord.semantic_digest == row.applied_result_id,
-                    )
-                )
+            evidence = await session.get(
+                EcsResultEvidence, (row.command_code, row.applied_result_id)
+            )
             result = evidence.effective_payload
         return CommandView(
             row.command_code,
@@ -311,13 +296,11 @@ class EcsCommands:
     async def get_by_call(
         self, session: AsyncSession, *, owner: CommandOwner, call_key: str
     ) -> CommandView | None:
-        model = EcsCommand if enabled() else IntegrationExchange
+        model = EcsCommand
         query = select(model).where(
             model.owner_domain == owner.domain,
             model.call_key_digest == hashlib.sha256(call_key.encode()).hexdigest(),
         )
-        if model is IntegrationExchange:
-            query = query.where(model.role == "ECS_COMMAND")
         row = await session.scalar(query)
         if row is not None and row.call_key != call_key:
             raise ValueError("business key digest collision")

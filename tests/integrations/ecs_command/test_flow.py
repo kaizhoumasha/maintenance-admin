@@ -1,4 +1,5 @@
 import json
+from hashlib import sha256
 
 import pytest
 from sqlalchemy import select
@@ -143,7 +144,6 @@ async def test_result_replay_survives_unified_history_cleanup(ecs):
 
 
 async def test_frozen_request_reference_keeps_independent_integrity(ecs):
-    from hashlib import sha256
 
     from app.models import EcsCommand, IntegrationExchange, IntegrationRecord
 
@@ -210,21 +210,17 @@ async def test_corrupt_frozen_snapshot_is_held_before_dispatch(ecs):
         assert replayed.pure_replay and replayed.body == rejected.body
 
 
-@pytest.mark.parametrize("runtime", [False, True])
 @pytest.mark.parametrize("maintained", [False, True])
 @pytest.mark.parametrize("original_intact", [False, True])
 async def test_late_result_uses_original_evidence_when_send_copy_is_corrupt(
-    ecs, monkeypatch, request, runtime, maintained, original_intact
+    ecs, request, maintained, original_intact
 ):
     import time
     from datetime import timedelta
-    from hashlib import sha256
 
-    from app.core.config import get_settings
     from app.integrations.ecs_command.result import receive_ecs_result
-    from app.models import EcsCommand, IntegrationRecord
+    from app.models import EcsCommand
 
-    monkeypatch.setattr(get_settings(), "INTEGRATION_RUNTIME_AUTHORITY", runtime)
     command = await prepare(ecs, key=request.node.name)
     store = await make_store(ecs)
     (claim,) = await store.claim(1, ecs.targets)
@@ -234,14 +230,8 @@ async def test_late_result_uses_original_evidence_when_send_copy_is_corrupt(
         message = await session.get(ReliableMessage, claim.message_id)
         message.frozen_request_wire = b"damaged transport copy"
         if not original_intact:
-            if runtime:
-                canonical = await session.get(EcsCommand, command.command_code)
-                canonical.request_wire = b"damaged original"
-            else:
-                canonical = await session.get(IntegrationRecord, message.request_record_id)
-                canonical.raw_body = b"damaged original"
-                canonical.stored_bytes = len(canonical.raw_body)
-                canonical.body_sha256 = sha256(canonical.raw_body).hexdigest()
+            canonical = await session.get(EcsCommand, command.command_code)
+            canonical.request_wire = b"damaged original"
     if maintained:
         store.clock = lambda: until + timedelta(seconds=1)
         assert await store.maintain_snapshots(10, ecs.targets, time.monotonic() + 5) == 1
