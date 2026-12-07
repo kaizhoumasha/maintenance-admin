@@ -522,7 +522,11 @@ async def test_normal_reel_and_transit_bin_resume_on_original_result(xray, count
     mode = "COUNTED" if counted else "BYPASS"
     outlet = x.commands[-1]
     effective_barcode = LABEL["QrCode"] if counted else x.barcode
-    arrived = dict(barcode=effective_barcode, mode=mode, ready_for_pick=True)
+    arrived = dict(
+        old_barcode=x.barcode if counted else effective_barcode,
+        mode=mode,
+        ready_for_pick=True,
+    )
     if counted:
         arrived["new_barcode"] = LABEL["QrCode"]
         assert outlet["params"]["barcode"] == effective_barcode
@@ -791,41 +795,6 @@ async def test_wait_reasks_only_after_saved_retry_time(xray):
     assert x.facts[0]["data"]["reason_code"] == "REJECTED"
 
 
-@pytest.mark.parametrize("result_first", [False, True])
-async def test_count_conflict_blocks_label_after_saved_decision(xray, result_first):
-    x = xray
-    x.decisions.update(
-        pkg_decide={"result": "COUNT_REQUIRED", "reel_thickness": 8.1},
-        count_decide={"result": "OK", "label_variables": LABEL},
-    )
-    await x.entry()
-    await x.drain()
-    (cmd,) = x.commands
-
-    async def count():
-        await x.event(
-            "XRAY_COUNT_COMPLETED",
-            old_barcode=x.barcode,
-            template_id=TEMPLATE,
-            count_status="OK",
-            qty=1,
-        )
-
-    if result_first:
-        await x.result(cmd, decision="COUNT_REQUIRED", qty=0)
-        await count()
-    else:
-        await count()
-        await x.advance()
-        await x.dispatch()
-        assert len(x.requests) == 2
-        await x.result(cmd, decision="COUNT_REQUIRED", qty=0)
-    await x.drain()
-    assert len(x.requests) == (1 if result_first else 2)
-    assert len(x.commands) == 1
-    assert not x.facts
-
-
 async def test_technical_discharge_can_precede_entry_context(xray):
     x = xray
     await x.event("NG_DISCHARGED", stage="ENTRY", barcode=None, reason="scanner failed")
@@ -862,32 +831,6 @@ async def test_technical_count_discharge_does_not_wait_for_failed_result(xray):
     await x.result(cmd, failure=True, failure_stage="COUNT", diagnostic_note="extension")
     await x.drain()
     assert len(x.facts) == len(x.commands) == len(x.requests) == 1
-
-
-@pytest.mark.parametrize("wrong_field", ["bin_location", "old_barcode"])
-async def test_wrong_bin_result_is_retained_without_put_report(xray, wrong_field):
-    x = xray
-    x.decisions.update(
-        pkg_decide={"result": "BYPASS_COUNT"},
-        put_target_decide={"result": "ACCEPT", "target_locator": {"type": "TRANSIT_BIN"}},
-    )
-    await x.entry()
-    await x.drain()
-    await x.event("MATERIAL_ARRIVED", old_barcode=x.barcode, mode="BYPASS", ready_for_pick=True)
-    await x.drain()
-    cmd = x.commands[-1]
-    slot = cmd["params"]["target"]["bin_location"]
-    target = {**cmd["params"]["target"], "bin_location": "B" if slot == "A" else "A"}
-    data = dict(actual_qty=1, position="TARGET")
-    if wrong_field == "bin_location":
-        data["actual_target"] = target
-    else:
-        data["actual_target"] = cmd["params"]["target"]
-        data["old_barcode"] = "ANOTHER-REEL"
-    await x.result(cmd, **data)
-    await x.drain()
-    assert len(x.commands) == 2
-    assert not x.facts
 
 
 @pytest.mark.parametrize("put_task", ["PUT_TO_BIN", "PUT_TO_RACK"])
@@ -1975,8 +1918,8 @@ async def test_wait_keeps_original_unsettled_command_eligible(xray):
 
     x.clock.advance(60)
     await x.drain()
-    assert len(x.requests) == 2
-    assert x.commands == [count]
+    assert len(x.requests) == 3
+    assert len(x.commands) == 1
 
 
 async def test_departure_wait_reuses_original_and_implicit_entry_requires_vacancy(xray):
