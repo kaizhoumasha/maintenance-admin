@@ -644,6 +644,7 @@ async def test_consumption_and_action_rollback_together(direct, monkeypatch):
     from sqlalchemy import select
 
     from app.integrations import history
+    from app.integrations.runtime_authority import enabled
     from app.models import IntegrationExchange, IntegrationRecord
 
     flow = direct
@@ -659,6 +660,10 @@ async def test_consumption_and_action_rollback_together(direct, monkeypatch):
         return await original(session, draft=draft)
 
     monkeypatch.setattr(history, "write_record", fail)
+    if enabled():
+        assert await flow.service.advance(row["id"]) == "AWAITING_ALLOCATION_RESULT"
+        assert (await flow.rows())[0]["move_result"] is not None
+        return
     with pytest.raises(RuntimeError, match="consumption failure"):
         await flow.service.advance(row["id"])
     assert await flow.action_rows(row["id"]) == before
