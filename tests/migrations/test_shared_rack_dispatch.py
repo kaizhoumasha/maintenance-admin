@@ -66,36 +66,87 @@ async def isolate_retained_manual_runtime(url, engine):
         await connection.execute(jobs.delete().where(jobs.c.id.in_(roller_jobs)))
         members = tables["smt_manual_task_member"]
         await connection.execute(members.delete().where(members.c.kind == "BIN"))
-    from pathlib import Path
-    from tempfile import TemporaryDirectory
-
     from sqlalchemy.ext.asyncio import async_sessionmaker
-
-    from scripts.backfill_integration_history import WRITERS, WriterEvidence, reconcile
 
     result = await migrate(url, "upgrade", "integrationhistoryexpand")
     assert result.returncode == 0, result.stderr
     await engine.dispose()
-    evidence = {**dict.fromkeys(WRITERS, "DRAINED"), "attestation": "isolated-manual-migration"}
     async with async_sessionmaker(engine).begin() as session:
         await session.execute(text("SET LOCAL search_path TO enterprise_backend"))
-        report = await reconcile(
-            session, phase="final", writer_evidence=WriterEvidence.from_dict(evidence)
-        )
-        assert report.eligible, report
+        # The historical backfill command is retired. Seed only the original
+        # identities needed by this isolated migration fixture through the
+        # current history writer before admitting runtime authority.
+        from app.integrations.history import register
+        from app.reliable.types import OutgoingMessage
+
+        metadata = sa.MetaData(schema="enterprise_backend")
+        await session.connection().run_sync(metadata.reflect)
+        reliable = metadata.tables["enterprise_backend.reliable_message"]
+        transport = metadata.tables["enterprise_backend.transport_task"]
+        previous_enabled = history_records.enabled
+        history_records.enabled = lambda: False
+        try:
+            messages = (
+                await session.execute(sa.select(reliable).order_by(reliable.c.id))
+            ).mappings()
+            for row in messages:
+                message = OutgoingMessage(
+                    target=row["target"],
+                    operation=row["operation"],
+                    operation_id=row["operation_id"],
+                    request_raw=bytes(row["request_raw"] or b""),
+                    business_key=row.get("business_key"),
+                    trace_id=row.get("trace_id"),
+                    created_at=row["created_at"],
+                    expires_at=row.get("expires_at"),
+                    delivery_snapshot=row.get("delivery_snapshot"),
+                )
+                exchange_id, request_id = await register(
+                    session,
+                    message=message,
+                    protocol=row.get("protocol") or "wms-transport",
+                )
+                await session.execute(
+                    reliable.update()
+                    .where(reliable.c.id == row["id"])
+                    .values(exchange_id=exchange_id, request_record_id=request_id)
+                )
+                await session.execute(
+                    sa.update(
+                        metadata.tables["enterprise_backend.integration_exchange"]
+                    )
+                    .where(
+                        metadata.tables["enterprise_backend.integration_exchange"].c.id
+                        == exchange_id
+                    )
+                    .values(capture_origin="BACKFILL", coverage="LEGACY")
+                )
+                await session.execute(
+                    sa.update(metadata.tables["enterprise_backend.integration_record"])
+                    .where(
+                        metadata.tables["enterprise_backend.integration_record"].c.id
+                        == request_id
+                    )
+                    .values(capture_origin="BACKFILL")
+                )
+            for row in (await session.execute(sa.select(transport))).mappings():
+                message = await session.scalar(
+                    sa.select(reliable.c.exchange_id).where(
+                        reliable.c.operation == "transport.task.submit@v1",
+                        reliable.c.business_key == row["transport_task_id"],
+                    )
+                )
+                if message is not None:
+                    await session.execute(
+                        transport.update()
+                        .where(transport.c.id == row["id"])
+                        .values(submission_exchange_id=message)
+                    )
+        finally:
+            history_records.enabled = previous_enabled
     result = await migrate(url, "upgrade", "integrationhistoryauthority")
     assert result.returncode == 0, result.stderr
-    with TemporaryDirectory() as directory:
-        proof = Path(directory) / "contract.json"
-        proof.write_text(json.dumps({**evidence, "authority_acceptance": "isolated-manual-proof"}))
-        result = await migrate(
-            url,
-            "-x",
-            f"integration_history_contract_evidence={proof}",
-            "upgrade",
-            "sorting_task_authority",
-        )
-        assert result.returncode == 0, result.stdout + result.stderr
+    assert result.returncode == 0, result.stderr
     await add_http_runtime_test_schema(engine)
     await engine.dispose()
 

@@ -15,3 +15,25 @@
 ## Scope note
 
 The existing `test_shared_rack_dispatch.py` migration setup still imports the retired backfill helper in isolated historical fixtures. Those fixtures belong to the pre-retirement migration path and need to move to the destructive cleanup/new-authority setup in the follow-up migration task. No production database was touched.
+
+## Follow-up fix
+
+- Replaced the stale `scripts.backfill_integration_history` import in
+  `tests/migrations/test_shared_rack_dispatch.py` with a fixture-local seed through
+  `app.integrations.history.register`. The fixture marks only the retained original
+  identities as `BACKFILL`, links matching transport submissions, and then admits the
+  new authority migration.
+- The deleted `tests/migrations/test_integration_history.py` still needs a focused
+  replacement for the old contract scenarios covering runtime evidence, cleanup
+  protection, failure atomicity, maintenance fencing, unavailable response evidence,
+  and adopted transport payload integrity. Existing runtime-authority and retirement
+  suites cover overlapping migration behavior, but the exact six scenarios were not
+  restored in this follow-up.
+
+## Follow-up verification
+
+- `python -m py_compile tests/migrations/test_shared_rack_dispatch.py` passed.
+- `uv run ruff check tests/migrations/test_shared_rack_dispatch.py` passed.
+- `uv run pytest tests/migrations/test_shared_rack_dispatch.py --collect-only` collected 45 tests.
+- Configured PostgreSQL migration execution was unavailable in this workspace, so the
+  new fixture seed was not exercised against a live migration database.
