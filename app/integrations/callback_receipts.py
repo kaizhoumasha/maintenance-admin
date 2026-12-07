@@ -14,7 +14,7 @@ from app.core.identifiers import uuid7
 from app.core.strict_json import json_object
 from app.integrations import history
 from app.models import CallbackReceipt
-from app.models.integration_history import RECEIPT_SEQUENCE
+from app.models.integration_runtime import RECEIPT_SEQUENCE
 from app.reliable.lifecycle import ensure_savepoint_transaction
 
 LOCK_TIMEOUT = "5s"

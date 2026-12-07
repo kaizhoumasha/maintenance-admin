@@ -3099,7 +3099,7 @@ def copy_history_tables(metadata):
         ReliableDeliveryAttempt,
         RuntimeRetentionHold,
     )
-    from app.models.integration_history import RECEIPT_SEQUENCE
+    from app.models.integration_runtime import RECEIPT_SEQUENCE
 
     for model in (
         IntegrationExchange,
