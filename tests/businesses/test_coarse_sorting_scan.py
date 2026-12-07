@@ -326,11 +326,21 @@ async def test_unmatched_scan_acks_without_creating_business_work(coarse_scan, b
     assert (await scan.post(body)).status_code == 200
     assert await scan.rows() == []
     async with scan.factory() as session:
-        receipt = await session.scalar(
-            select(IntegrationExchange).where(
-                IntegrationExchange.role == "RECEIPT", IntegrationExchange.receipt_active.is_(True)
+        from app.integrations.runtime_authority import enabled
+
+        if enabled():
+            from app.models import CallbackReceipt
+
+            receipt = await session.scalar(
+                select(CallbackReceipt).where(CallbackReceipt.active.is_(True))
             )
-        )
+        else:
+            receipt = await session.scalar(
+                select(IntegrationExchange).where(
+                    IntegrationExchange.role == "RECEIPT",
+                    IntegrationExchange.receipt_active.is_(True),
+                )
+            )
         assert receipt.diagnostic[0]["reason_code"] == "UNREGISTERED_EVENT_TYPE"
 
 
