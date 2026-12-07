@@ -205,6 +205,25 @@ async def cleanup(connection, evidence, *, apply):
     remaining = await legacy_row_counts(connection)
     if any(remaining.values()):
         raise RetirementRefused("旧三表清理后仍有数据")
+    await connection.execute(
+        text(
+            """
+            CREATE TABLE IF NOT EXISTS enterprise_backend.integration_history_retirement (
+                retired_at timestamptz NOT NULL DEFAULT now(), evidence jsonb NOT NULL
+            )
+            """
+        )
+    )
+    await connection.execute(text("DELETE FROM enterprise_backend.integration_history_retirement"))
+    await connection.execute(
+        text(
+            """
+            INSERT INTO enterprise_backend.integration_history_retirement(evidence)
+            VALUES (CAST(:evidence AS jsonb))
+            """
+        ),
+        {"evidence": json.dumps(evidence)},
+    )
     return counts
 
 
