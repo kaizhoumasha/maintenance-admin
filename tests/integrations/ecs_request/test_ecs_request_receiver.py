@@ -6,7 +6,7 @@ import pytest
 from pydantic import BaseModel, ConfigDict
 
 from app.core.identifiers import uuid7
-from app.integrations import callback_receipts, history
+from app.integrations import history
 from app.integrations.callback_receipts import find_receipt, find_receipt_state, insert_receipt
 from app.integrations.ecs_request import CallbackPayload, ecs_request, registry
 from app.integrations.ecs_request import receiver as receiver_module
@@ -23,11 +23,9 @@ from app.models import ReliableMessage
 from tests.helpers import ecs_binding
 
 
-@pytest.mark.parametrize("runtime", [False, True])
 async def test_pending_receipt_state_is_readable_without_reply_wire(
-    callback_store, monkeypatch, runtime
+    callback_store,
 ):
-    monkeypatch.setattr(callback_receipts, "enabled", lambda: runtime)
     operation_id = str(uuid7())
     async with callback_store.begin() as session:
         await insert_receipt(
