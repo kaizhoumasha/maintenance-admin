@@ -287,7 +287,7 @@ def _run(cleanup, days_setting: str) -> int:
 
 @celery_app.task(name="callback.cleanup_snapshots")
 def cleanup_snapshots() -> int:
-    return _run(run_cleanup, "CALLBACK_SNAPSHOT_RETENTION_DAYS")
+    return _run(run_cleanup, "INTEGRATION_HISTORY_RETENTION_DAYS")
 
 
 @celery_app.task(name="callback.cleanup_receipts")

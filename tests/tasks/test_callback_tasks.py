@@ -30,6 +30,20 @@ async def test_cleanup_uses_runtime_http_retention_without_legacy_history(db):
         assert len(list(await session.scalars(select(CallbackReceipt)))) == 1
 
 
+def test_cleanup_snapshots_uses_history_retention_setting(monkeypatch):
+    from app.tasks import callback_tasks
+
+    settings = []
+    monkeypatch.setattr(
+        callback_tasks,
+        "_run",
+        lambda cleanup, days_setting: settings.append((cleanup, days_setting)) or 0,
+    )
+
+    assert callback_tasks.cleanup_snapshots.run() == 0
+    assert settings == [(callback_tasks.run_cleanup, "INTEGRATION_HISTORY_RETENTION_DAYS")]
+
+
 @pytest.mark.parametrize("days", [0, -1, True])
 async def test_cleanup_rejects_invalid_retention(db, days):
     with pytest.raises((TypeError, ValueError)):
