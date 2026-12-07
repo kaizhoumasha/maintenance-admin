@@ -201,11 +201,18 @@ def _runtime_filter_matches(row, group):
         if condition.field in {"created_at", "recorded_at"}:
 
             def parse_time(raw):
-                parsed = datetime.fromisoformat(raw)
+                if not isinstance(raw, str):
+                    raise _invalid()
+                try:
+                    parsed = datetime.fromisoformat(raw)
+                except ValueError:
+                    raise _invalid() from None
                 if parsed.tzinfo is None:
                     raise _invalid()
                 return parsed.astimezone(UTC)
 
+            if condition.op == "ilike":
+                raise _invalid()
             if isinstance(expected, str):
                 expected = parse_time(expected)
             elif isinstance(expected, list):
@@ -435,6 +442,7 @@ async def _runtime_row_by_id(session, exchange_id):
                     CallbackReceipt.owner_domain,
                     CallbackReceipt.status_code,
                     CallbackReceipt.application_ref,
+                    CallbackReceipt.receipt_id,
                 ).where(CallbackReceipt.id == exchange_id)
             )
         )
@@ -453,6 +461,7 @@ async def _runtime_row_by_id(session, exchange_id):
             owner_domain=receipt["owner_domain"],
             status_code=receipt["status_code"],
             application_ref=receipt["application_ref"],
+            receipt_id=receipt["receipt_id"],
         )
     command = (
         (
@@ -999,6 +1008,119 @@ async def list_records(session, exchange_id, params):
                     "side": "response",
                 }
             )
+        command = await session.scalar(select(EcsCommand).where(EcsCommand.id == exchange_id))
+        if command is not None:
+            records.append(
+                {
+                    "id": command.id,
+                    "exchange_id": exchange_id,
+                    "record_kind": "REQUEST_REGISTERED",
+                    "evidence_class": "CORE",
+                    "attempt_id": None,
+                    "parent_record_id": None,
+                    "occurred_at": command.created_at,
+                    "recorded_at": command.created_at,
+                    "capture_origin": "LIVE",
+                    "http_status": None,
+                    "network_state": None,
+                    "protocol_verdict": None,
+                    "protocol_code": None,
+                    "business_result": None,
+                    "application_state": command.status,
+                    "late": None,
+                    "outcome_revision": None,
+                    "body_record_id": None,
+                    "body_state": "UNAVAILABLE",
+                    "body_sha256": command.request_sha256,
+                    "stored_bytes": len(command.request_wire or b""),
+                    "source_kind": "ECS_COMMAND",
+                    "source_key": command.command_code,
+                    "source_version": None,
+                    "response_record_id": None,
+                    "metadata": None,
+                    "side": "request",
+                }
+            )
+            evidences = list(
+                await session.scalars(
+                    select(EcsResultEvidence).where(
+                        EcsResultEvidence.command_code == command.command_code
+                    )
+                )
+            )
+            for evidence in evidences:
+                records.append(
+                    {
+                        "id": command.id,
+                        "exchange_id": exchange_id,
+                        "record_kind": "RESULT_EVIDENCE",
+                        "evidence_class": "CORE",
+                        "attempt_id": evidence.attempt_id,
+                        "parent_record_id": None,
+                        "occurred_at": evidence.occurred_at,
+                        "recorded_at": evidence.occurred_at or command.created_at,
+                        "capture_origin": "LIVE",
+                        "http_status": evidence.http_status,
+                        "network_state": None,
+                        "protocol_verdict": None,
+                        "protocol_code": None,
+                        "business_result": None,
+                        "application_state": "APPLIED" if evidence.applied else "RECORDED",
+                        "late": None,
+                        "outcome_revision": None,
+                        "body_record_id": None,
+                        "body_state": "UNAVAILABLE",
+                        "body_sha256": evidence.response_sha256,
+                        "stored_bytes": len(evidence.response_wire or b""),
+                        "source_kind": "ECS_RESULT",
+                        "source_key": command.command_code,
+                        "source_version": evidence.semantic_digest,
+                        "response_record_id": None,
+                        "metadata": None,
+                        "side": "response",
+                    }
+                )
+        task = await session.scalar(
+            select(TransportTask).where(TransportTask.submission_exchange_id == exchange_id)
+        )
+        if task is not None:
+            records.append(
+                {
+                    "id": task.submission_exchange_id,
+                    "exchange_id": exchange_id,
+                    "record_kind": "REQUEST_REGISTERED",
+                    "evidence_class": "CORE",
+                    "attempt_id": None,
+                    "parent_record_id": None,
+                    "occurred_at": task.created_at,
+                    "recorded_at": task.created_at,
+                    "capture_origin": "LIVE",
+                    "http_status": None,
+                    "network_state": None,
+                    "protocol_verdict": None,
+                    "protocol_code": None,
+                    "business_result": None,
+                    "application_state": task.outcome_status,
+                    "late": None,
+                    "outcome_revision": task.applied_outcome_revision,
+                    "body_record_id": None,
+                    "body_state": "UNAVAILABLE",
+                    "body_sha256": None,
+                    "stored_bytes": None,
+                    "source_kind": "TRANSPORT_TASK",
+                    "source_key": task.transport_task_id,
+                    "source_version": None,
+                    "response_record_id": None,
+                    "metadata": None,
+                    "side": "request",
+                }
+            )
+        records = [
+            item
+            for item in records
+            if (params.record_kind is None or item["record_kind"] == params.record_kind)
+            and (params.evidence_class is None or item["evidence_class"] == params.evidence_class)
+        ]
         records.sort(key=lambda item: (_utc(item["recorded_at"]), item["id"]), reverse=True)
         total = len(records)
         records = records[params.offset : params.offset + params.window_size]
