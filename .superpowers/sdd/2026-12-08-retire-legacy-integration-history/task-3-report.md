@@ -37,3 +37,14 @@ The existing `test_shared_rack_dispatch.py` migration setup still imports the re
 - `uv run pytest tests/migrations/test_shared_rack_dispatch.py --collect-only` collected 45 tests.
 - Configured PostgreSQL migration execution was unavailable in this workspace, so the
   new fixture seed was not exercised against a live migration database.
+
+## Safety-test replacement
+
+- Added focused new-authority coverage for runtime evidence retention, cleanup ownership
+  protection, projection failure atomicity, unavailable response attempt evidence, and
+  adopted Transport payload preservation in `tests/reliable/test_integration_history_runtime_safety.py`.
+- Added the PostgreSQL-only maintenance writer-fence check in
+  `tests/migrations/test_integration_history_runtime_safety.py`.
+- Verification: `5 passed, 5 skipped` for the reliable safety tests and `1 skipped` for
+  the PostgreSQL migration fence test. The skips are expected because this environment
+  has no configured `TEST_HISTORY_MIGRATION_DATABASE_URL`.
