@@ -3,6 +3,7 @@
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
+from uuid import NAMESPACE_URL, uuid5
 
 from sqlalchemy import case, func, or_, select, tuple_
 
@@ -948,6 +949,7 @@ async def list_records(session, exchange_id, params):
                     "exchange_id": exchange_id,
                     "record_kind": "REQUEST_REGISTERED",
                     "evidence_class": "CORE",
+                    "direction": "OUTBOUND",
                     "attempt_id": None,
                     "parent_record_id": None,
                     "occurred_at": message.created_at,
@@ -983,6 +985,7 @@ async def list_records(session, exchange_id, params):
                     "exchange_id": exchange_id,
                     "record_kind": "RESPONSE_PREPARED",
                     "evidence_class": "CORE",
+                    "direction": "INBOUND",
                     "attempt_id": receipt.reply_attempt_id,
                     "parent_record_id": None,
                     "occurred_at": receipt.created_at,
@@ -1016,6 +1019,7 @@ async def list_records(session, exchange_id, params):
                     "exchange_id": exchange_id,
                     "record_kind": "REQUEST_REGISTERED",
                     "evidence_class": "CORE",
+                    "direction": "OUTBOUND",
                     "attempt_id": None,
                     "parent_record_id": None,
                     "occurred_at": command.created_at,
@@ -1051,10 +1055,14 @@ async def list_records(session, exchange_id, params):
             for evidence in evidences:
                 records.append(
                     {
-                        "id": command.id,
+                        "id": uuid5(
+                            NAMESPACE_URL,
+                            f"runtime-record:{command.id}:result:{evidence.semantic_digest}",
+                        ),
                         "exchange_id": exchange_id,
                         "record_kind": "RESULT_EVIDENCE",
                         "evidence_class": "CORE",
+                        "direction": "INBOUND",
                         "attempt_id": evidence.attempt_id,
                         "parent_record_id": None,
                         "occurred_at": evidence.occurred_at,
@@ -1090,6 +1098,7 @@ async def list_records(session, exchange_id, params):
                     "exchange_id": exchange_id,
                     "record_kind": "REQUEST_REGISTERED",
                     "evidence_class": "CORE",
+                    "direction": "OUTBOUND",
                     "attempt_id": None,
                     "parent_record_id": None,
                     "occurred_at": task.created_at,
@@ -1115,12 +1124,49 @@ async def list_records(session, exchange_id, params):
                     "side": "request",
                 }
             )
+            if task.submission_acceptance is not None:
+                records.append(
+                    {
+                        **records[-1],
+                        "id": task.acceptance_response_record_id
+                        or uuid5(NAMESPACE_URL, f"runtime-record:{exchange_id}:acceptance"),
+                        "record_kind": "HTTP_RESPONSE_OBSERVED",
+                        "direction": "INBOUND",
+                        "http_status": task.submission_acceptance.get("http_status"),
+                        "application_state": "ACCEPTED",
+                        "side": "response",
+                    }
+                )
+            if task.applied_outcome is not None:
+                records.append(
+                    {
+                        **records[-1],
+                        "id": uuid5(NAMESPACE_URL, f"runtime-record:{exchange_id}:outcome"),
+                        "record_kind": "RESULT_APPLIED",
+                        "direction": "INBOUND",
+                        "application_state": task.outcome_status,
+                        "outcome_revision": task.applied_outcome_revision,
+                    }
+                )
         records = [
             item
             for item in records
             if (params.record_kind is None or item["record_kind"] == params.record_kind)
             and (params.evidence_class is None or item["evidence_class"] == params.evidence_class)
         ]
+        if params.from_at is not None or params.until_at is not None:
+            if params.from_at is None or params.until_at is None:
+                raise _invalid()
+            if not timedelta(0) < params.until_at - params.from_at <= timedelta(days=90):
+                raise _invalid()
+            records = [
+                item
+                for item in records
+                if params.from_at <= _utc(item["recorded_at"]) <= params.until_at
+            ]
+        filter_group = parse_filter(params.filter)
+        if filter_group is not None:
+            records = [item for item in records if _runtime_filter_matches(item, filter_group)]
         records.sort(key=lambda item: (_utc(item["recorded_at"]), item["id"]), reverse=True)
         total = len(records)
         records = records[params.offset : params.offset + params.window_size]
