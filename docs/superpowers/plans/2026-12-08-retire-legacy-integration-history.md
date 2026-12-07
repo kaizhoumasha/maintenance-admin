@@ -86,7 +86,7 @@ Expected result `3 passed` or the exact number of tests added.
 
 Document stop ingress, stop API/worker/beat, drain transactions, backup, verify zero rows, run code migration, run deletion preflight, apply deletion, start services, and verify readiness. State explicitly that old history is intentionally unrecoverable from the live database after cleanup.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add docs/integrations/integration-history.md docs/testing/integration-history-retirement.md tests/scripts/test_retire_integration_history_legacy.py
@@ -129,7 +129,7 @@ Classify every match as runtime, migration-only, test-only, or documentation-onl
 
 Add a test that imports the production runtime modules and asserts they do not import or select the three retired models. Test behavior through public service or HTTP entry points.
 
-- [ ] **Step 3: Replace model selection with new authority models**
+- [x] **Step 3: Replace model selection with new authority models**
 
 Delete expressions of the form:
 
@@ -147,7 +147,7 @@ Delete the three model exports from `app/models/__init__.py` only after all runt
 
 Run the ECS command, WMS callback, WMS request, WMS transport, diagnostics, and callback task test files affected by the edits. Expected result is zero references to retired models in runtime code and no behavior regressions in new authority mode.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add app tests

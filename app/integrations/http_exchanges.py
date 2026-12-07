@@ -12,7 +12,6 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from app.core.identifiers import validate_uuid7
 from app.core.strict_json import json_object
 from app.http_client import DeliveryState, HttpResult
-from app.integrations.runtime_authority import enabled
 from app.models.http_exchange import (
     EcsHttpExchange,
     ReliableDeliveryAttempt,
@@ -99,9 +98,6 @@ def body_fields(side, wire, state, payload):
 
 async def open_attempt(session, *, claim, protocol, at, identity):
     request = claim.request
-    scoped_static = claim.message.scope is not None and claim.message.delivery_snapshot is None
-    if not enabled() and not scoped_static and (protocol not in OUTBOUND or request is None):
-        return
     key = (claim.message_id, claim.lease_id)
     if await session.get(ReliableDeliveryAttempt, key) is not None:
         return
@@ -125,7 +121,7 @@ async def open_attempt(session, *, claim, protocol, at, identity):
             http_method=request.method if request else "POST",
             endpoint_path=request.path if request else "",
             request_headers=headers(request.headers, REQUEST_HEADERS) if request else None,
-            request_wire=message.request_raw if enabled() else None,
+            request_wire=message.request_raw,
             started_at=at,
         )
     )
@@ -418,8 +414,6 @@ def _values(attempt, request, response, reply):
 
 
 def _retained_runtime_wms_reply():
-    if not enabled():
-        return false()
     attempt, message, hold = ReliableDeliveryAttempt, ReliableMessage, RuntimeRetentionHold
     owner_hold = (
         select(hold.subject_id)
@@ -446,8 +440,6 @@ def _retained_runtime_wms_reply():
 
 async def reconcile_outbound(factory, *, now=None, retention_days=90, limit=100):
     """Restart-safe projection. Runtime revisions remain pending when this transaction fails."""
-    from app.integrations.history import read_bodies
-    from app.models import IntegrationRecord
     from app.reliable.lifecycle import transaction_limits
 
     cutoff = (now or datetime.now(UTC)) - timedelta(days=retention_days)
@@ -465,51 +457,22 @@ async def reconcile_outbound(factory, *, now=None, retention_days=90, limit=100)
                 .with_for_update(of=source, skip_locked=True)
             )
         ).all()
-        ids = tuple(
-            {
-                identity
-                for row in attempts
-                for identity in (row.request_record_id, row.response_record_id)
-                if identity
-            }
-        )
         postgres = session.get_bind().dialect.name == "postgresql"
         insert = pg_insert if postgres else sqlite_insert
-        bodies, replies = {}, {}
-        if not enabled():
-            bodies = await read_bodies(session, record_ids=ids)
-            response_ids = tuple(
-                row.response_record_id for row in attempts if row.response_record_id
-            )
-            replies = (
-                {
-                    reply.id: reply
-                    for reply in await session.scalars(
-                        select(IntegrationRecord).where(IntegrationRecord.id.in_(response_ids))
-                    )
-                }
-                if response_ids
-                else {}
-            )
         for attempt in attempts:
-            if enabled():
-                from types import SimpleNamespace
+            from types import SimpleNamespace
 
-                request_body = SimpleNamespace(raw_body=attempt.request_wire, body_state="FULL")
-                response_body = SimpleNamespace(
-                    raw_body=attempt.response_wire,
-                    body_state="UNAVAILABLE"
-                    if attempt.response_wire is None
-                    else ("FULL" if attempt.response_state == "RESPONSE_OBSERVED" else "PREVIEW"),
-                )
-                reply = SimpleNamespace(
-                    http_status=attempt.response_http_status,
-                    protocol_verdict=attempt.response_verdict,
-                )
-            else:
-                request_body = bodies.get(attempt.request_record_id)
-                response_body = bodies.get(attempt.response_record_id)
-                reply = replies.get(attempt.response_record_id)
+            request_body = SimpleNamespace(raw_body=attempt.request_wire, body_state="FULL")
+            response_body = SimpleNamespace(
+                raw_body=attempt.response_wire,
+                body_state="UNAVAILABLE"
+                if attempt.response_wire is None
+                else ("FULL" if attempt.response_state == "RESPONSE_OBSERVED" else "PREVIEW"),
+            )
+            reply = SimpleNamespace(
+                http_status=attempt.response_http_status,
+                protocol_verdict=attempt.response_verdict,
+            )
             model, values = _values(attempt, request_body, response_body, reply)
             table = model.__table__
             statement = insert(table).values(**values)
