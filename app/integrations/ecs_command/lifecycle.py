@@ -206,10 +206,7 @@ class EcsLifecycle:
         model = EcsCommand if enabled() else IntegrationExchange
         async with evidence_transaction(factory) as session:
             command = await session.scalar(
-                select(model).where(
-                    model.command_code == claim.message.operation_id,
-                    model.owner_domain == (claim.message.owner_domain or "coarse_sorting"),
-                )
+                select(model).where(model.command_code == claim.message.operation_id)
             )
             if command is None:
                 message = await session.get(ReliableMessage, claim.message_id)
@@ -223,6 +220,8 @@ class EcsLifecycle:
             reason = await self.authorize(session, command)
             if reason:
                 return AttemptOutcome(MessageStatus.HELD, pause_reason=reason)
+            if command.owner_domain != "coarse_sorting":
+                return None
 
         # No database locks across the Status request. The send gate rechecks the route and lease.
         from app.integrations.ecs_status import StatusQueryError, query

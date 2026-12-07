@@ -848,7 +848,8 @@ async def test_legacy_failed_report_requires_original_active_put_proof(direct, m
 
 @pytest.mark.parametrize("scenario", ["complete", "missing_proof", "source_changed"])
 async def test_default_stop_and_retained_original_move_after_migration(direct, scenario):
-    from app.models import ReliableMessage
+    from app.integrations.runtime_authority import enabled
+    from app.models import EcsCommand, ReliableMessage
     from app.schemas.workline import WorkLineUpdate
     from app.services.asset_audit import AssetActor
     from app.services.workline_service import update_workline
@@ -872,14 +873,20 @@ async def test_default_stop_and_retained_original_move_after_migration(direct, s
     from tests.helpers import clear_integration_history
 
     async with flow.factory.begin() as session:
+        command_table = EcsCommand if enabled() else IntegrationExchange
         root_id = await session.scalar(
-            select(IntegrationExchange.id).where(
-                IntegrationExchange.role == "ECS_COMMAND",
-                IntegrationExchange.command_code == row["command_code"],
+            select(command_table.id).where(
+                command_table.command_code == row["command_code"],
+                *(() if enabled() else (command_table.role == "ECS_COMMAND",)),
             )
         )
         await session.execute(delete(ReliableMessage).where(ReliableMessage.exchange_id == root_id))
-        await clear_integration_history(session, (root_id,))
+        if enabled():
+            await session.execute(
+                delete(EcsCommand).where(EcsCommand.command_code == row["command_code"])
+            )
+        else:
+            await clear_integration_history(session, (root_id,))
         await session.execute(
             delete(ReliableMessage).where(ReliableMessage.id == row["validation_message_id"])
         )
