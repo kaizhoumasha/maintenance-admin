@@ -1,8 +1,10 @@
 import asyncio
+import json
 import math
 import os
 import subprocess
 import sys
+import tempfile
 import time
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
@@ -112,21 +114,92 @@ def pg_url():
     url = os.environ.get("TEST_DATABASE_URL")
     if not url:
         pytest.skip("设置 TEST_DATABASE_URL 指向独立测试库后运行 PostgreSQL 测试")
-    alembic = [
-        sys.executable,
-        "-m",
-        "alembic",
-        "-x",
-        "fence_legacy_writes=true",
-        "upgrade",
-        "head",
-    ]
-    subprocess.run(
-        alembic,
-        cwd=Path(__file__).parents[1],
-        env={**os.environ, "DATABASE_URL": url},
-        check=True,
+    evidence_fd, evidence_path = tempfile.mkstemp(
+        prefix="integration-history-contract-", suffix=".json"
     )
+    os.close(evidence_fd)
+    Path(evidence_path).write_text(
+        json.dumps(
+            {
+                "api": "DRAINED",
+                "sender": "DRAINED",
+                "worker": "DRAINED",
+                "beat": "DRAINED",
+                "background": "DRAINED",
+                "one_off": "DRAINED",
+                "manual": "DRAINED",
+                "database_transactions": "DRAINED",
+                "attestation": "test-fixture",
+                "authority_acceptance": "test-fixture",
+            }
+        )
+    )
+    try:
+        subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "alembic",
+                "-x",
+                f"integration_history_contract_evidence={evidence_path}",
+                "upgrade",
+                "coarse_rack_face_optional_v1",
+            ],
+            cwd=Path(__file__).parents[1],
+            env={**os.environ, "DATABASE_URL": url},
+            check=True,
+        )
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                """
+import asyncio
+import os
+from sqlalchemy import text
+from app.database import create_database_engine
+
+async def main():
+    engine = create_database_engine(os.environ['DATABASE_URL'])
+    try:
+        async with engine.begin() as connection:
+            await connection.execute(text('''
+                CREATE TABLE IF NOT EXISTS enterprise_backend.integration_history_retirement (
+                    retired_at timestamptz NOT NULL DEFAULT now(), evidence jsonb NOT NULL
+                )
+            '''))
+            await connection.execute(text('''
+                INSERT INTO enterprise_backend.integration_history_retirement(evidence)
+                VALUES (CAST(:evidence AS jsonb))
+            '''), {'evidence': '{"source":"test-fixture"}'})
+    finally:
+        await engine.dispose()
+
+asyncio.run(main())
+                """,
+            ],
+            cwd=Path(__file__).parents[1],
+            env={**os.environ, "DATABASE_URL": url},
+            check=True,
+        )
+        subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "alembic",
+                "-x",
+                f"integration_history_contract_evidence={evidence_path}",
+                "-x",
+                "fence_legacy_writes=true",
+                "upgrade",
+                "head",
+            ],
+            cwd=Path(__file__).parents[1],
+            env={**os.environ, "DATABASE_URL": url},
+            check=True,
+        )
+    finally:
+        Path(evidence_path).unlink(missing_ok=True)
     return url
 
 

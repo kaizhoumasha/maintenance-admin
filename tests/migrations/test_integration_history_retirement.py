@@ -97,7 +97,7 @@ async def _insert_legacy_exchange(engine):
 )
 async def test_retirement_migration_requires_marker(state_migration):
     url = state_migration.engine.url.render_as_string(hide_password=False)
-    result = await run_alembic(url, "upgrade", REVISION)
+    result = await run_alembic(url, "-x", "fence_legacy_writes=true", "upgrade", REVISION)
     assert result.returncode != 0
     assert "retirement marker is missing" in result.stdout + result.stderr
     async with state_migration.engine.connect() as connection:
@@ -159,7 +159,7 @@ async def test_retirement_migration_refuses_dependencies(state_migration):
 async def test_retirement_migration_drops_empty_legacy_tables(state_migration):
     await _prepare_marker(state_migration.engine)
     url = state_migration.engine.url.render_as_string(hide_password=False)
-    result = await run_alembic(url, "upgrade", REVISION)
+    result = await run_alembic(url, "-x", "fence_legacy_writes=true", "upgrade", REVISION)
     assert result.returncode == 0, result.stdout + result.stderr
     async with state_migration.engine.connect() as connection:
         for name in TABLES:
