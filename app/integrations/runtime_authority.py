@@ -68,7 +68,7 @@ def check_reconciled(connection, *, use_runtime, query_revision=QUERY_REVISION):
         )
     if not use_runtime:
         if retired or fences or (has_runtime_tables or present) and present != len(LEGACY_TABLES):
-            raise RuntimeError("database requires INTEGRATION_RUNTIME_AUTHORITY=true")
+            raise RuntimeError("database is not in the pre-runtime migration state")
         # HTTP capture also runs in legacy authority mode.
         if query_revision == QUERY_REVISION and _has_http_direction(connection):
             raise RuntimeError("HTTP exchanges require the initiator migration")

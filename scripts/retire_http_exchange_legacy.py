@@ -230,8 +230,6 @@ async def cleanup(connection, evidence, *, apply):
 async def _run(args):
     evidence = read_evidence(args.evidence)
     settings = get_settings()
-    if not settings.INTEGRATION_RUNTIME_AUTHORITY:
-        raise RetirementRefused("独立运行证据尚未启用")
     engine = create_database_engine(settings.DATABASE_URL, hide_parameters=True)
     try:
         async with engine.begin() as connection:

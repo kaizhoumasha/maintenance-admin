@@ -82,11 +82,11 @@ async def _insert_legacy_exchange(engine):
                     capture_origin, coverage
                 ) VALUES (
                     :id, 1, 'DIAGNOSTIC', 'fixture', 'INBOUND', 'REQUEST',
-                    'fixture', :id, now(), now(), 'LIVE', 'DECLARED'
+                    'fixture', :identity, now(), now(), 'LIVE', 'DECLARED'
                 )
                 """
             ),
-            {"id": exchange_id},
+            {"id": exchange_id, "identity": exchange_id},
         )
 
 

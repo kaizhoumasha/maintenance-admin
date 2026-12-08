@@ -15,7 +15,7 @@
 - 升级前允许清理旧三表全部数据，清理后不承诺旧历史查询、回放、审计或恢复。
 - 新写入不得继续落入旧三表。
 - 旧三表删除使用数据库依赖检查和 `RESTRICT`，禁止静默级联删除。
-- 不保留 `INTEGRATION_RUNTIME_AUTHORITY` 双路径。升级完成后该开关只允许新运行权威值。
+- 不保留旧运行权威双路径。升级完成后只允许新运行权威。
 - 不修改原协议身份、可靠消息调度职责、TransportTask 业务事实职责和新运行证据语义。
 - 生产删除前必须完成可恢复备份并记录备份摘要、运行版本、迁移版本和停写状态。
 - 不新增兼容层、归档层、旧表视图或一次性历史读取 API。
@@ -245,7 +245,7 @@ git add migrations tests/migrations
 
 **Files:**
 - Modify: `app/core/config.py`
-- Modify: runtime assembly modules that read `INTEGRATION_RUNTIME_AUTHORITY`
+- Modify: runtime assembly modules that still read the retired authority switch
 - Modify: Compose and environment example files
 - Test: configuration and startup tests
 

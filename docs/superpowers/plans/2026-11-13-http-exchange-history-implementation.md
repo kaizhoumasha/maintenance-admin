@@ -10,6 +10,6 @@
 
 启用独立运行证据需要先排空旧进程，再用 `alembic -x fence_legacy_writes=true upgrade http_exchange_query_views` 完成对账、锁止旧表写入并迁移查询视图。隔离库通过改名屏蔽三张旧表来检查重放、迟到响应、补写恢复、清理保护及查询。
 
-启用 `INTEGRATION_RUNTIME_AUTHORITY` 后，旧历史接口与同名 SQL 视图从三张往来表及运行模型读取。兼容时间线由一次往来的请求、响应两侧构成，旧过程历史及其正文 UUID 省略补迁。单编号查询同时返回原运行状态。
+切换到独立运行证据后，旧历史接口与同名 SQL 视图从三张往来表及运行模型读取。兼容时间线由一次往来的请求、响应两侧构成，旧过程历史及其正文 UUID 省略补迁。单编号查询同时返回原运行状态。
 
 删除是独立操作。核对联调验收、运行版本、可恢复备份和全部旧入口后，先在实际删除窗口运行 `python -m scripts.retire_http_exchange_legacy --evidence /path/to/evidence.json`。同一命令增加 `--apply` 时重新检查证据、旧表写入围栏、活动事务及外键和视图依赖。通过后以 `RESTRICT` 删除旧表，并在同一事务保存验收编号。联调数据库未参与本阶段。
