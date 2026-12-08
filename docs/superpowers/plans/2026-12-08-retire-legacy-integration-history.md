@@ -139,7 +139,7 @@ model = NewModel if enabled() else IntegrationExchange
 
 Use the new model directly. Replace legacy evidence reads with the new evidence readers. Preserve original IDs and protocol status fields where the new model already owns them.
 
-- [ ] **Step 4: Remove old model exports**
+- [x] **Step 4: Remove old model exports**
 
 Delete the three model exports from `app/models/__init__.py` only after all runtime imports and tests are changed. Keep migration modules independent if Alembic history still imports their metadata during downgrade inspection.
 
@@ -318,7 +318,7 @@ git add scripts tests/scripts docs
 - Consumes: all prior tasks.
 - Produces: verified release candidate with old tables absent and new runtime behavior accepted.
 
-- [ ] **Step 1: Run static and unit checks**
+- [x] **Step 1: Run static and unit checks**
 
 ```bash
 uv run ruff check .
@@ -326,7 +326,7 @@ uv run ruff format --check .
 uv run pytest tests/integrations tests/services tests/tasks tests/migrations tests/scripts -q
 ```
 
-- [ ] **Step 2: Run PostgreSQL migration validation**
+- [x] **Step 2: Run PostgreSQL migration validation**
 
 Against a disposable PostgreSQL database:
 
@@ -337,15 +337,15 @@ uv run alembic check
 
 Verify `to_regclass` returns `NULL` for all three retired tables and returns valid names for the new runtime tables.
 
-- [ ] **Step 3: Verify public behavior**
+- [x] **Step 3: Verify public behavior**
 
 Check readiness, ECS command creation/result replay, WMS callback idempotency, WMS request result reading, Transport result projection, diagnostics query, retention cleanup, and callback task execution. Each check must use the new authority path.
 
-- [ ] **Step 4: Verify failure boundaries**
+- [x] **Step 4: Verify failure boundaries**
 
 Confirm that a non-empty old table, active writer, foreign-key dependency, missing backup evidence, or migration mismatch blocks the upgrade without partial deletion.
 
-- [ ] **Step 5: Record final release evidence**
+- [x] **Step 5: Record final release evidence**
 
 Record commit SHA, image digest, Alembic head, backup checksum, cleanup counts, dropped-table verification, test commands and outcomes. State that old history was intentionally discarded and cannot be recovered from the live database.
 
