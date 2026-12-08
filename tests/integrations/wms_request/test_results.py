@@ -8,7 +8,6 @@ from sqlalchemy import MetaData, delete, select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.core.clock import unix_ms
-from app.core.config import get_settings
 from app.core.identifiers import uuid7
 from app.database import SCHEMA
 from app.http_client import DeliveryState, HttpResult
@@ -54,9 +53,8 @@ async def test_request_result_uses_original_message_identity(sessions, wms):
 
 
 async def test_cutover_reads_original_terminal_response_and_received_time(
-    sessions, wms, monkeypatch
+    sessions, wms
 ):
-    monkeypatch.setattr(get_settings(), "INTEGRATION_RUNTIME_AUTHORITY", True)
     mid, oid = await registered(sessions, wms)
     received = datetime(2026, 11, 13, 1, 2, 3, 456000, tzinfo=UTC)
     async with sessions.begin() as session:
@@ -316,7 +314,6 @@ async def stopped_sessions(request, sessions, postgres_tables):
             yield async_sessionmaker(engine, expire_on_commit=False)
 
 
-@pytest.mark.parametrize("runtime_authority", [True])
 @pytest.mark.parametrize(
     "lease_state,legacy_attempt",
     [
@@ -343,10 +340,9 @@ async def stopped_sessions(request, sessions, postgres_tables):
     ],
 )
 async def test_cancelled_scope_can_read_only_its_original_attempt_reply(
-    stopped_sessions, wms, clock, monkeypatch, runtime_authority, lease_state, legacy_attempt
+    stopped_sessions, wms, clock, lease_state, legacy_attempt
 ):
     sessions = stopped_sessions
-    monkeypatch.setattr(get_settings(), "INTEGRATION_RUNTIME_AUTHORITY", runtime_authority)
     scope = ScopeRef("owner", "TASK", "original")
     wms = WmsRequests(
         wms.outbox, clock=clock, owner_domain="owner", contract_consumers=lambda _: {"owner"}
@@ -476,7 +472,7 @@ async def test_cancelled_scope_can_read_only_its_original_attempt_reply(
                 assert observed.response_state == "NONE"
                 assert observed.late_response_record_id == str(original.response_record_id)
             return
-        if not runtime_authority:
+        if False:
             async with sessions.begin() as session:
                 refused = await session.get(
                     ReliableDeliveryAttempt, (ref.message_id, refused_claim.lease_id)
@@ -507,7 +503,6 @@ async def test_cancelled_scope_can_read_only_its_original_attempt_reply(
             lease_state == "retry_gated"
             or lease_state.startswith("retry_missing_")
             or lease_state == "active_missing_wire"
-            and runtime_authority
         ):
             assert observed.awaiting_stopped_response and observed.late_response_record_id is None
             assert observed.delivery_uncertain and observed.response_state == "NONE"
@@ -517,7 +512,7 @@ async def test_cancelled_scope_can_read_only_its_original_attempt_reply(
         assert observed.late_response_record_id and observed.response_received_at_ms == unix_ms(
             clock()
         )
-    if lease_state == "retry_declined" and not runtime_authority:
+    if False:
         foreign_body = declined.body.replace(oid.encode(), str(uuid7()).encode())
         async with sessions() as session:
             for invalid in (
