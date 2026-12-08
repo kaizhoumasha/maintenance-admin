@@ -72,6 +72,7 @@ async def record_snapshot(
                 reason_code=response.diagnostic_reason,
                 operation_id=operation_uuid((response.body or {}).get("operation_id")),
                 operation=(response.body or {}).get("operation"),
+                source_revision=0,
             )
             request_state = (
                 "UNAVAILABLE" if not body_available else "PREVIEW" if truncated else "FULL"

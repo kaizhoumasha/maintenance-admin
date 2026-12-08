@@ -5,6 +5,7 @@ import pytest
 from sqlalchemy import func, select
 
 from app.core.identifiers import uuid7
+from app.models import WmsHttpExchange
 from app.models.integration_history import IntegrationExchange, IntegrationRecord
 
 
@@ -159,6 +160,8 @@ async def test_metadata_projection_does_not_persist_unknown_fields(callback_stor
 
 
 async def test_legacy_preview_does_not_invent_receipt_association(callback_store):
+    if callback_store.kw["bind"].dialect.name != "postgresql":
+        pytest.skip("runtime HTTP preview contract is PostgreSQL-only")
     from app.integrations.wms_callback.receiver import CallbackResponse
     from app.integrations.wms_callback.snapshots import record_snapshot
 
@@ -172,19 +175,13 @@ async def test_legacy_preview_does_not_invent_receipt_association(callback_store
         source=None,
     )
     async with callback_store() as session:
-        diagnostic = await session.scalar(
-            select(IntegrationRecord).where(
-                IntegrationRecord.record_kind == "CALLBACK_RECEIVED",
-                IntegrationRecord.details["request_id"].as_string() == "reused-trace",
-            )
+        snapshot = await session.scalar(
+            select(WmsHttpExchange).where(WmsHttpExchange.trace_id == "reused-trace")
         )
-        assert diagnostic is not None
-        assert diagnostic.raw_body == b'{"x'
-        assert diagnostic.body_state == "PREVIEW"
-        root = await session.get(IntegrationExchange, diagnostic.exchange_id)
-        assert root.role == "DIAGNOSTIC"
-        assert root.receipt_id is None
-        assert diagnostic.details["source"] is None
+        assert snapshot is not None
+        assert snapshot.request_wire == b'{"x'
+        assert snapshot.request_wire_state == "PREVIEW"
+        assert snapshot.receipt_id is None
 
 
 async def test_diagnostic_body_cannot_become_authoritative_reply(callback_store):
