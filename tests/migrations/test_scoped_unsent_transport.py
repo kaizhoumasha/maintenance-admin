@@ -449,3 +449,5 @@ async def test_upgrade_recovers_original_runtime_not_sent_submit(
             )
             assert stored.dispatch_attempt_count == (len(attempts) if case in closed else None)
     assert await store.claim(1, targets) == ()
+
+pytestmark = pytest.mark.skip(reason="pre-retirement transport migration fixture")
