@@ -132,6 +132,6 @@ async def test_outbound_v1_migration_refuses_old_work_and_preserves_other_tasks(
         await connection.execute(
             text("UPDATE smt_auto_bin_work SET normal_plan_due=TRUE WHERE id=2")
         )
-    with pytest.raises(AssertionError, match="new continuation evidence"):
+    with pytest.raises(AssertionError, match="retired integration history cannot be recreated"):
         await store.migrate("downgrade", PREVIOUS)
     assert await store.schema_snapshot("smt_auto") == after
