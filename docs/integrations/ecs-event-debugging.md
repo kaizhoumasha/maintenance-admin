@@ -74,12 +74,7 @@ POST 完成一次接收尝试后 HTTP 为 200；原接收器状态在 status_cod
 通过统一查询接口或无正文 SQL 视图检索，例如 PostgreSQL：
 
 ```sql
--- 退役迁移前的兼容查询示例，仅用于隔离库核对
-SELECT id, role, operation, operation_id, device_code, protocol_http_status, created_at
-FROM enterprise_backend.integration_exchange_summary
-WHERE device_code = 'RS-INPUT-ARM-01'
-  AND created_at >= CURRENT_TIMESTAMP - INTERVAL '90 days'
-ORDER BY created_at DESC, id DESC;
+退役迁移前的兼容查询示例仅用于隔离库核对。退役迁移完成后使用公开诊断接口，不直接查询旧摘要视图。
 ```
 
 这里的 `id` 为交互 UUID。启用新表后，它定位一次 HTTP 往来，原数值事件 ID 仍通过 `receipt_id` 定位。设备码使用完整值等值检索，历史空值保留。原受理资格到期后，运行事件读口返回 NOT_FOUND，已采集往来在过程留存窗口内仍可查询。
@@ -174,4 +169,4 @@ ECS HTTP 200 `{"code":200,"message":"ACK"}` 只确认接收。原设备通过公
 
 正式已注册事件在 `IntegrationExchange` 的 RECEIPT 实例中沿原受理事务保存 `event_envelope`、最小原 `event_context` 和可选 `application_ref`，handler 失败时与业务/出箱一起回滚。`get_event` / `list_point_events` 是 caller 事务内的纯读函数，不组装 runtime、不消费或补发事件；旧内容缺失明确返回 UNAVAILABLE。列表按 canonical 收据首次受理顺序，技术等价别名不刷新点位顺序。未注册/非法/超限事件沿原诊断策略，仍无未知事件 replay。
 
-原 EVENT、命令发送尝试和命令 Result 统一存入 `IntegrationRecord`，通过记录种类和原身份区分，三者的事实含义不能互相替代。当前调度引用的 canonical/前驱及点位锚点在同事务清理中受保护；TASK 终态且引用结束后按有限保存期清理，无永久业务历史。
+迁移前兼容路径将原 EVENT、命令发送尝试和命令 Result 记录在 `IntegrationRecord` 中。退役迁移完成后以新运行证据表和公开结果接口为准。当前调度引用的 canonical/前驱及点位锚点在同事务清理中受保护；TASK 终态且引用结束后按有限保存期清理，无永久业务历史。

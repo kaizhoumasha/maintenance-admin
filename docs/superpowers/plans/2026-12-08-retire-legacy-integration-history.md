@@ -8,6 +8,8 @@
 
 **Tech Stack:** Python 3.13、FastAPI、SQLAlchemy、Alembic、PostgreSQL、SQLite 测试数据库、pytest、Ruff、Docker Compose。
 
+**Status:** 代码和测试变更已提交，生产清理、运行时切换和现场验收仍需独立维护窗口证据。
+
 **Spec:** 本计划直接落实 `docs/integrations/integration-history.md` 中运行权威切换和旧三表删除边界，并取代其中“保留历史迁移/归档读取”的兼容安排。
 
 ## Global Constraints
