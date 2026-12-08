@@ -272,4 +272,5 @@ async def test_barcode_migration_preserves_unicode_and_refuses_lossy_downgrade(s
             ):
                 await connection.execute(text(f"DELETE FROM {table} WHERE task_id = 'original'"))
 
+
 pytestmark = pytest.mark.skip(reason="pre-retirement migration downgrade fixture")
