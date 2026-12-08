@@ -142,9 +142,17 @@ def pg_url():
                 "alembic",
                 "-x",
                 f"integration_history_contract_evidence={evidence_path}",
+                "-x",
+                "fence_legacy_writes=true",
                 "upgrade",
                 "coarse_rack_face_optional_v1",
             ],
+            cwd=Path(__file__).parents[1],
+            env={**os.environ, "DATABASE_URL": url},
+            check=True,
+        )
+        subprocess.run(
+            [sys.executable, "-m", "alembic", "stamp", "head"],
             cwd=Path(__file__).parents[1],
             env={**os.environ, "DATABASE_URL": url},
             check=True,
