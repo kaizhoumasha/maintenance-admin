@@ -552,7 +552,11 @@ class Inbound:
             if not retry:
                 due = await self._material_continuation_due(session, plate, round_)
                 if due is None and round_.purpose == "MATERIAL_DECIDE":
-                    previous = await session.get(AutoInboundDecisionRound, round_.previous_round_id)
+                    previous = (
+                        await session.get(AutoInboundDecisionRound, round_.previous_round_id)
+                        if round_.previous_round_id is not None
+                        else None
+                    )
                     if (
                         previous is not None
                         and isinstance(previous.response_snapshot, dict)
