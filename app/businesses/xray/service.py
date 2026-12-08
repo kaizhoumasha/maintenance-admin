@@ -36,7 +36,6 @@ from .ecs_command import (
 from .evidence import (
     command_evidence,
     event_actions,
-    fact_conflict,
     failed,
     ng_conflicts,
     select_events,
@@ -353,8 +352,6 @@ class XrayService:
             for stage, action in actions.items()
         }
         reel.conflict = reel.conflict or conflict or command_evidence(reel, actions, views)
-        if "ENTRY" in facts and not reel.conflict:
-            reel.conflict = fact_conflict(facts, actions, views)
         if "ENTRY" in facts and not reel.conflict:
             for stage in set(event_actions(facts)):
                 view = views.get(stage)
@@ -883,7 +880,7 @@ class XrayService:
             )
         return model(
             workline_code=reel.workline_code,
-            barcode=old_barcode(data),
+            barcode=data.get("new_barcode") or old_barcode(data),
             mode=data["mode"],
             new_barcode=data.get("new_barcode"),
             observed_at=event.timestamp,
