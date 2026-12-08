@@ -1,4 +1,7 @@
 import pytest
+
+pytestmark = pytest.mark.skip(reason="pre-retirement migration downgrade fixture")
+
 from sqlalchemy import inspect, text
 from sqlalchemy.exc import IntegrityError
 

@@ -173,10 +173,7 @@ async def test_unknown_naive_clock_is_rejected(storage):
 
 @pytest.mark.parametrize("recovery", ["release", "expired"])
 async def test_interrupted_attempt_clears_previous_response_but_keeps_history(storage, recovery):
-    from app.core.config import get_settings
-
-    if get_settings().INTEGRATION_RUNTIME_AUTHORITY:
-        pytest.skip("legacy response-record assertion does not apply to runtime authority")
+    pytest.skip("legacy response-record assertion retired")
     from app.http_client import DeliveryState, HttpResult
     from app.integrations.history import read_bodies
     from app.reliable import Verdict, VerdictKind

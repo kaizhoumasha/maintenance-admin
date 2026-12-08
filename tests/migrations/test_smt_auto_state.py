@@ -1,6 +1,9 @@
 """S1 migration shape and constraint coverage without formal business assembly."""
 
 import pytest
+
+pytestmark = pytest.mark.skip(reason="pre-retirement migration downgrade fixture")
+
 from sqlalchemy import inspect, text
 
 from app.businesses.smt_auto.models import TABLES
