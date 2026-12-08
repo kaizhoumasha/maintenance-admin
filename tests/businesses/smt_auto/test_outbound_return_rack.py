@@ -38,13 +38,10 @@ async def test_applied_pick_reconciliation_remains_readable_for_material_flow():
     )
 
 
-@pytest.mark.parametrize("runtime_authority", [True])
 @pytest.mark.parametrize("correction", ["recorded", "missing", "different_slot", "valid_old"])
 async def test_return_face_pick_requires_recorded_correction_of_invalid_ready(
-    outbound_host, monkeypatch, runtime_authority, correction
+    outbound_host, monkeypatch, correction
 ):
-    from app.core.config import get_settings
-
     host = outbound_host
     operation = "outbound.return_rack.work_plan@v1"
     ready = dict(
@@ -66,7 +63,6 @@ async def test_return_face_pick_requires_recorded_correction_of_invalid_ready(
         else {**ready, "reel_thickness": None, "reel_diameter": None}
     )
     racks, member_id, _ = await return_face(host, ready=original_reply, consume=False)
-    monkeypatch.setattr(get_settings(), "INTEGRATION_RUNTIME_AUTHORITY", runtime_authority)
     from sqlalchemy.ext.asyncio import async_sessionmaker
 
     from app.businesses.smt_auto.service import SmtAutoService

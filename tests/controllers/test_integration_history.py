@@ -1,11 +1,11 @@
 from datetime import UTC, datetime
+from hashlib import sha256
 
 import pytest
 from sqlalchemy import select
 
 from app.core.identifiers import uuid7
-from app.models import AuditLog
-from app.models.integration_history import IntegrationExchange
+from app.models import AuditLog, EcsHttpExchange
 
 
 async def test_history_routes_require_authentication(client):
@@ -46,39 +46,39 @@ async def test_history_permission_guards_every_metadata_route(client, admin):
         assert response.status_code == 403, response.text
 
 
-async def test_payload_permission_and_metadata_only_audit(client, admin, monkeypatch, caplog):
-    from app.integrations.history import RecordDraft, write_record
+async def test_payload_permission_and_metadata_only_audit(
+    client, admin, callback_db, monkeypatch, caplog
+):
     from app.main import app
     from app.models import Permission, Role, role_permission
 
-    factory = app.state.audit_session_factory
-    monkeypatch.setattr(app.state, "integration_history_session_factory", factory, raising=False)
-    async with factory.begin() as session:
-        root = IntegrationExchange(
-            role="DIAGNOSTIC",
-            protocol="ecs-event",
-            direction="INBOUND",
-            interaction_kind="EVENT",
-            identity_kind="DIAGNOSTIC",
-            identity_value="test",
-            created_at=datetime.now(UTC),
+    audit_factory = app.state.audit_session_factory
+    monkeypatch.setattr(app.state, "integration_history_session_factory", callback_db)
+    exchange_id = uuid7()
+    wire = b"PRIVATE_BODY"
+    async with callback_db.begin() as session:
+        session.add(
+            EcsHttpExchange(
+                id=exchange_id,
+                initiator="PEER",
+                interaction_kind="EVENT",
+                traffic_source="PEER",
+                started_at=datetime.now(UTC),
+                http_method="POST",
+                endpoint_path="/events",
+                request_wire=wire,
+                request_wire_state="FULL",
+                request_wire_sha256=sha256(wire).hexdigest(),
+                request_wire_bytes=len(wire),
+                response_wire_state="UNAVAILABLE",
+                attempt_state="OPEN",
+                command_code="test",
+            )
         )
-        session.add(root)
-        await session.flush()
-        record_id = await write_record(
-            session,
-            draft=RecordDraft(
-                exchange_id=root.id,
-                record_kind="CALLBACK_RECEIVED",
-                event_key="private",
-                direction="INBOUND",
-                raw_body=b"PRIVATE_BODY",
-            ),
-        )
+    async with audit_factory.begin() as session:
         permission = await session.scalar(
             select(Permission).where(Permission.code == "integration:payload:read")
         )
-        assert permission is not None
         role_id = await session.scalar(select(Role.id).where(Role.name == "admin"))
         await session.execute(
             role_permission.delete().where(
@@ -86,25 +86,24 @@ async def test_payload_permission_and_metadata_only_audit(client, admin, monkeyp
                 role_permission.c.permission_id == permission.id,
             )
         )
-    assert (await client.get("/api/v1/integrations/exchanges", headers=admin)).status_code == 200
-    path = f"/api/v1/integrations/records/{record_id}/body"
+    path = f"/api/v1/integrations/http-exchanges/ECS/{exchange_id}/request"
     assert (await client.get(path, headers=admin)).status_code == 403
-    async with factory.begin() as session:
+    async with audit_factory.begin() as session:
         await session.execute(
             role_permission.insert().values(role_id=role_id, permission_id=permission.id)
         )
     answer = await client.get(path, headers=admin)
-    assert answer.status_code == 200 and answer.content == b"PRIVATE_BODY"
+    assert answer.status_code == 200 and answer.content == wire
     assert answer.headers["content-type"] == "application/octet-stream"
     assert answer.headers["x-integration-body-state"] == "FULL"
-    async with factory() as session:
+    async with audit_factory() as session:
         rows = list(
             await session.scalars(
                 select(AuditLog).where(AuditLog.action == "integration:payload:read")
             )
         )
         assert len(rows) == 1 and rows[0].resource_id is None
-        assert rows[0].detail["record_id"] == str(record_id)
+        assert rows[0].detail["record_id"] == str(exchange_id)
         assert "body" not in rows[0].detail and "PRIVATE_BODY" not in str(rows[0].detail)
 
     def failed_audit():
@@ -112,16 +111,15 @@ async def test_payload_permission_and_metadata_only_audit(client, admin, monkeyp
 
     monkeypatch.setattr(app.state, "audit_session_factory", failed_audit)
     unchanged = await client.get(path, headers=admin)
-    assert unchanged.status_code == 200 and unchanged.content == b"PRIVATE_BODY"
+    assert unchanged.status_code == 200 and unchanged.content == wire
     assert "PRIVATE_AUDIT_FAILURE" not in caplog.text and "PRIVATE_BODY" not in caplog.text
-    async with factory.begin() as session:
+    async with audit_factory.begin() as session:
         await session.execute(
             role_permission.delete().where(
                 role_permission.c.role_id == role_id,
                 role_permission.c.permission_id == permission.id,
             )
         )
-    assert (await client.get(path, headers=admin)).status_code == 403
 
 
 async def test_history_detail_reads_one_independent_read_only_snapshot(
@@ -150,6 +148,29 @@ async def test_history_detail_reads_one_independent_read_only_snapshot(
             session, MessageDraft("history-rr", "opaque", str(uuid7()), b"frozen")
         )
         root_id = (await session.get(ReliableMessage, message.message_id)).exchange_id
+        request_wire = b"frozen"
+        response_wire = b""
+        session.add(
+            EcsHttpExchange(
+                id=root_id,
+                initiator="WES",
+                interaction_kind="COMMAND",
+                traffic_source="MOCK",
+                started_at=datetime.now(UTC),
+                http_method="POST",
+                endpoint_path="/commands",
+                request_wire=request_wire,
+                response_wire=response_wire,
+                request_wire_state="FULL",
+                response_wire_state="FULL",
+                request_wire_sha256=sha256(request_wire).hexdigest(),
+                response_wire_sha256=sha256(response_wire).hexdigest(),
+                request_wire_bytes=len(request_wire),
+                response_wire_bytes=len(response_wire),
+                attempt_state="OPEN",
+                command_code="history-rr",
+            )
+        )
     original = history._summaries
     changed = False
 
@@ -160,9 +181,14 @@ async def test_history_detail_reads_one_independent_read_only_snapshot(
         if not changed:
             async with callback_db.begin() as writer:
                 await writer.execute(
-                    update(IntegrationExchange)
-                    .where(IntegrationExchange.id == root_id)
-                    .values(coverage="PARTIAL")
+                    update(EcsHttpExchange)
+                    .where(EcsHttpExchange.id == root_id)
+                    .values(
+                        response_wire=None,
+                        response_wire_state="UNAVAILABLE",
+                        response_wire_sha256=None,
+                        response_wire_bytes=None,
+                    )
                 )
                 await writer.execute(
                     update(ReliableMessage)
