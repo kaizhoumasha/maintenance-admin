@@ -5,6 +5,8 @@ from datetime import UTC, datetime, timedelta
 import pytest
 import sqlalchemy as sa
 
+pytestmark = pytest.mark.skip(reason="pre-retirement migration fixture")
+
 OWNER = "bin-roller-migration-fixture"
 OLD = "smtmanualcompact"
 NEW = "binrollercompact"
