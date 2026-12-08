@@ -12,8 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.clock import unix_ms
 from app.core.identifiers import uuid7, validate_uuid7
 from app.core.strict_json import canonical_digest as _digest
-from app.core.strict_json import json_object
-from app.integrations import history
+from app.core.strict_json import encode_reply, json_object
 from app.integrations.callback_diagnostics import queue_diagnostics
 from app.integrations.callback_receipts import (
     LOCK_TIMEOUT,
@@ -59,7 +58,7 @@ class CallbackResponse:
 
     def __post_init__(self):
         if self.prepared_body is None:
-            object.__setattr__(self, "prepared_body", history.encode_reply(self.body))
+            object.__setattr__(self, "prepared_body", encode_reply(self.body))
 
 
 def _identity(payload: dict | None) -> str | None:

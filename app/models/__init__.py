@@ -7,11 +7,6 @@ from app.models.http_exchange import (
     TransportHttpExchange,
     WmsHttpExchange,
 )
-from app.models.integration_history import (
-    IntegrationExchange,
-    IntegrationRecord,
-    IntegrationReference,
-)
 from app.models.integration_runtime import (
     CallbackReceipt,
     EcsCommand,
@@ -31,7 +26,6 @@ __all__ = [
     "Device",
     "DeviceRoute",
     "WorkLine",
-    "IntegrationExchange",
     "CallbackReceipt",
     "EcsCommand",
     "EcsSendEvidence",
@@ -41,8 +35,6 @@ __all__ = [
     "WmsHttpExchange",
     "EcsHttpExchange",
     "TransportHttpExchange",
-    "IntegrationRecord",
-    "IntegrationReference",
     "AuditLog",
     "AuditLogArchive",
     "Menu",

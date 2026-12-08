@@ -25,6 +25,16 @@ def json_object(raw: bytes) -> dict | None:
     return value if isinstance(value, dict) else None
 
 
+def encode_reply(body: dict | None) -> bytes:
+    return (
+        b""
+        if body is None
+        else json.dumps(body, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode(
+            "utf-8"
+        )
+    )
+
+
 def canonical_digest(value: object) -> str:
     """规范化 JSON(键排序、无空白、拒绝 NaN)的 SHA-256,收据与任务层共用同一算法。"""
     canonical = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)

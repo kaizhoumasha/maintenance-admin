@@ -12,7 +12,6 @@ from app.core import get_settings
 from app.database import create_database_engine as create_async_engine
 from app.diagnostics import log_exception
 from app.http_client import AsyncHttpClient, HttpClient, HttpClientConfig
-from app.integrations import history as history_records
 from app.integrations.http_exchanges import reconcile_outbound
 from app.integrations.runtime_authority import require_reconciled
 from app.models.reliable import ReliableRetryBudget
@@ -37,6 +36,8 @@ async def reliable_lifespan(
     observe_delivered: Callable[[Claim, AttemptOutcome], Awaitable[None]] | None = None,
     on_delivered: Callable[[AsyncSession, OutgoingMessage], Awaitable[bool | None]] | None = None,
 ) -> AsyncIterator[Outbox | None]:
+    from app.integrations import history as history_records
+
     url = database_url or get_settings().DATABASE_URL
     pool = dict(
         pool_size=config.db_pool_size, max_overflow=0, pool_timeout=config.db_pool_timeout_s

@@ -5,7 +5,6 @@ from functools import partial
 from app.businesses import catalog
 from app.businesses.runtime import build_runtime
 from app.core import get_settings
-from app.integrations import history as history_records
 from app.integrations.ecs_command import EcsCommands
 from app.integrations.ecs_command.lifecycle import EcsLifecycle
 from app.integrations.ecs_command.protocol import PROTOCOL, EcsCommandAdapter
@@ -20,6 +19,8 @@ from app.xray_dispatch_trace import DispatchTrace, track_worker
 
 
 def _runtime(factory, business: str | None):
+    from app.integrations import history as history_records
+
     bindings, annexes = catalog.validated_command_contracts()
     commands = EcsCommands(
         None,

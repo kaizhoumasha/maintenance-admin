@@ -11,11 +11,10 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.identifiers import uuid7
-from app.core.strict_json import json_object
-from app.integrations import history
+from app.core.strict_json import encode_reply, json_object
 from app.models import CallbackReceipt
 from app.models.integration_runtime import RECEIPT_SEQUENCE
-from app.reliable.lifecycle import ensure_savepoint_transaction
+from app.reliable.lifecycle import EvidenceIntegrityError, ensure_savepoint_transaction
 
 LOCK_TIMEOUT = "5s"
 
@@ -58,7 +57,7 @@ async def save_receipt_response(
 ) -> UUID:
     receipt = await session.get(CallbackReceipt, receipt_id, with_for_update=True)
     if receipt is None or not receipt.active:
-        raise history.EvidenceIntegrityError("original receipt unavailable")
+        raise EvidenceIntegrityError("original receipt unavailable")
     if make_current:
         receipt.owner_domain = receipt.owner_domain or owner_domain
         receipt.reply_wire = prepared_body
@@ -101,11 +100,7 @@ async def insert_receipt(
     attempt_id = attempt_id or str(uuid7())
     insert = pg_insert if postgresql else sqlite_insert
     wire = (
-        None
-        if defer_response
-        else history.encode_reply(body)
-        if prepared_body is None
-        else prepared_body
+        None if defer_response else encode_reply(body) if prepared_body is None else prepared_body
     )
     return await session.scalar(
         insert(CallbackReceipt)
@@ -164,16 +159,16 @@ async def _find_receipt(
     wire = receipt.reply_wire
     if wire is None and allow_pending:
         if receipt.reply_sha256 is not None or receipt.reply_attempt_id is not None:
-            raise history.EvidenceIntegrityError("pending receipt reply metadata mismatch")
+            raise EvidenceIntegrityError("pending receipt reply metadata mismatch")
     elif wire is None or sha256(wire).hexdigest() != receipt.reply_sha256:
-        raise history.EvidenceIntegrityError("original receipt reply integrity mismatch")
+        raise EvidenceIntegrityError("original receipt reply integrity mismatch")
     return _receipt_view(receipt, wire, receipt.reply_attempt_id, allow_pending=allow_pending)
 
 
 def _receipt_view(root, wire, reply_attempt_id, *, allow_pending: bool = False):
     body = json_object(wire) if wire is not None else None
     if body is None and not allow_pending:
-        raise history.EvidenceIntegrityError("original receipt reply unavailable")
+        raise EvidenceIntegrityError("original receipt reply unavailable")
     return ReceiptView(
         root.receipt_id,
         root.id,

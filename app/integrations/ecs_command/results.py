@@ -2,8 +2,8 @@
 
 from sqlalchemy import select
 
-from app.integrations.history import EvidenceIntegrityError
 from app.models import EcsCommand, EcsResultEvidence, ReliableMessage
+from app.reliable.lifecycle import EvidenceIntegrityError
 
 
 async def get_command(session, *, owner_domain: str, command_code: str):

@@ -19,9 +19,9 @@ from app.models import (
     RuntimeRetentionHold,
     TransportTask,
 )
-from app.models import IntegrationExchange as Exchange
-from app.models import IntegrationRecord as Record
-from app.models import IntegrationReference as Reference
+from app.models.integration_history import IntegrationExchange as Exchange
+from app.models.integration_history import IntegrationRecord as Record
+from app.models.integration_history import IntegrationReference as Reference
 from app.schemas.query import parse_filter
 from app.services.filtering import FieldSpec, apply_filter
 

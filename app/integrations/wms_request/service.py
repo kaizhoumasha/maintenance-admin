@@ -11,7 +11,6 @@ from app.core import get_settings
 from app.core.clock import unix_ms
 from app.core.identifiers import validate_uuid7
 from app.core.strict_json import canonical_digest, json_object
-from app.integrations import history as history_records
 from app.integrations.model_payload import validated_model_payload
 from app.models import ReliableDeliveryAttempt, ReliableMessage
 from app.reliable import EnqueueResult, MessageDraft, MessageStatus, Outbox
@@ -46,6 +45,8 @@ class WmsRequests:
     def outbox(self) -> Outbox:
         if self._outbox is None:
             targets = parse_reliable_config(get_settings()).targets
+            from app.integrations import history as history_records
+
             self._outbox = Outbox(targets, ADAPTERS, clock=self.clock, records=history_records)
         return self._outbox
 

@@ -13,8 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.clock import unix_ms
 from app.core.identifiers import uuid7
-from app.core.strict_json import canonical_digest, json_object
-from app.integrations import history
+from app.core.strict_json import canonical_digest, encode_reply, json_object
 from app.integrations.callback_diagnostics import queue_diagnostics
 from app.integrations.callback_receipts import (
     active_receipt,
@@ -133,7 +132,7 @@ async def _persist_decision(
     received_at: datetime,
 ) -> EcsRequestResponse:
     body = {"code": 200, "message": "DECIDED", "data": response.model_dump(mode="json")}
-    prepared = history.encode_reply(body)
+    prepared = encode_reply(body)
     current = await find_receipt_state(session, OPERATION, operation_id, for_update=True)
     if current is None:
         raise RuntimeError("request receipt disappeared before decision")

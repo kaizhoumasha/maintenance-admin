@@ -20,7 +20,12 @@ from app.integrations.http_exchanges import note_response, open_attempt
 from app.integrations.http_exchanges import record_late_not_sent as record_late_not_sent
 from app.integrations.http_exchanges import reset_retry_budget as reset_retry_budget
 from app.integrations.runtime_authority import enabled
-from app.models import EcsSendEvidence, IntegrationExchange, IntegrationRecord, IntegrationReference
+from app.models import EcsSendEvidence
+from app.models.integration_history import (
+    IntegrationExchange,
+    IntegrationRecord,
+    IntegrationReference,
+)
 from app.reliable.lifecycle import (
     EvidenceIntegrityError,
     EvidencePersistenceError,
@@ -76,16 +81,6 @@ class SourceRef:
     kind: str
     identity: str
     revision: str | int | None = None
-
-
-def encode_reply(body: dict | None) -> bytes:
-    return (
-        b""
-        if body is None
-        else json.dumps(body, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode(
-            "utf-8"
-        )
-    )
 
 
 def reply_protocol_code(prepared_body: bytes) -> str | None:

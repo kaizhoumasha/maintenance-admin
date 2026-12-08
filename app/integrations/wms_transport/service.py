@@ -9,7 +9,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core import get_settings
 from app.core.identifiers import uuid7
-from app.integrations import history as history_records
 from app.models.transport import TransportTask
 from app.reliable import MessageDraft, Outbox
 from app.reliable.config import parse_reliable_config, target_config_hint, targets_for_protocol
@@ -67,6 +66,8 @@ class TransportService:
     def outbox(self) -> Outbox:
         if self._outbox is None:
             targets = parse_reliable_config(get_settings()).targets
+            from app.integrations import history as history_records
+
             self._outbox = Outbox(targets, ADAPTERS, clock=self.clock, records=history_records)
         return self._outbox
 
