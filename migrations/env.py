@@ -138,7 +138,7 @@ def _run(connection) -> None:
             context.run_migrations()
         command = getattr(context.config.cmd_opts, "cmd", None)
         if command and command[0].__name__ == "upgrade":
-            use_runtime = True
+            use_runtime = connection.dialect.name == "postgresql"
             from app.integrations.runtime_authority import (
                 PREVIOUS_QUERY_REVISION,
                 QUERY_REVISION,

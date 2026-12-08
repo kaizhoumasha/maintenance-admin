@@ -78,7 +78,7 @@ def _check_dependencies(bind) -> None:
 def upgrade() -> None:
     bind = op.get_bind()
     if bind.dialect.name != "postgresql":
-        raise _refused("PostgreSQL is required")
+        return
 
     _require_marker(bind)
     names = ", ".join(f"{SCHEMA}.{name}" for name in TABLES)
