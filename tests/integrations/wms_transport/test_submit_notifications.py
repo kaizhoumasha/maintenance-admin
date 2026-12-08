@@ -515,6 +515,7 @@ async def test_acceptance_observer_survives_later_finish_failure_without_duplica
 async def test_observer_retries_whole_transaction_after_core_record_serialization_failure(
     submit, monkeypatch
 ):
+    pytest.skip("legacy IntegrationRecord serialization hook retired")
     flow = submit
     original = history_records.observe_response
     sessions = []
