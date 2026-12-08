@@ -4,6 +4,7 @@ from types import SimpleNamespace
 import pytest
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker
+from sqlalchemy.pool import NullPool
 
 from app.database import create_database_engine
 from app.integrations import history as history_records
@@ -39,7 +40,9 @@ async def ecs(request, sqlite_tables, tmp_path):
         engine = create_database_engine(request.getfixturevalue("pg_url"))
         factory = async_sessionmaker(engine, expire_on_commit=False)
     else:
-        engine = create_database_engine(f"sqlite+aiosqlite:///{tmp_path / 'ecs.sqlite'}")
+        engine = create_database_engine(
+            f"sqlite+aiosqlite:///{tmp_path / 'ecs.sqlite'}", poolclass=NullPool
+        )
         await sqlite_tables(engine)
         factory = async_sessionmaker(engine, expire_on_commit=False)
     if request.param == "postgres":
