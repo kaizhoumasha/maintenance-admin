@@ -2,7 +2,7 @@
 
 ## 退役边界
 
-升级前清理 `integration_reference`、`integration_record`、`integration_exchange` 的全部历史数据。清理后不再支持旧历史查询、回放、归档读取或降级恢复。
+升级前清理 `integration_reference`、`integration_record`、`integration_exchange` 的全部历史数据。退役迁移完成后不再支持旧历史查询、回放、归档读取或降级恢复。
 
 ## 清理前检查
 
@@ -13,7 +13,7 @@
 
 ## 清理验证
 
-清理命令必须在一个事务中完成三张旧表的删除，并验证三张表计数均为零。任一检查失败都必须回滚全部删除。
+清理命令必须在一个事务中删除三张旧表中的数据，并验证三张表计数均为零。删除表本身由后续 Alembic 退役迁移完成。任一检查失败都必须回滚全部清理。
 
 ```sql
 SELECT count(*) FROM enterprise_backend.integration_reference;

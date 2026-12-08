@@ -69,11 +69,12 @@ POST 完成一次接收尝试后 HTTP 为 200；原接收器状态在 status_cod
 
 ### 按设备检索持久历史
 
-启用三张 HTTP 往来表后，`ecs_http_exchange.device_code` 保存原 ECS 信封设备码。原收据及幂等回复由当前运行表 `callback_receipt` 保存。设备删除、重分配或事件重报均保持原设备码和原幂等身份。切换前使用 `integration_exchange.device_code`，两种模式均可通过下方摘要视图查询。
+启用三张 HTTP 往来表后，`ecs_http_exchange.device_code` 保存原 ECS 信封设备码。原收据及幂等回复由当前运行表 `callback_receipt` 保存。设备删除、重分配或事件重报均保持原设备码和原幂等身份。退役迁移前可从 `integration_exchange.device_code` 查询兼容历史。退役迁移完成后使用新运行表和公开诊断接口，不再假设旧摘要视图存在。
 
 通过统一查询接口或无正文 SQL 视图检索，例如 PostgreSQL：
 
 ```sql
+-- 退役迁移前的兼容查询示例，仅用于隔离库核对
 SELECT id, role, operation, operation_id, device_code, protocol_http_status, created_at
 FROM enterprise_backend.integration_exchange_summary
 WHERE device_code = 'RS-INPUT-ARM-01'

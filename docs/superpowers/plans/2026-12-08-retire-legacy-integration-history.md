@@ -1,10 +1,10 @@
 # 旧三表全面退役实施计划
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **For agentic workers:** This plan records the intended implementation and the completed portions of the current branch. Remaining runtime cutover and deployment acceptance require separate verification.
 
 **Goal:** 在升级前清理 `IntegrationExchange`、`IntegrationRecord`、`IntegrationReference` 的全部历史数据，迁移运行时依赖到新权威模型，并在升级后删除旧模型、旧兼容代码和旧数据库表。
 
-**Architecture:** 运行时只使用专用的新权威表和现有 `ReliableMessage`、`TransportTask` 执行模型。旧三表只作为本次升级前待清理对象，不再提供查询、回放、迁移、归档或降级读取能力。升级采用停写窗口、数据库备份、清理准入检查、代码切换、删除旧表和新运行时验收的顺序。
+**Architecture:** 退役迁移完成后运行时只使用专用的新权威表和现有 `ReliableMessage`、`TransportTask` 执行模型。迁移前仍保留兼容模型路径。旧三表只作为本次升级前待清理对象，不再提供查询、回放、迁移、归档或降级读取能力。升级采用停写窗口、数据库备份、清理准入检查、代码切换、删除旧表和新运行时验收的顺序。
 
 **Tech Stack:** Python 3.13、FastAPI、SQLAlchemy、Alembic、PostgreSQL、SQLite 测试数据库、pytest、Ruff、Docker Compose。
 
@@ -27,12 +27,12 @@
 **Files:**
 - Modify: `docs/integrations/integration-history.md`
 - Create: `docs/testing/integration-history-retirement.md`
-- Test: `tests/scripts/test_retire_integration_history_legacy.py`
+- Test: `tests/migrations/test_integration_history_retirement.py`
 
 **Interfaces:**
 - Produces: 清理命令的准入字段、删除前检查清单和失败原因格式。
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 覆盖以下行为。
 
@@ -52,9 +52,9 @@ def test_apply_requires_explicit_confirmation():
     assert result.returncode != 0
 ```
 
-- [ ] **Step 2: Run tests and verify failure**
+- [x] **Step 2: Run tests and verify failure**
 
-Run `uv run pytest tests/scripts/test_retire_integration_history_legacy.py -q`.
+Run `uv run pytest tests/migrations/test_integration_history_retirement.py -q`.
 Expected failure because the retirement validator and command do not yet implement the new contract.
 
 - [x] **Step 3: Implement the smallest validator and command contract**
@@ -79,7 +79,7 @@ Require `legacy_rows == 0`, `old_writers == 0`, `foreign_key_dependencies == 0`,
 
 - [x] **Step 4: Run the focused tests**
 
-Run `uv run pytest tests/scripts/test_retire_integration_history_legacy.py -q`.
+Run `uv run pytest tests/migrations/test_integration_history_retirement.py -q`.
 Expected result `3 passed` or the exact number of tests added.
 
 - [x] **Step 5: Document the operational sequence**
@@ -89,7 +89,7 @@ Document stop ingress, stop API/worker/beat, drain transactions, backup, verify 
 - [x] **Step 6: Commit**
 
 ```bash
-git add docs/integrations/integration-history.md docs/testing/integration-history-retirement.md tests/scripts/test_retire_integration_history_legacy.py
+git add docs/integrations/integration-history.md docs/testing/integration-history-retirement.md tests/migrations/test_integration_history_retirement.py
 git commit -m "docs: define destructive legacy history retirement"
 ```
 
@@ -203,7 +203,7 @@ git commit -m "chore: retire legacy history backfill paths"
 ### Task 4: Add destructive cleanup migration and old-table drop
 
 **Files:**
-- Create: `migrations/versions/YYYY-MM-DD_retire_legacy_integration_history.py`
+- Create: `migrations/versions/2026-12-08_retire_legacy_integration_history.py`
 - Modify: `migrations/env.py` if retired tables currently affect autogenerate filtering
 - Test: `tests/migrations/test_integration_history_retirement.py`
 - Test: `tests/migrations/test_migration_heads.py`
@@ -281,7 +281,7 @@ git add app compose*.yml .env.example docs tests
 
 **Files:**
 - Modify: `scripts/retire_http_exchange_legacy.py` or replace with `scripts/retire_integration_history_legacy.py`
-- Test: `tests/scripts/test_retire_integration_history_legacy.py`
+- Test: `tests/migrations/test_integration_history_retirement.py`
 - Modify: deployment runbook documentation
 
 **Interfaces:**
