@@ -324,9 +324,7 @@ class SmtAutoService(AutoTaskService):
             kind, record_id = "OUTBOUND_PLATE", decision.plate_id
         if kind == "INBOUND_REPORT":
             plate_id = await session.scalar(
-                select(AutoInboundPlate.id).where(
-                    AutoInboundPlate.report_operation_id == record_id
-                )
+                select(AutoInboundPlate.id).where(AutoInboundPlate.report_operation_id == record_id)
             )
             if plate_id is None:
                 return "NOT_FOUND"
