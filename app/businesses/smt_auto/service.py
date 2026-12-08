@@ -25,6 +25,7 @@ from .inbound import PhysicalSettings
 from .locking import lock_line
 from .models import (
     AutoBinWork,
+    AutoInboundDecisionRound,
     AutoInboundPlate,
     AutoOutboundDecisionRound,
     AutoOutboundPlate,
@@ -191,8 +192,9 @@ class SmtAutoService(AutoTaskService):
                 "preceding_count": 0,
                 "preceding_ms": 0,
             }
+            kind = "OUTBOUND_DECISION" if operation.startswith("outbound.") else "INBOUND_DECISION"
             outcome = await self.advance(
-                "OUTBOUND_DECISION", operation_id, now_ms=now_ms, operation=operation, timing=timing
+                kind, operation_id, now_ms=now_ms, operation=operation, timing=timing
             )
             if outcome is not None:
                 return int(not isinstance(outcome, str))
@@ -310,6 +312,22 @@ class SmtAutoService(AutoTaskService):
             if response is None or response.response_data.get("result") != "ACCEPT":
                 return None  # Preserve the normal wakeup for other decision outcomes.
             kind, record_id = "OUTBOUND_PLATE", decision.plate_id
+        if kind == "INBOUND_DECISION":
+            decision = await session.scalar(
+                select(AutoInboundDecisionRound).where(
+                    AutoInboundDecisionRound.operation == operation,
+                    AutoInboundDecisionRound.operation_id == record_id,
+                    AutoInboundDecisionRound.purpose.in_(("MATERIAL_DECIDE", "EMPTY_DECIDE")),
+                    AutoInboundDecisionRound.unresolved,
+                )
+            )
+            if decision is None or decision.plate_id is None:
+                return "NOT_FOUND"
+            if timing is not None:
+                timing.update(plate_id=decision.plate_id, message_id=decision.message_id)
+            if await read_decision(self.wms, session, decision) is None:
+                return None
+            kind, record_id = "INBOUND_PLATE", decision.plate_id
         if kind in ("INBOUND_REPORT", "OUTBOUND_REPORT"):
             flow = self.inbound if kind == "INBOUND_REPORT" else self.outbound
             return await flow.advance_report(session, plate_id=record_id, now_ms=now_ms)

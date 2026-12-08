@@ -91,7 +91,9 @@ def wms_result_committed(
             "WMS result business association cannot be routed: operation=%s", registered.name
         )
         return
-    if business == "xray" and operation_id is not None:
+    if operation_id is not None and business == "smt_auto":
+        enqueue_business(business, operation=operation, operation_id=operation_id)
+    elif business == "xray" and operation_id is not None:
         enqueue_business(business, operation_id=operation_id)
     else:
         notify_business_committed(business)
