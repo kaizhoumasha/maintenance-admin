@@ -43,6 +43,11 @@ from .transactions import AutoS1Transactions
 
 logger = logging.getLogger(__name__)
 RACK_SOURCES = ("AUTO_INBOUND_SOURCE", "AUTO_OUTBOUND_RETURN", "AUTO_OUTBOUND_TARGET")
+INBOUND_DECISION_OPERATIONS = {
+    "putaway.material.decide@v1",
+    "putaway.source.empty_decide@v1",
+}
+INBOUND_REPORT_OPERATION = "putaway.material.movement_report@v1"
 ROLLER_RECORDS = {
     "PASSAGE": "bin_passage",
     "SCAN2_RELEASE": "bin_passage",
@@ -192,7 +197,12 @@ class SmtAutoService(AutoTaskService):
                 "preceding_count": 0,
                 "preceding_ms": 0,
             }
-            kind = "OUTBOUND_DECISION" if operation.startswith("outbound.") else "INBOUND_DECISION"
+            if operation in INBOUND_DECISION_OPERATIONS:
+                kind = "INBOUND_DECISION"
+            elif operation == INBOUND_REPORT_OPERATION:
+                kind = "INBOUND_REPORT"
+            else:
+                kind = "OUTBOUND_DECISION"
             outcome = await self.advance(
                 kind, operation_id, now_ms=now_ms, operation=operation, timing=timing
             )
@@ -312,6 +322,15 @@ class SmtAutoService(AutoTaskService):
             if response is None or response.response_data.get("result") != "ACCEPT":
                 return None  # Preserve the normal wakeup for other decision outcomes.
             kind, record_id = "OUTBOUND_PLATE", decision.plate_id
+        if kind == "INBOUND_REPORT":
+            plate_id = await session.scalar(
+                select(AutoInboundPlate.id).where(
+                    AutoInboundPlate.report_operation_id == record_id
+                )
+            )
+            if plate_id is None:
+                return "NOT_FOUND"
+            return await self.inbound.advance_report(session, plate_id=plate_id, now_ms=now_ms)
         if kind == "INBOUND_DECISION":
             decision = await session.scalar(
                 select(AutoInboundDecisionRound).where(
