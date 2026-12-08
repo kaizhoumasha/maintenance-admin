@@ -99,7 +99,6 @@ async def test_projection_failure_rolls_back_both_records_and_maintenance_contin
 async def test_missing_command_quarantines_snapshot_without_repeated_error(
     ecs, caplog, monkeypatch
 ):
-    from app.core import get_settings
     from app.integrations.runtime_authority import enabled
 
     async with ecs.factory.begin() as session:
@@ -111,7 +110,6 @@ async def test_missing_command_quarantines_snapshot_without_repeated_error(
                 select(IntegrationExchange.id).where(IntegrationExchange.role == "ECS_COMMAND")
             )
             await clear_integration_history(session, exchange_ids)
-    monkeypatch.setattr(get_settings(), "INTEGRATION_RUNTIME_AUTHORITY", True)
 
     store = MessageStore(
         ecs.factory,

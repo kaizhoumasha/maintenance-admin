@@ -5,7 +5,6 @@ import pytest
 from sqlalchemy import event, select
 
 from app.controllers import ecs_callback as ecs_controller
-from app.core.config import get_settings
 from app.core.identifiers import uuid7
 from app.integrations.ecs_callback import registry
 from app.integrations.ecs_callback.receiver import MAX_BODY_BYTES
@@ -54,7 +53,6 @@ async def test_valid_event_is_acked(callback_client, callback_store):
 
 
 async def test_runtime_scan_is_acked_and_applied_once(callback_client, callback_store, monkeypatch):
-    monkeypatch.setattr(get_settings(), "INTEGRATION_RUNTIME_AUTHORITY", True)
     calls = []
 
     @ecs_event("SCAN_COMPLETED", device_role="SCAN1", data=CallbackPayload)
