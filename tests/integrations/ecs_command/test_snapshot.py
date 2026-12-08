@@ -397,6 +397,7 @@ async def test_scope_stop_fences_snapshot_and_preserves_original_execution_evide
 async def test_unscoped_snapshot_preserves_native_dispatch_without_scope_evidence(ecs, delivery):
     from app.integrations.runtime_authority import enabled
     from app.models import EcsCommand, IntegrationExchange
+
     command_table = EcsCommand if enabled() else IntegrationExchange
 
     delivery.client.results[0] = replace(
@@ -422,9 +423,7 @@ async def test_unscoped_snapshot_preserves_native_dispatch_without_scope_evidenc
             from app.models import EcsSendEvidence
 
             assert await session.scalar(
-                select(EcsSendEvidence).where(
-                    EcsSendEvidence.command_code == command.command_code
-                )
+                select(EcsSendEvidence).where(EcsSendEvidence.command_code == command.command_code)
             )
         else:
             assert await ecs_attempt_evidence(session, command.command_code)

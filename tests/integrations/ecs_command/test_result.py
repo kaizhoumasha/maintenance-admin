@@ -257,22 +257,22 @@ async def test_result_transaction_rollback_removes_evidence_and_projection(ecs):
         assert (
             await session.scalar(
                 select(func.count())
-                    .select_from(evidence_table)
-                    .where(
-                        evidence_table.command_code == command.command_code
-                        if enabled()
-                        else evidence_table.record_kind == "RESULT_EVIDENCE"
-                    )
+                .select_from(evidence_table)
+                .where(
+                    evidence_table.command_code == command.command_code
+                    if enabled()
+                    else evidence_table.record_kind == "RESULT_EVIDENCE"
+                )
             )
             == 0
         )
         assert (
             await session.scalar(
-                    select(command_table).where(
-                        command_table.command_code == command.command_code
-                        if enabled()
-                        else command_table.role == "ECS_COMMAND"
-                    )
+                select(command_table).where(
+                    command_table.command_code == command.command_code
+                    if enabled()
+                    else command_table.role == "ECS_COMMAND"
+                )
             )
         ).status == "DISPATCHING"
 
@@ -391,9 +391,7 @@ async def test_shared_permissive_models_keep_original_result_contract(ecs):
             if enabled()
             else await read_history_body(session, row.request_record_id)
         )
-        assert json.loads(raw)["params"] == {
-            "qty": 1
-        }
+        assert json.loads(raw)["params"] == {"qty": 1}
         frozen = (
             raw,
             dict(row.route),

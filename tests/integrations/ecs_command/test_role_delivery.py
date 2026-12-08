@@ -148,6 +148,7 @@ async def test_gate_commit_precedes_configuration_and_later_attempt_is_blocked(
 async def test_loopback_only_receives_commands_from_current_configuration(role_device):
     from app.integrations.runtime_authority import enabled
     from app.models import EcsCommand
+
     ecs = role_device.ecs
     peer = FastAPI()
     received = []

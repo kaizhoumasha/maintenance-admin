@@ -42,6 +42,5 @@ def upgrade():
 
 def downgrade():
     raise CommandError(
-        "integration history contract downgrade is retired; "
-        "restore a pre-cutover backup"
+        "integration history contract downgrade is retired; restore a pre-cutover backup"
     )

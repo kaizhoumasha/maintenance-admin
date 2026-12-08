@@ -72,6 +72,5 @@ def upgrade():
 
 def downgrade():
     raise CommandError(
-        "integration history authority downgrade is retired; "
-        "restore a pre-cutover backup"
+        "integration history authority downgrade is retired; restore a pre-cutover backup"
     )

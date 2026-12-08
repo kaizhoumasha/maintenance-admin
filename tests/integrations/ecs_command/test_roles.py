@@ -130,6 +130,7 @@ async def test_role_route_selects_contract_only_after_runtime_resolution(role_ru
 async def test_invalid_role_routes_do_not_persist_commands(ecs, role_runtime, route_id):
     from app.integrations.runtime_authority import enabled
     from app.models import EcsCommand
+
     ecs.service.routes = role_runtime.routes
     ecs.service.annexes.update(role_runtime.annexes)
     role_runtime.route_id = route_id

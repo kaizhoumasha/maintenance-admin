@@ -501,6 +501,7 @@ async def test_existing_calls_preserve_frozen_retry_window(ecs, monkeypatch, sec
 
     from app.integrations.runtime_authority import enabled
     from app.models import EcsCommand, IntegrationExchange
+
     command_table = EcsCommand if enabled() else IntegrationExchange
 
     async with ecs.factory.begin() as session:

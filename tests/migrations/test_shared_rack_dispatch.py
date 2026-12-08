@@ -112,9 +112,7 @@ async def isolate_retained_manual_runtime(url, engine):
                     .values(exchange_id=exchange_id, request_record_id=request_id)
                 )
                 await session.execute(
-                    sa.update(
-                        metadata.tables["enterprise_backend.integration_exchange"]
-                    )
+                    sa.update(metadata.tables["enterprise_backend.integration_exchange"])
                     .where(
                         metadata.tables["enterprise_backend.integration_exchange"].c.id
                         == exchange_id
@@ -124,8 +122,7 @@ async def isolate_retained_manual_runtime(url, engine):
                 await session.execute(
                     sa.update(metadata.tables["enterprise_backend.integration_record"])
                     .where(
-                        metadata.tables["enterprise_backend.integration_record"].c.id
-                        == request_id
+                        metadata.tables["enterprise_backend.integration_record"].c.id == request_id
                     )
                     .values(capture_origin="BACKFILL")
                 )

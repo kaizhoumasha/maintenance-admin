@@ -189,8 +189,6 @@ async def _protected_roots(session, roots, *, runtime=False, message_ids=()):
     return protected, observed
 
 
-
-
 async def run_history_cleanup(factory, days=90, *, now=None, batch=500) -> int:
     positive(days, "INTEGRATION_HISTORY_RETENTION_DAYS")
     positive(batch, "batch")
@@ -277,6 +275,7 @@ async def run_receipt_cleanup(factory, days, *, now=None, batch=500):
                 row.reply_wire = row.reply_sha256 = None
                 total += 1
             cursor = candidates[-1].receipt_id
+
 
 def _run(cleanup, days_setting: str) -> int:
     settings = get_settings()
