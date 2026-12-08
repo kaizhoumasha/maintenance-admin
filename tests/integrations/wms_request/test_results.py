@@ -52,9 +52,7 @@ async def test_request_result_uses_original_message_identity(sessions, wms):
         assert missing.availability == "NOT_FOUND" and missing.delivery_status is None
 
 
-async def test_cutover_reads_original_terminal_response_and_received_time(
-    sessions, wms
-):
+async def test_cutover_reads_original_terminal_response_and_received_time(sessions, wms):
     mid, oid = await registered(sessions, wms)
     received = datetime(2026, 11, 13, 1, 2, 3, 456000, tzinfo=UTC)
     async with sessions.begin() as session:
