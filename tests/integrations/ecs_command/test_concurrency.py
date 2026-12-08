@@ -138,7 +138,6 @@ async def test_missing_command_quarantines_snapshot_without_repeated_error(
 async def test_missing_command_does_not_clear_started_send(ecs, caplog, monkeypatch):
     from datetime import UTC, datetime, timedelta
 
-    from app.core import get_settings
     from app.integrations.runtime_authority import enabled
 
     async with ecs.factory.begin() as session:
@@ -158,8 +157,6 @@ async def test_missing_command_does_not_clear_started_send(ecs, caplog, monkeypa
                 select(IntegrationExchange.id).where(IntegrationExchange.role == "ECS_COMMAND")
             )
             await clear_integration_history(session, exchange_ids)
-    monkeypatch.setattr(get_settings(), "INTEGRATION_RUNTIME_AUTHORITY", True)
-
     store = MessageStore(
         ecs.factory,
         lifecycles={PROTOCOL: EcsLifecycle(ecs.service)},
