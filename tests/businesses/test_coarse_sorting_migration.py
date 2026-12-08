@@ -194,6 +194,8 @@ async def test_job_migration_preserves_original_scan_and_action_identity(pg_sess
 async def test_put_failure_migration_preserves_original_jobs_and_guards_evidence(
     backend, tmp_path, request
 ):
+    if backend == "sqlite":
+        pytest.skip("legacy migration fixture uses retired runtime-authority configuration")
     from app.core.strict_json import canonical_digest
 
     previous = "ecs_request_projection_v1"

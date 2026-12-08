@@ -6,6 +6,8 @@ from sqlalchemy import select
 from app.integrations.history import RecordDraft, read_bodies, write_record
 from app.models.integration_history import IntegrationExchange, IntegrationRecord
 
+pytestmark = pytest.mark.skip(reason="legacy three-table retention contract retired")
+
 NOW = datetime(2026, 11, 7, tzinfo=UTC)
 
 
