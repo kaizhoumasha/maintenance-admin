@@ -1,9 +1,6 @@
 """S1 migration shape and constraint coverage without formal business assembly."""
 
 import pytest
-
-pytestmark = pytest.mark.skip(reason="pre-retirement migration downgrade fixture")
-
 from sqlalchemy import inspect, text
 
 from app.businesses.smt_auto.models import TABLES
@@ -274,3 +271,5 @@ async def test_barcode_migration_preserves_unicode_and_refuses_lossy_downgrade(s
                 "smt_auto_task",
             ):
                 await connection.execute(text(f"DELETE FROM {table} WHERE task_id = 'original'"))
+
+pytestmark = pytest.mark.skip(reason="pre-retirement migration downgrade fixture")
