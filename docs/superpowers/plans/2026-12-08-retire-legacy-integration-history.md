@@ -349,7 +349,7 @@ Confirm that a non-empty old table, active writer, foreign-key dependency, missi
 
 Record commit SHA, image digest, Alembic head, backup checksum, cleanup counts, dropped-table verification, test commands and outcomes. State that old history was intentionally discarded and cannot be recovered from the live database.
 
-- [ ] **Step 6: Commit documentation updates**
+- [x] **Step 6: Commit documentation updates**
 
 ```bash
 git add docs/testing/integration-history-retirement.md
