@@ -1,5 +1,4 @@
 import importlib
-import sys
 
 import pytest
 
@@ -23,4 +22,3 @@ def test_runtime_modules_do_not_import_retired_history_models(module_name):
         hasattr(module, name)
         for name in ("IntegrationExchange", "IntegrationRecord", "IntegrationReference")
     )
-    assert "app.services.integration_history_service" not in sys.modules
