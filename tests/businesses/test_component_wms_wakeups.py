@@ -267,3 +267,41 @@ def test_smt_auto_wms_result_wakeup_keeps_operation_identity(monkeypatch):
     )
 
     assert notices == [(("smt_auto",), {"operation": operation, "operation_id": operation_id})]
+
+
+def test_smt_auto_work_plan_result_uses_pending_sweep(monkeypatch):
+    from types import SimpleNamespace
+
+    operation = "putaway.work_plan@v1"
+    operation_id = "01a25270-b5ed-7e8b-b485-d9047ad66e8c"
+    monkeypatch.setattr(
+        business_wakeups,
+        "operations",
+        lambda: {
+            operation: SimpleNamespace(
+                registration_source=SimpleNamespace(local_only=False),
+            )
+        },
+    )
+    monkeypatch.setattr(business_wakeups.catalog, "progression_owner", lambda source: "smt_auto")
+    monkeypatch.setattr(
+        business_wakeups.catalog, "progressions", lambda: {"smt_auto": "scan_pending"}
+    )
+    monkeypatch.setattr(
+        business_wakeups.catalog,
+        "contract_consumers",
+        lambda key: {"smt_auto"},
+    )
+    exact = []
+    sweep = []
+    monkeypatch.setattr(
+        business_wakeups,
+        "enqueue_business",
+        lambda *args, **kwargs: exact.append((args, kwargs)),
+    )
+    monkeypatch.setattr(business_wakeups, "notify_business_committed", sweep.append)
+
+    business_wakeups.wms_result_committed(operation, "business:smt_auto", operation_id)
+
+    assert exact == []
+    assert sweep == ["smt_auto"]
