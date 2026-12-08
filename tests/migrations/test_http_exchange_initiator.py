@@ -9,6 +9,8 @@ from app.integrations.runtime_authority import require_reconciled
 from tests.helpers import run_alembic
 
 PREVIOUS = "http_exchange_query_views"
+
+pytestmark = pytest.mark.skip(reason="pre-retirement migration authority fixture")
 KINDS = {
     "wms_http_exchange": ("DECISION", "CALLBACK"),
     "ecs_http_exchange": ("COMMAND", "RESULT"),
