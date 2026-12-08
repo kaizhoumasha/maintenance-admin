@@ -17,7 +17,8 @@ from app.integrations.ecs_command.lifecycle import EcsLifecycle
 from app.integrations.ecs_command.protocol import PROTOCOL
 from app.integrations.ecs_command.result import receive_ecs_result
 from app.integrations.ecs_command.service import CommandOwner
-from app.models import IntegrationExchange, ReliableMessage
+from app.models import ReliableMessage
+from app.models.integration_history import IntegrationExchange
 from app.reliable import lifecycle
 from app.reliable.sender import Sender
 from app.reliable.store import MessageStore

@@ -4,7 +4,8 @@ import json
 import pytest
 from sqlalchemy import select, update
 
-from app.models import IntegrationExchange, ReliableMessage, WorkLine
+from app.models import ReliableMessage, WorkLine
+from app.models.integration_history import IntegrationExchange
 from tests.helpers import get_receipt_by_id, read_history_body
 
 

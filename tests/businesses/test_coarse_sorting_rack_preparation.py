@@ -10,7 +10,8 @@ from sqlalchemy import String, cast, delete, func, literal, select, true
 
 from app.businesses.coarse_sorting import composition
 from app.businesses.coarse_sorting.models import RackPreparation
-from app.models import IntegrationExchange, WorkLine
+from app.models import WorkLine
+from app.models.integration_history import IntegrationExchange
 from app.tasks.reliable_tasks import run_cleanup
 from tests.helpers import (
     allocated,

@@ -7,7 +7,7 @@ from sqlalchemy import func, select
 from app.integrations.ecs_callback import CallbackPayload, registry
 from app.integrations.ecs_callback.binding import DeviceBinding
 from app.integrations.ecs_callback.receiver import receive_ecs_event
-from app.models import IntegrationExchange
+from app.models.integration_history import IntegrationExchange
 
 
 class BinScan(CallbackPayload):

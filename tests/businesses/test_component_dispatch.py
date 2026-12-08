@@ -20,7 +20,8 @@ from app.integrations.wms_callback import registry as callbacks
 from app.integrations.wms_callback.operation import Registered
 from app.integrations.wms_callback.receiver import receive
 from app.integrations.wms_request import operation as requests
-from app.models import Device, DeviceRoute, IntegrationExchange, WorkLine
+from app.models import Device, DeviceRoute, WorkLine
+from app.models.integration_history import IntegrationExchange
 from app.services.device_bindings import resolve_binding
 from tests.helpers import add_bound_device, business_composition
 

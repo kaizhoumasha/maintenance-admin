@@ -218,7 +218,8 @@ async def callback_db(request, tmp_path, monkeypatch, sqlite_tables):
         if request.param == "postgres":
             async with factory.begin() as session:
                 from app.integrations.runtime_authority import enabled
-                from app.models import CallbackReceipt, IntegrationExchange
+                from app.models import CallbackReceipt
+                from app.models.integration_history import IntegrationExchange
                 from tests.helpers import clear_integration_history
 
                 outgoing = list(await session.scalars(select(ReliableMessage.exchange_id)))

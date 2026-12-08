@@ -15,7 +15,7 @@ from app.integrations.ecs_callback import CallbackPayload, ecs_event, registry
 from app.integrations.ecs_callback.envelope import EcsEventEnvelope
 from app.integrations.ecs_callback.receiver import MAX_BODY_BYTES, event_identity
 from app.main import app as main_app
-from app.models import IntegrationExchange
+from app.models.integration_history import IntegrationExchange
 from tests.helpers import ecs_binding
 
 URL = "/api/v1/dev/ecs/events"

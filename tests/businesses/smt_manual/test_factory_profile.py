@@ -7,7 +7,8 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from sqlalchemy import select
 
-from app.models import Device, DeviceRoute, IntegrationExchange, TransportTask, WorkLine
+from app.models import Device, DeviceRoute, TransportTask, WorkLine
+from app.models.integration_history import IntegrationExchange
 from tests.businesses.smt_manual.factory_profile import PROFILE
 from tests.helpers import manual_return_opportunity, read_history_body
 

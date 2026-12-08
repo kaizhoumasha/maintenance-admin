@@ -4,7 +4,8 @@ import pytest
 from sqlalchemy import select
 
 from app.core.identifiers import uuid7
-from app.models import AuditLog, IntegrationExchange
+from app.models import AuditLog
+from app.models.integration_history import IntegrationExchange
 
 
 async def test_history_routes_require_authentication(client):

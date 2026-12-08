@@ -68,7 +68,8 @@ async def read_receipts(session):
 
     from app.integrations.callback_receipts import find_receipt
     from app.integrations.runtime_authority import enabled
-    from app.models import CallbackReceipt, IntegrationExchange
+    from app.models import CallbackReceipt
+    from app.models.integration_history import IntegrationExchange
 
     if enabled():
         identities = list(
@@ -105,7 +106,7 @@ async def read_diagnostic_snapshots(session):
 
     from app.core.strict_json import json_object
     from app.integrations.history import read_bodies
-    from app.models import IntegrationRecord
+    from app.models.integration_history import IntegrationRecord
 
     records = list(
         await session.scalars(
@@ -160,7 +161,7 @@ async def ecs_attempt_evidence(session, command_code):
     from sqlalchemy import select
 
     from app.integrations.ecs_command.lifecycle import get_attempt_conclusions
-    from app.models import IntegrationExchange, IntegrationRecord
+    from app.models.integration_history import IntegrationExchange, IntegrationRecord
 
     exchange_id = await session.scalar(
         select(IntegrationExchange.id).where(
@@ -203,7 +204,11 @@ async def ecs_attempt_evidence(session, command_code):
 async def clear_integration_history(session, exchange_ids):
     from sqlalchemy import delete, or_, select, update
 
-    from app.models import IntegrationExchange, IntegrationRecord, IntegrationReference
+    from app.models.integration_history import (
+        IntegrationExchange,
+        IntegrationRecord,
+        IntegrationReference,
+    )
 
     exchange_ids = set(exchange_ids)
     if not exchange_ids:
@@ -1205,7 +1210,8 @@ async def business_flow_fixture(factory, monkeypatch):
     from app.integrations.wms_request import ADAPTERS, Endpoint, RequestPayload, request_operation
     from app.integrations.wms_request import operation as requests
     from app.main import app
-    from app.models import Device, DeviceRoute, IntegrationExchange, ReliableMessage, WorkLine
+    from app.models import Device, DeviceRoute, ReliableMessage, WorkLine
+    from app.models.integration_history import IntegrationExchange
     from app.reliable import Outbox
     from app.reliable.config import TargetConfig
     from app.services.device_bindings import resolve_binding
@@ -1527,7 +1533,8 @@ async def cleanup_flow_results(factory, tasks, operation_ids):
     """Remove only identities explicitly created by one public-seam fixture."""
     from sqlalchemy import delete
 
-    from app.models import IntegrationExchange, ReliableMessage, TransportTask
+    from app.models import ReliableMessage, TransportTask
+    from app.models.integration_history import IntegrationExchange
 
     async with factory.begin() as session:
         await session.execute(
@@ -1615,15 +1622,8 @@ async def formal_manual_fixture(
     from app.integrations.ecs_command.clients import DynamicClients
     from app.integrations.ecs_command.result import receive_ecs_result
     from app.integrations.wms_callback.receiver import receive
-    from app.models import (
-        Device,
-        DeviceRoute,
-        IntegrationExchange,
-        IntegrationRecord,
-        ReliableMessage,
-        TransportTask,
-        WorkLine,
-    )
+    from app.models import Device, DeviceRoute, ReliableMessage, TransportTask, WorkLine
+    from app.models.integration_history import IntegrationExchange, IntegrationRecord
     from app.reliable.sender import Sender
     from app.reliable.store import MessageStore
     from app.services.device_bindings import resolve_binding
@@ -2359,7 +2359,8 @@ def bin_roller_query(tables, key):
     from sqlalchemy import BigInteger, case, literal, select, union_all
 
     from app.integrations.runtime_authority import enabled
-    from app.models import CallbackReceipt, IntegrationExchange
+    from app.models import CallbackReceipt
+    from app.models.integration_history import IntegrationExchange
 
     receipt_model = CallbackReceipt if enabled() else IntegrationExchange
     receipt = select(
@@ -3019,7 +3020,7 @@ async def update_message_bodies(session, statement, **values):
 async def seed_transport_task(session, task):
     from app.core.identifiers import uuid7
     from app.integrations.runtime_authority import enabled
-    from app.models import IntegrationExchange
+    from app.models.integration_history import IntegrationExchange
 
     if enabled():
         task.submission_exchange_id = uuid7()
@@ -3093,11 +3094,13 @@ def copy_history_tables(metadata):
         EcsCommand,
         EcsResultEvidence,
         EcsSendEvidence,
+        ReliableDeliveryAttempt,
+        RuntimeRetentionHold,
+    )
+    from app.models.integration_history import (
         IntegrationExchange,
         IntegrationRecord,
         IntegrationReference,
-        ReliableDeliveryAttempt,
-        RuntimeRetentionHold,
     )
     from app.models.integration_runtime import RECEIPT_SEQUENCE
 
@@ -3122,7 +3125,8 @@ async def get_receipt_by_id(session, receipt_id):
 
     from app.integrations.callback_receipts import find_receipt
     from app.integrations.runtime_authority import enabled
-    from app.models import CallbackReceipt, IntegrationExchange
+    from app.models import CallbackReceipt
+    from app.models.integration_history import IntegrationExchange
 
     if enabled():
         original = await session.get(CallbackReceipt, receipt_id)

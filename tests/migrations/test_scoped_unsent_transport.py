@@ -18,12 +18,12 @@ from app.integrations.wms_transport import (
     TransportSubmitAdapter,
 )
 from app.models import (
-    IntegrationRecord,
     ReliableDeliveryAttempt,
     ReliableMessage,
     TransportHttpExchange,
     TransportTask,
 )
+from app.models.integration_history import IntegrationRecord
 from app.reliable import Outbox, ScopeRef
 from app.reliable.config import TargetConfig
 from app.reliable.sender import Sender

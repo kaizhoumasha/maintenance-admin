@@ -12,7 +12,7 @@ from sqlalchemy import event, select, text, update
 from app.core.identifiers import uuid7
 from app.integrations.ecs_command import PROTOCOL_RETRY_WINDOW
 from app.main import app
-from app.models import IntegrationExchange
+from app.models.integration_history import IntegrationExchange
 from app.reliable import DuplicateMessage
 from tests.helpers import flow_request
 

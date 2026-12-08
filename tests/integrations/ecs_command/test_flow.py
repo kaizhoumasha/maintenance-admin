@@ -6,7 +6,8 @@ from sqlalchemy import select
 
 from app.http_client import DeliveryState, HttpResult
 from app.integrations import history as history_records
-from app.models import IntegrationExchange, ReliableMessage
+from app.models import ReliableMessage
+from app.models.integration_history import IntegrationExchange
 from tests.helpers import EcsMove, read_history_body
 
 
@@ -51,7 +52,8 @@ async def make_store(ecs):
 async def test_finished_nonacceptance_replaces_open_of_same_lease(ecs):
     from datetime import UTC, datetime
 
-    from app.models import EcsCommand, IntegrationExchange
+    from app.models import EcsCommand
+    from app.models.integration_history import IntegrationExchange
     from app.reliable.store import AttemptOutcome
     from app.reliable.types import MessageStatus
 
@@ -98,7 +100,8 @@ async def test_result_replay_survives_unified_history_cleanup(ecs):
     from sqlalchemy import delete
 
     from app.integrations.ecs_command.result import receive_ecs_result
-    from app.models import EcsResultEvidence, IntegrationExchange, IntegrationRecord
+    from app.models import EcsResultEvidence
+    from app.models.integration_history import IntegrationExchange, IntegrationRecord
 
     command = await prepare(ecs)
     store = await make_store(ecs)
@@ -145,7 +148,8 @@ async def test_result_replay_survives_unified_history_cleanup(ecs):
 
 async def test_frozen_request_reference_keeps_independent_integrity(ecs):
 
-    from app.models import EcsCommand, IntegrationExchange, IntegrationRecord
+    from app.models import EcsCommand
+    from app.models.integration_history import IntegrationExchange, IntegrationRecord
 
     command = await prepare(ecs)
     async with ecs.factory.begin() as session:
@@ -861,7 +865,7 @@ async def test_http_commit_failure_rolls_back_result_receipt_and_settlement(ecs)
     from sqlalchemy import event, func
 
     from app.controllers.ecs_result import router
-    from app.models import IntegrationRecord
+    from app.models.integration_history import IntegrationRecord
 
     command = await prepare(ecs)
     store = await make_store(ecs)
@@ -980,7 +984,7 @@ async def test_missing_original_annex_returns_retryable_503_without_result_evide
     from sqlalchemy import func
 
     from app.controllers.ecs_result import router
-    from app.models import IntegrationRecord
+    from app.models.integration_history import IntegrationRecord
 
     command = await prepare(ecs)
     store = await make_store(ecs)
@@ -1039,7 +1043,7 @@ async def test_loopback_command_result_and_reference_consumption(
     from app.integrations.ecs_command.clients import DynamicClients
     from app.integrations.ecs_command.lifecycle import EcsLifecycle
     from app.integrations.ecs_command.protocol import PROTOCOL
-    from app.models import IntegrationRecord
+    from app.models.integration_history import IntegrationRecord
     from app.reliable.sender import Sender
     from app.reliable.store import MessageStore
 
@@ -1161,7 +1165,7 @@ async def test_original_gate_finish_and_result_cost_with_retained_history(ecs):
     from app.core.identifiers import uuid7
     from app.integrations.ecs_command.result import receive_ecs_result
     from app.integrations.runtime_authority import enabled
-    from app.models import IntegrationRecord
+    from app.models.integration_history import IntegrationRecord
     from app.reliable.store import AttemptOutcome
     from app.reliable.types import MessageStatus, Verdict, VerdictKind
 

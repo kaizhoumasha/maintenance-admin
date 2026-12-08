@@ -20,7 +20,7 @@ from app.integrations.ecs_callback.receiver import (
 )
 from app.integrations.ecs_callback.registry import ecs_event
 from app.integrations.wms_callback.operation import CallbackPayload
-from app.models import IntegrationExchange
+from app.models.integration_history import IntegrationExchange
 from tests.helpers import ecs_binding, legacy_ecs_receipt, read_receipts
 
 BASE = {"device_code": "D1", "event_type": "SCAN_COMPLETED", "timestamp": 1}

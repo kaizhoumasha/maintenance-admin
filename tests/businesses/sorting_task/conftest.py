@@ -49,7 +49,8 @@ async def task_flow(callback_store, monkeypatch):
     from app.integrations.wms_callback import registry as callbacks
     from app.integrations.wms_callback.receiver import receive
     from app.integrations.wms_request import operation as requests
-    from app.models import IntegrationExchange, WorkLine
+    from app.models import WorkLine
+    from app.models.integration_history import IntegrationExchange
     from tests.helpers import business_composition
 
     factory = callback_store

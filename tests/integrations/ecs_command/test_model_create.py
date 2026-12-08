@@ -21,7 +21,8 @@ from app.integrations.ecs_command import (
 from app.integrations.ecs_command.contracts import ErrorDetail
 from app.integrations.ecs_command.dev import DevEcsRoutes, LocalEcsRoutes, configure_local_ecs
 from app.integrations.ecs_command.result import receive_ecs_result
-from app.models import IntegrationExchange, ReliableMessage
+from app.models import ReliableMessage
+from app.models.integration_history import IntegrationExchange
 from tests.helpers import ecs_binding, read_history_body
 
 

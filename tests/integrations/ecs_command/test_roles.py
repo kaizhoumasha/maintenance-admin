@@ -18,7 +18,8 @@ from app.integrations.ecs_command import RoleRoutes, compile_commands, ecs_comma
 from app.integrations.ecs_command.contracts import ErrorDetail
 from app.integrations.ecs_command.declaration import command_declaration
 from app.integrations.ecs_command.routing import RouteAuthorization
-from app.models import IntegrationExchange, ReliableMessage
+from app.models import ReliableMessage
+from app.models.integration_history import IntegrationExchange
 from tests.helpers import loopback_app, simulator_sender
 
 SCAN1 = "SCAN1"

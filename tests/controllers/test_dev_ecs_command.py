@@ -9,7 +9,8 @@ from sqlalchemy import func, select
 from app.core import get_current_user
 from app.integrations import history as history_records
 from app.main import app
-from app.models import EcsCommand, IntegrationExchange, ReliableMessage
+from app.models import EcsCommand, ReliableMessage
+from app.models.integration_history import IntegrationExchange
 from app.reliable import Outbox
 from tests.helpers import read_history_body, reset_ecs_assembly
 

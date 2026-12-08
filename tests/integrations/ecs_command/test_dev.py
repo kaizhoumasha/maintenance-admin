@@ -4,7 +4,7 @@ from sqlalchemy import select
 
 from app.integrations import history as history_records
 from app.integrations.ecs_command.dev import create_debug_command
-from app.models import IntegrationExchange
+from app.models.integration_history import IntegrationExchange
 from tests.helpers import (
     EcsMove,
     ecs_history_annexes,
@@ -263,7 +263,7 @@ async def test_main_lifespan_assembles_ecs_once_with_restricted_factory(
                     "LIFT",
                 }
 
-                from app.models import IntegrationExchange
+                from app.models.integration_history import IntegrationExchange
 
                 async with ecs.factory() as session:
                     for sent_code, raw in peers.raw_requests.items():
@@ -792,7 +792,8 @@ async def test_startup_merges_history_annexes_for_original_results(
 
     import app.main as main
     import app.reliable_runtime as runtime
-    from app.models import IntegrationRecord, ReliableMessage
+    from app.models import ReliableMessage
+    from app.models.integration_history import IntegrationRecord
 
     if ecs.engine.dialect.name != "postgresql":
         pytest.skip("Application Sender uses an independent PostgreSQL connection")

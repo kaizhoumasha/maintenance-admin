@@ -13,7 +13,8 @@ import pytest
 from sqlalchemy import select, update
 
 from app import business_wakeups
-from app.models import DeviceRoute, IntegrationExchange, ReliableMessage, TransportTask, WorkLine
+from app.models import DeviceRoute, ReliableMessage, TransportTask, WorkLine
+from app.models.integration_history import IntegrationExchange
 from app.tasks.celery_app import celery_app
 from tests.helpers import manual_departure_obligation, manual_source_departure
 

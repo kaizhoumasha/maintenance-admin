@@ -13,7 +13,8 @@ from app.integrations.ecs_callback.registry import ecs_event
 from app.integrations.wms_callback import snapshots
 from app.integrations.wms_callback.operation import CallbackPayload
 from app.main import app
-from app.models import EcsHttpExchange, IntegrationExchange, IntegrationRecord
+from app.models import EcsHttpExchange
+from app.models.integration_history import IntegrationExchange, IntegrationRecord
 from tests.helpers import ecs_binding, legacy_ecs_receipt, read_diagnostic_snapshots, read_receipts
 
 PATH = "/api/v1/callback/event"
@@ -124,7 +125,7 @@ async def test_pure_replay_observation_failure_preserves_protocol_reply(
 ):
     from app.integrations import history
     from app.integrations.runtime_authority import enabled
-    from app.models import IntegrationExchange
+    from app.models.integration_history import IntegrationExchange
     from tests.helpers import read_history_body
 
     calls = []

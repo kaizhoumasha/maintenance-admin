@@ -254,7 +254,7 @@ async def test_result_before_ack_and_receipt_cleanup_keep_original_move(coarse_f
 
     from sqlalchemy import update
 
-    from app.models import IntegrationExchange
+    from app.models.integration_history import IntegrationExchange
 
     flow = coarse_forward
     row = await flow.prepare_command()
@@ -313,7 +313,8 @@ async def test_missing_original_outcome_never_registers_replacement(coarse_forwa
     from sqlalchemy import delete, select
 
     from app.integrations.runtime_authority import enabled
-    from app.models import EcsCommand, IntegrationExchange, ReliableMessage
+    from app.models import EcsCommand, ReliableMessage
+    from app.models.integration_history import IntegrationExchange
 
     flow = coarse_forward
     if stage == "command":
@@ -645,7 +646,7 @@ async def test_consumption_and_action_rollback_together(direct, monkeypatch):
 
     from app.integrations import history
     from app.integrations.runtime_authority import enabled
-    from app.models import IntegrationExchange, IntegrationRecord
+    from app.models.integration_history import IntegrationExchange, IntegrationRecord
 
     flow = direct
     row = await flow.prepare_command()

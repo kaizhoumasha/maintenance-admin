@@ -46,7 +46,8 @@ async def test_business_mismatch_never_creates_intent(flow, client):
     assert await flow.rows() == []
     async with flow.factory() as session:
         from app.integrations.runtime_authority import enabled
-        from app.models import CallbackReceipt, IntegrationExchange
+        from app.models import CallbackReceipt
+        from app.models.integration_history import IntegrationExchange
 
         receipt_table = CallbackReceipt if enabled() else IntegrationExchange
         receipt = await session.scalar(
@@ -89,7 +90,8 @@ async def test_callback_restart_preserves_original_receipt(flow, client, monkeyp
     assert await flow.rows() == [before]
     async with flow.factory() as session:
         from app.integrations.runtime_authority import enabled
-        from app.models import CallbackReceipt, IntegrationExchange
+        from app.models import CallbackReceipt
+        from app.models.integration_history import IntegrationExchange
 
         receipt_table = CallbackReceipt if enabled() else IntegrationExchange
         assert (

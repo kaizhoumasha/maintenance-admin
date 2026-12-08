@@ -36,15 +36,8 @@ from app.integrations.ecs_command.protocol import PROTOCOL, EcsCommandAdapter
 from app.integrations.ecs_command.result import receive_ecs_result
 from app.integrations.ecs_command.service import CommandOwner
 from app.integrations.wms_request import ADAPTERS, FACTS_PROTOCOL
-from app.models import (
-    Device,
-    DeviceRoute,
-    EcsCommand,
-    IntegrationRecord,
-    ReliableMessage,
-    WorkLine,
-    WorkLinePosition,
-)
+from app.models import Device, DeviceRoute, EcsCommand, ReliableMessage, WorkLine, WorkLinePosition
+from app.models.integration_history import IntegrationRecord
 from app.reliable.config import TargetConfig
 from app.reliable.store import AttemptOutcome, MessageStore
 from app.reliable.types import MessageStatus

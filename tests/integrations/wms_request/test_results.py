@@ -15,7 +15,8 @@ from app.http_client import DeliveryState, HttpResult
 from app.integrations import history
 from app.integrations.wms_request import WmsRequests
 from app.integrations.wms_request.operation import lookup
-from app.models import IntegrationRecord, ReliableDeliveryAttempt, ReliableMessage
+from app.models import ReliableDeliveryAttempt, ReliableMessage
+from app.models.integration_history import IntegrationRecord
 from app.reliable import ScopeRef, VerdictKind
 from app.reliable.lifecycle import evidence_transaction
 from app.reliable.store import AttemptOutcome, MessageStore

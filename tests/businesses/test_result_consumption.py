@@ -10,7 +10,7 @@ from sqlalchemy import event, select, text, update
 from app.integrations import history as history_records
 from app.integrations.wms_callback import receive
 from app.main import app
-from app.models import IntegrationExchange
+from app.models.integration_history import IntegrationExchange
 from tests.helpers import (
     FlowMove,
     business_flow_fixture,

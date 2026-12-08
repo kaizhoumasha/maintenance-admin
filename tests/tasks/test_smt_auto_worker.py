@@ -21,13 +21,8 @@ from app.core.identifiers import uuid7
 from app.http_client import DeliveryState, HttpResult
 from app.integrations import history as history_records
 from app.integrations.wms_request import ADAPTERS, DECISIONS_PROTOCOL
-from app.models import (
-    Device,
-    DeviceRoute,
-    IntegrationExchange,
-    ReliableMessage,
-    WorkLine,
-)
+from app.models import Device, DeviceRoute, ReliableMessage, WorkLine
+from app.models.integration_history import IntegrationExchange
 from app.reliable.config import TargetConfig
 from app.reliable.store import AttemptOutcome, MessageStore
 from app.reliable.types import MessageStatus

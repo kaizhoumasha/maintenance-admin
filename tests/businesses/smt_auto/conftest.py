@@ -40,13 +40,13 @@ from app.models import (
     EcsCommand,
     EcsResultEvidence,
     EcsSendEvidence,
-    IntegrationExchange,
     ReliableMessage,
     TransportTask,
     WorkLine,
     WorkLinePosition,
 )
 from app.models.base import Base
+from app.models.integration_history import IntegrationExchange
 from app.reliable import Outbox
 from app.reliable.config import TargetConfig
 from app.reliable.store import AttemptOutcome, MessageStore
@@ -393,7 +393,7 @@ async def s5_roller(direction_host, monkeypatch):
     from app.integrations.ecs_command.result import receive_ecs_result
     from app.integrations.ecs_command.routing import RouteAuthorization, RouteSnapshot
     from app.integrations.ecs_command.service import CommandOwner, EcsCommands
-    from app.models import IntegrationExchange
+    from app.models.integration_history import IntegrationExchange
 
     host = direction_host
     host.entry.COMPONENTS = (COMPONENT, replace(ROLLER, entry_modules=ROLLER.entry_modules[:1]))

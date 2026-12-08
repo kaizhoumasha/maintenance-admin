@@ -30,7 +30,8 @@ from app.integrations.ecs_command.lifecycle import EcsLifecycle
 from app.integrations.wms_callback import Accepted, Conflict, Duplicate, Rejected
 from app.integrations.wms_request import Endpoint, RequestPayload, WmsRequests, request_operation
 from app.main import app
-from app.models import Device, IntegrationExchange, WorkLine
+from app.models import Device, WorkLine
+from app.models.integration_history import IntegrationExchange
 from app.reliable.config import TargetConfig
 from app.reliable.sender import Sender
 from app.reliable.store import MessageStore

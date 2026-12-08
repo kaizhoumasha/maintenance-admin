@@ -80,9 +80,9 @@ async def ecs(request, sqlite_tables, tmp_path):
                 EcsCommand,
                 EcsResultEvidence,
                 EcsSendEvidence,
-                IntegrationExchange,
                 ReliableMessage,
             )
+            from app.models.integration_history import IntegrationExchange
 
             async with factory.begin() as session:
                 codes = list(

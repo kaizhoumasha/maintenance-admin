@@ -455,7 +455,7 @@ async def test_acceptance_observer_survives_later_finish_failure_without_duplica
     submit, transport_request, monkeypatch
 ):
     from app.integrations.runtime_authority import enabled
-    from app.models import IntegrationRecord
+    from app.models.integration_history import IntegrationRecord
 
     flow = submit
     outcome = flow.outcome()
@@ -543,7 +543,7 @@ async def test_observer_retries_whole_transaction_after_core_record_serializatio
 
 async def test_consumption_keeps_independent_acceptance_source_after_outbox_cleanup(submit):
     from app.integrations.runtime_authority import enabled
-    from app.models import IntegrationRecord
+    from app.models.integration_history import IntegrationRecord
 
     flow = submit
     await submission_observer(flow.rig.outbox.targets, flow.rig.factory, flow.notices.append)(

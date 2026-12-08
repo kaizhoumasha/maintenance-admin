@@ -480,7 +480,8 @@ async def roller_scans(roller_store, monkeypatch):
     from app.integrations.ecs_command.service import CommandOwner, EcsCommands
     from app.integrations.wms_callback import registry as callbacks
     from app.integrations.wms_request import operation as requests
-    from app.models import IntegrationExchange, ReliableMessage, TransportTask, WorkLine
+    from app.models import ReliableMessage, TransportTask, WorkLine
+    from app.models.integration_history import IntegrationExchange
     from app.reliable import Outbox
     from app.reliable.config import TargetConfig
     from app.reliable.store import MessageStore
@@ -853,7 +854,8 @@ async def roller_transport(roller_store):
         PROTOCOL,
         TransportService,
     )
-    from app.models import IntegrationExchange, ReliableMessage, TransportTask
+    from app.models import ReliableMessage, TransportTask
+    from app.models.integration_history import IntegrationExchange
     from app.reliable import Outbox
     from app.reliable.config import TargetConfig
 

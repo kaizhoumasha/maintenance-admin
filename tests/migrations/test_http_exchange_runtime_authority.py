@@ -36,7 +36,8 @@ from app.integrations.wms_transport.acceptance import submission_observer
 from app.integrations.wms_transport.adapter import TransportSubmitAdapter
 from app.integrations.wms_transport.protocol import PROTOCOL as TRANSPORT_PROTOCOL
 from app.integrations.wms_transport.wire import bin_move_data
-from app.models import CallbackReceipt, IntegrationExchange, IntegrationRecord, TransportTask
+from app.models import CallbackReceipt, TransportTask
+from app.models.integration_history import IntegrationExchange, IntegrationRecord
 from app.reliable import Outbox, Verdict, VerdictKind
 from app.reliable.config import TargetConfig
 from app.reliable.store import AttemptOutcome, MessageStore

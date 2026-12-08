@@ -12,7 +12,8 @@ from app.integrations.ecs_callback import registry as ecs
 from app.integrations.wms_callback import Accepted, Conflict, Rejected
 from app.integrations.wms_callback import registry as wms
 from app.main import app
-from app.models import Device, DeviceRoute, IntegrationExchange, WorkLine
+from app.models import Device, DeviceRoute, WorkLine
+from app.models.integration_history import IntegrationExchange
 from app.services.device_bindings import resolve_binding
 from app.services.workline_service import business_configuration_issue
 from tests.helpers import add_bound_device, workline_business_definition

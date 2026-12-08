@@ -3,7 +3,8 @@ from sqlalchemy import select
 from app.core.identifiers import uuid7
 from app.integrations import history as history_records
 from app.integrations.ecs_command import compile_commands
-from app.models import Device, DeviceRoute, IntegrationExchange, WorkLine
+from app.models import Device, DeviceRoute, WorkLine
+from app.models.integration_history import IntegrationExchange
 from app.services.asset_audit import AssetActor
 from app.services.device_routes import DeviceRoutes
 from app.services.device_service import delete_device
@@ -240,7 +241,7 @@ async def test_late_original_result_survives_configuration_deletion(ecs):
     from app.integrations.ecs_command.lifecycle import EcsLifecycle
     from app.integrations.ecs_command.protocol import PROTOCOL
     from app.integrations.ecs_command.result import receive_ecs_result
-    from app.models import IntegrationRecord
+    from app.models.integration_history import IntegrationRecord
     from app.reliable.store import MessageStore
 
     code = "late-directory-" + uuid7().hex

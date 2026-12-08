@@ -188,7 +188,7 @@ async def test_callback_effective_content_and_identity_drift(manual_bins):
 async def test_completion_receipt_outer_rollback_keeps_no_pending_fact(manual_bins):
     from sqlalchemy import select
 
-    from app.models import IntegrationExchange
+    from app.models.integration_history import IntegrationExchange
 
     flow = manual_bins
     await flow.ready()

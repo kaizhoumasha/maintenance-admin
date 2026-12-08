@@ -4,7 +4,7 @@ from hashlib import sha256
 import pytest
 
 from app.core.identifiers import uuid7
-from app.models import IntegrationExchange
+from app.models.integration_history import IntegrationExchange
 
 NOW = datetime(2026, 11, 7, tzinfo=UTC)
 
@@ -293,7 +293,7 @@ async def test_workline_reference_is_group_search_with_default_window(callback_s
 async def test_history_page_count_is_independent_of_reference_fanout(callback_store):
     from sqlalchemy import event
 
-    from app.models import IntegrationRecord, IntegrationReference
+    from app.models.integration_history import IntegrationRecord, IntegrationReference
     from app.schemas.integration_history import ExchangeListParams
     from app.services.integration_history_service import list_exchanges
 

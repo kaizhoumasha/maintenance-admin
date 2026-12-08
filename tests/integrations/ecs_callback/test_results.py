@@ -5,7 +5,7 @@ from sqlalchemy import select
 from app.integrations.ecs_callback import registry
 from app.integrations.ecs_callback.receiver import receive_ecs_event
 from app.integrations.wms_callback import CallbackPayload
-from app.models import IntegrationExchange
+from app.models.integration_history import IntegrationExchange
 from tests.helpers import ecs_binding
 
 

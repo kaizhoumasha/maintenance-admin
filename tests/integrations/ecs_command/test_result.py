@@ -7,7 +7,7 @@ from sqlalchemy import func, select
 from app.core.strict_json import canonical_digest
 from app.integrations import history as history_records
 from app.integrations.ecs_command.result import receive_ecs_result
-from app.models import IntegrationExchange, IntegrationRecord
+from app.models.integration_history import IntegrationExchange, IntegrationRecord
 from tests.helpers import EcsMove, read_history_body
 
 

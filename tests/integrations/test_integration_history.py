@@ -5,7 +5,7 @@ import pytest
 from sqlalchemy import func, select
 
 from app.core.identifiers import uuid7
-from app.models import IntegrationExchange, IntegrationRecord
+from app.models.integration_history import IntegrationExchange, IntegrationRecord
 
 
 async def test_duplicate_fact_requires_equal_content(callback_store):

@@ -19,13 +19,8 @@ from app.integrations.wms_transport import (
     TransportService,
     TransportSubmitAdapter,
 )
-from app.models import (
-    IntegrationExchange,
-    IntegrationReference,
-    Menu,
-    ReliableMessage,
-    TransportTask,
-)
+from app.models import Menu, ReliableMessage, TransportTask
+from app.models.integration_history import IntegrationExchange, IntegrationReference
 from app.reliable import Outbox
 from app.reliable.config import TargetConfig
 from app.reliable.testing import FakeClock

@@ -89,7 +89,7 @@ async def test_expiry_index_matches_model_and_bounded_range_scan(pg_sessions, re
         async with pg_sessions() as session:
             from hashlib import sha256
 
-            from app.models import IntegrationExchange, IntegrationRecord
+            from app.models.integration_history import IntegrationExchange, IntegrationRecord
 
             roots, records, messages = [], [], []
             for number in range(2000):
@@ -173,7 +173,7 @@ async def test_expiry_index_matches_model_and_bounded_range_scan(pg_sessions, re
         assert await store.expire_pending(2) == 0
     finally:
         async with pg_sessions() as session:
-            from app.models import IntegrationExchange
+            from app.models.integration_history import IntegrationExchange
             from tests.helpers import clear_integration_history
 
             roots = list(

@@ -7,7 +7,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.core.identifiers import uuid7
 from app.integrations import history
-from app.models import IntegrationExchange
+from app.models.integration_history import IntegrationExchange
 from app.reliable.config import TargetConfig
 from app.reliable.types import OutgoingMessage
 from tests.helpers import run_alembic

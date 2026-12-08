@@ -24,7 +24,7 @@ from app.integrations.ecs_command.dev import (
     configure_local_ecs,
 )
 from app.integrations.ecs_command.routing import RouteAuthorization
-from app.models import IntegrationExchange
+from app.models.integration_history import IntegrationExchange
 from tests.helpers import TrialPayload, ecs_binding, ecs_history_annexes
 
 

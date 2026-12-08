@@ -14,7 +14,8 @@ from sqlalchemy import delete, select
 
 from app.businesses.coarse_sorting import composition
 from app.businesses.coarse_sorting.models import CoarseSortingAction, CoarseSortingJob
-from app.models import IntegrationExchange, ReliableMessage, WorkLine
+from app.models import ReliableMessage, WorkLine
+from app.models.integration_history import IntegrationExchange
 from tests.helpers import clear_integration_history
 from tests.migration_helpers import replay_coarse_sorting_history
 

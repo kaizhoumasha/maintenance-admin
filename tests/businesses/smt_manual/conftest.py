@@ -11,14 +11,8 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 from app.core.identifiers import uuid7
 from app.database import create_database_engine
 from app.integrations import history as history_records
-from app.models import (
-    Device,
-    DeviceRoute,
-    IntegrationExchange,
-    ReliableMessage,
-    WorkLine,
-    WorkLinePosition,
-)
+from app.models import Device, DeviceRoute, ReliableMessage, WorkLine, WorkLinePosition
+from app.models.integration_history import IntegrationExchange
 from tests.helpers import clear_integration_history, set_message_bodies, update_message_bodies
 
 
@@ -47,7 +41,8 @@ async def manual_sessions(request, tmp_path, postgres_tables):
     )
     from app.businesses._components.rack_dispatch.models import RackAction, RackJob
     from app.database import SCHEMA
-    from app.models import IntegrationExchange, TransportTask
+    from app.models import TransportTask
+    from app.models.integration_history import IntegrationExchange
 
     metadata = MetaData(schema=SCHEMA)
     for model in (
@@ -403,7 +398,7 @@ async def manual_bins(manual_flow, monkeypatch):
     from app.integrations.ecs_command.routing import RouteAuthorization, RouteSnapshot
     from app.integrations.ecs_command.service import EcsCommands
     from app.integrations.wms_request import operation
-    from app.models import IntegrationExchange
+    from app.models.integration_history import IntegrationExchange
     from app.reliable import Outbox
     from app.reliable.config import TargetConfig
     from app.reliable.store import MessageStore

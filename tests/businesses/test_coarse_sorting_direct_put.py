@@ -12,7 +12,8 @@ from app.businesses.coarse_sorting import composition
 from app.businesses.coarse_sorting.service import read_scan
 from app.core.identifiers import uuid7
 from app.integrations.ecs_command import CommandOwner
-from app.models import Device, IntegrationExchange, WorkLine
+from app.models import Device, WorkLine
+from app.models.integration_history import IntegrationExchange
 from app.tasks.callback_tasks import run_history_cleanup
 from app.tasks.reliable_tasks import run_cleanup
 from tests.helpers import allocated, reach_allocate, reach_move

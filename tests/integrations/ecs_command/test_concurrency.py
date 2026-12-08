@@ -9,7 +9,8 @@ from app.integrations import history as history_records
 from app.integrations.ecs_command.lifecycle import EcsLifecycle
 from app.integrations.ecs_command.protocol import PROTOCOL
 from app.integrations.ecs_command.result import receive_ecs_result
-from app.models import EcsCommand, EcsResultEvidence, IntegrationExchange, ReliableMessage
+from app.models import EcsCommand, EcsResultEvidence, ReliableMessage
+from app.models.integration_history import IntegrationExchange
 from app.reliable.store import MessageStore
 from tests.helpers import EcsMove, clear_integration_history
 

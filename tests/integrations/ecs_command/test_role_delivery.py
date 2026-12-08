@@ -9,7 +9,8 @@ from app.integrations import history as history_records
 from app.integrations.ecs_command import compile_commands
 from app.integrations.ecs_command.lifecycle import EcsLifecycle
 from app.integrations.ecs_command.protocol import PROTOCOL
-from app.models import Device, DeviceRoute, IntegrationExchange, WorkLine
+from app.models import Device, DeviceRoute, WorkLine
+from app.models.integration_history import IntegrationExchange
 from app.reliable.store import MessageStore
 from app.services.device_routes import DeviceRoutes
 from tests.helpers import EcsMove, add_bound_device, loopback_app, simulator_sender

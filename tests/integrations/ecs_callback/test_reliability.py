@@ -12,7 +12,7 @@ from sqlalchemy import func, select
 from app.integrations.ecs_callback import CallbackPayload, registry
 from app.integrations.ecs_callback.receiver import ACK, receive_ecs_event
 from app.integrations.ecs_callback.registry import ecs_event
-from app.models import IntegrationExchange
+from app.models.integration_history import IntegrationExchange
 from tests.helpers import ecs_binding
 
 EVENT = json.dumps(

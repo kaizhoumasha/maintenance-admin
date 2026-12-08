@@ -3,7 +3,8 @@
 import pytest
 from sqlalchemy import select, update
 
-from app.models import IntegrationExchange, WorkLine
+from app.models import WorkLine
+from app.models.integration_history import IntegrationExchange
 from tests.helpers import get_receipt_by_id
 
 

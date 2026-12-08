@@ -187,7 +187,8 @@ async def test_ecs_expired_delivery_keeps_frozen_retry_window(ecs, window):
     from app.integrations.ecs_command.clients import DynamicClients
     from app.integrations.ecs_command.lifecycle import EcsLifecycle
     from app.integrations.runtime_authority import enabled
-    from app.models import EcsCommand, IntegrationExchange
+    from app.models import EcsCommand
+    from app.models.integration_history import IntegrationExchange
     from app.reliable.delivery import send_one
     from app.reliable.store import MessageStore
     from app.reliable.testing import FakeClock

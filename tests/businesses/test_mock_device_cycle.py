@@ -9,7 +9,8 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select, update
 
 from app.main import app
-from app.models import IntegrationExchange, WorkLine
+from app.models import WorkLine
+from app.models.integration_history import IntegrationExchange
 from tests.helpers import flow_request
 
 

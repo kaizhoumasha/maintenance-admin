@@ -9,7 +9,8 @@ from sqlalchemy import delete, select, text
 
 from app.http_client import DeliveryState, HttpClientConfig, HttpResult
 from app.integrations import history as history_records
-from app.models import IntegrationRecord, ReliableMessage, WorkLine
+from app.models import ReliableMessage, WorkLine
+from app.models.integration_history import IntegrationRecord
 from app.reliable import MessageDraft
 from app.reliable.types import DeliverySnapshot, DuplicateMessage
 from tests.helpers import EcsMove, read_history_body
@@ -332,7 +333,8 @@ async def test_scope_stop_fences_snapshot_and_preserves_original_execution_evide
     from app.integrations.ecs_command.lifecycle import EcsLifecycle
     from app.integrations.ecs_command.protocol import PROTOCOL
     from app.integrations.runtime_authority import enabled
-    from app.models import EcsCommand, IntegrationExchange
+    from app.models import EcsCommand
+    from app.models.integration_history import IntegrationExchange
     from app.reliable import ScopeRef
     from app.reliable.store import MessageStore
 
@@ -396,7 +398,8 @@ async def test_scope_stop_fences_snapshot_and_preserves_original_execution_evide
 
 async def test_unscoped_snapshot_preserves_native_dispatch_without_scope_evidence(ecs, delivery):
     from app.integrations.runtime_authority import enabled
-    from app.models import EcsCommand, IntegrationExchange
+    from app.models import EcsCommand
+    from app.models.integration_history import IntegrationExchange
 
     command_table = EcsCommand if enabled() else IntegrationExchange
 

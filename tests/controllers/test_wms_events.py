@@ -21,7 +21,7 @@ from app.integrations.wms_callback import (
 from app.integrations.wms_callback.dev_callback import OPERATION as EXAMPLE_OPERATION
 from app.integrations.wms_callback.dev_callback import EchoPayload, echo
 from app.main import app
-from app.models import IntegrationExchange, IntegrationRecord
+from app.models.integration_history import IntegrationExchange, IntegrationRecord
 from tests.helpers import read_diagnostic_snapshots, read_receipts
 
 PATH = "/api/v1/wms/events"

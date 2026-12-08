@@ -68,7 +68,8 @@ async def test_timeout_must_match_frozen_annex(ecs):
 
 async def test_command_and_message_share_exact_sending_deadline(ecs):
     from app.integrations.runtime_authority import enabled
-    from app.models import EcsCommand, IntegrationExchange
+    from app.models import EcsCommand
+    from app.models.integration_history import IntegrationExchange
 
     command_table = EcsCommand if enabled() else IntegrationExchange
 
@@ -93,7 +94,8 @@ async def test_pending_route_keeps_active_route_and_revocation_only_fences_old_c
     from app.integrations.ecs_command.lifecycle import EcsLifecycle
     from app.integrations.ecs_command.protocol import PROTOCOL
     from app.integrations.runtime_authority import enabled
-    from app.models import EcsCommand, IntegrationExchange
+    from app.models import EcsCommand
+    from app.models.integration_history import IntegrationExchange
     from app.reliable.store import MessageStore
 
     ecs = reference.ecs
@@ -180,7 +182,8 @@ async def test_reference_registration_and_outbox_rollback_together(reference, mo
     from sqlalchemy.exc import IntegrityError
 
     from app.integrations.runtime_authority import enabled
-    from app.models import EcsCommand, IntegrationExchange
+    from app.models import EcsCommand
+    from app.models.integration_history import IntegrationExchange
 
     ecs = reference.ecs
     command_table = EcsCommand if enabled() else IntegrationExchange
@@ -223,7 +226,7 @@ async def test_reference_registration_and_outbox_rollback_together(reference, mo
 async def test_no_single_authorized_route_or_action_has_no_side_effects(reference, case):
     from sqlalchemy import delete
 
-    from app.models import IntegrationExchange
+    from app.models.integration_history import IntegrationExchange
 
     ecs = reference.ecs
     async with ecs.factory.begin() as session:
@@ -259,7 +262,7 @@ async def test_no_single_authorized_route_or_action_has_no_side_effects(referenc
 async def test_concurrent_reference_registration_preserves_original_mapping(reference):
     import asyncio
 
-    from app.models import IntegrationExchange
+    from app.models.integration_history import IntegrationExchange
 
     ecs = reference.ecs
     if ecs.engine.dialect.name != "postgresql":
@@ -295,7 +298,8 @@ async def test_new_reference_intent_requires_current_permission_but_replay_keeps
     change,
 ):
     from app.integrations.runtime_authority import enabled
-    from app.models import EcsCommand, IntegrationExchange
+    from app.models import EcsCommand
+    from app.models.integration_history import IntegrationExchange
 
     ecs = reference.ecs
     command_table = EcsCommand if enabled() else IntegrationExchange
@@ -365,7 +369,7 @@ async def test_new_authorized_reference_intent_uses_current_version(reference):
 
 @pytest.mark.parametrize("fact", [None, {"can_register": False, "device_code": "D1", "version": 7}])
 async def test_new_action_requires_current_business_fact(reference, fact):
-    from app.models import IntegrationExchange
+    from app.models.integration_history import IntegrationExchange
 
     async def current_business(session, *, business_key):
         assert business_key == "B1"
@@ -421,7 +425,7 @@ async def test_independent_authorized_business_is_not_blocked_by_device_history(
 
 
 async def test_cancelled_draft_does_not_create_a_command(reference):
-    from app.models import IntegrationExchange
+    from app.models.integration_history import IntegrationExchange
 
     async with reference.ecs.factory.begin() as session:
         assert await reference.change(session, action_id=1, kind="cancel")
@@ -446,7 +450,8 @@ async def test_new_commands_require_protocol_retry_window(ecs, monkeypatch, seco
 
     from app.core.errors import AppError, ErrorCode
     from app.integrations.runtime_authority import enabled
-    from app.models import EcsCommand, IntegrationExchange
+    from app.models import EcsCommand
+    from app.models.integration_history import IntegrationExchange
 
     resolve = ecs.routes.resolve_declared
 
@@ -500,7 +505,8 @@ async def test_existing_calls_preserve_frozen_retry_window(ecs, monkeypatch, sec
     from datetime import timedelta
 
     from app.integrations.runtime_authority import enabled
-    from app.models import EcsCommand, IntegrationExchange
+    from app.models import EcsCommand
+    from app.models.integration_history import IntegrationExchange
 
     command_table = EcsCommand if enabled() else IntegrationExchange
 
@@ -574,7 +580,8 @@ async def test_command_reader_keeps_unflushed_local_changes_and_reads_committed_
 ):
     from app.integrations.ecs_command.results import get_command
     from app.integrations.runtime_authority import enabled
-    from app.models import EcsCommand, IntegrationExchange
+    from app.models import EcsCommand
+    from app.models.integration_history import IntegrationExchange
     from tests.helpers import EcsMove
 
     async with ecs.factory.begin() as session:

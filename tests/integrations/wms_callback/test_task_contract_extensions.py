@@ -25,7 +25,7 @@ from app.integrations.wms_callback import (
     registry,
 )
 from app.main import app
-from app.models import IntegrationExchange
+from app.models.integration_history import IntegrationExchange
 
 ERRORS = CallbackErrors("INVALID_DATA", "INVALID_ENVELOPE", "IDEMPOTENCY_CONFLICT")
 OPERATION = "isolated.plan@v1"

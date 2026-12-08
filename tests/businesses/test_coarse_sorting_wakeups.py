@@ -86,7 +86,7 @@ async def test_committed_inputs_advance_without_waiting_for_beat(coarse_forward,
 
 
 async def test_scan_rollback_does_not_wake_or_leave_a_receipt(coarse_forward, monkeypatch):
-    from app.models import IntegrationExchange
+    from app.models.integration_history import IntegrationExchange
 
     flow = instrument(coarse_forward, monkeypatch)
 
