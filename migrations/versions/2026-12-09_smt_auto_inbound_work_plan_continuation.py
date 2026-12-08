@@ -26,12 +26,14 @@ def _locked_schema(bind):
 
 
 def _require_idle(bind, prefix):
-    pending = bind.scalar(
-        sa.text(
-            f"SELECT EXISTS (SELECT 1 FROM {prefix}{PLATE} WHERE grant_kind='NEXT')"
-            f" OR EXISTS (SELECT 1 FROM {prefix}{PLATE} WHERE pending)"
-        )
+    legacy_next = bind.scalar(
+        sa.text(f"SELECT EXISTS (SELECT 1 FROM {prefix}{PLATE} WHERE grant_kind='NEXT')")
     )
+    if legacy_next:
+        raise CommandError(
+            "SMT AUTO inbound legacy NEXT grants remain; reconcile or archive them before cutover"
+        )
+    pending = bind.scalar(sa.text(f"SELECT EXISTS (SELECT 1 FROM {prefix}{PLATE} WHERE pending)"))
     if pending:
         raise CommandError("SMT AUTO inbound work is still pending; reconcile before cutover")
 
