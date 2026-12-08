@@ -174,7 +174,6 @@ async def test_runtime_retention_of_original_wms_reply(storage, delivered, monke
         ValidateBind,
     )
     from app.controllers.integration_history import get_http_body
-    from app.core.config import get_settings
     from app.core.errors import AppError, ErrorCode
     from app.core.identifiers import uuid7
     from app.integrations.history import SourceRef, link_source
@@ -182,7 +181,6 @@ async def test_runtime_retention_of_original_wms_reply(storage, delivered, monke
     from app.integrations.wms_request import ADAPTERS, WmsRequests
     from app.models import ReliableDeliveryAttempt
 
-    monkeypatch.setattr(get_settings(), "INTEGRATION_RUNTIME_AUTHORITY", True)
     rig = storage
     target = TargetConfig(rig.target.name, rig.target.base_url, "wms-decisions")
     targets = {target.name: target}
