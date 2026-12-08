@@ -27,12 +27,12 @@
 - Modify: `app/businesses/smt_auto/service.py`
 - Test: `tests/businesses/smt_auto/` 相关 wakeup 测试
 
-- [ ] 写测试证明 response 已在 reliable/history 中存在但通知丢失时，operation 精确唤醒能消费 decision round。
-- [ ] 写测试证明重复 operation notification 不创建重复 round 或重复后续 intent。
-- [ ] 运行目标测试确认先失败。
-- [ ] 让 response commit 后发布 `business_code`, `operation`, `operation_id`, `notified_at_ms`。
-- [ ] 让 SMT AUTO progression 通过 `WmsRequests.get_result` 校验并原子更新 round。
-- [ ] 运行目标测试确认通过。
+- [x] 写测试证明 response 已在 reliable/history 中存在但通知丢失时，operation 精确唤醒能消费 decision round。
+- [x] 写测试证明重复 operation notification 不创建重复 round 或重复后续 intent。
+- [x] 运行目标测试确认先失败。
+- [x] 让 response commit 后发布 `business_code`, `operation`, `operation_id`, `notified_at_ms`。
+- [x] 让 SMT AUTO progression 通过 `WmsRequests.get_result` 校验并原子更新 round。
+- [x] 运行目标测试确认通过。
 
 ### Task 2: ECS Result 消费与阶段诊断
 
@@ -75,7 +75,7 @@
 - Test: `tests/businesses/smt_auto/test_inbound.py`
 
 - [ ] 写测试证明 `source_rack_exhausted=true` 会触发 source clear/departure，而不跳过当前盘 report/release。
-- [ ] 写测试证明没有 `next_source_action` 时从同一 task 的有效 source members 选择下一架。
+- [x] 写测试证明没有 `next_source_action` 时从同一 task 的有效 source members 选择下一架。
 - [ ] 运行目标测试确认先失败。
 - [ ] 实现 departure decision 的幂等登记和原 RackDispatch 身份复用。
 - [ ] 实现下一来源架候选校验，禁止跨 task/跨 workline 接入。
