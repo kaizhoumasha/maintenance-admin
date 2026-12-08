@@ -112,10 +112,15 @@ def pg_url():
     url = os.environ.get("TEST_DATABASE_URL")
     if not url:
         pytest.skip("设置 TEST_DATABASE_URL 指向独立测试库后运行 PostgreSQL 测试")
-    alembic = [sys.executable, "-m", "alembic"]
-    if os.environ.get("INTEGRATION_RUNTIME_AUTHORITY", "true").lower() == "true":
-        alembic.extend(["-x", "fence_legacy_writes=true"])
-    alembic.extend(["upgrade", "head"])
+    alembic = [
+        sys.executable,
+        "-m",
+        "alembic",
+        "-x",
+        "fence_legacy_writes=true",
+        "upgrade",
+        "head",
+    ]
     subprocess.run(
         alembic,
         cwd=Path(__file__).parents[1],

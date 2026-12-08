@@ -51,28 +51,19 @@ def test_task_failure_still_disposes_its_engine(tmp_path):
     assert len(disposed) == 1
 
 
-@pytest.mark.parametrize("fenced", [False, True])
-async def test_worker_rejects_wrong_authority_before_consuming(tmp_path, real_redis, fenced):
+async def test_worker_rejects_unreconciled_database_before_consuming(tmp_path, real_redis):
     redis_url = os.environ["TEST_REDIS_URL"]
     queue = f"authority-{uuid4().hex}"
     producer = Celery("authority-test", broker=redis_url, set_as_current=False)
-    # Runtime authority requires reconciliation. An empty SQLite store has neither the
-    # final revision nor a fence, and stays usable in legacy mode.
     producer.send_task("users.welcome", args=["fixture"], queue=queue)
     database = tmp_path / "authority.db"
-    if fenced:
-        with sqlite3.connect(database) as connection:
-            connection.executescript("""
-                CREATE TABLE integration_exchange (id INTEGER);
-                CREATE TRIGGER integration_exchange_runtime_fence_insert
-                BEFORE INSERT ON integration_exchange
-                BEGIN SELECT RAISE(ABORT, 'integration history writes retired'); END;
-            """)
+    with sqlite3.connect(database) as connection:
+        connection.execute("CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL)")
+        connection.execute("INSERT INTO alembic_version VALUES ('stale_revision')")
     env = dict(
         os.environ,
         DATABASE_URL=f"sqlite+aiosqlite:///{database}",
         REDIS_URL=redis_url,
-        INTEGRATION_RUNTIME_AUTHORITY="false" if fenced else "true",
     )
     process = await asyncio.create_subprocess_exec(
         sys.executable,
@@ -100,12 +91,9 @@ async def test_worker_rejects_wrong_authority_before_consuming(tmp_path, real_re
                 output += line
                 assert b" ready." not in line, output.decode()
         assert await process.wait() != 0, output.decode()
-        expected = (
-            b"database requires INTEGRATION_RUNTIME_AUTHORITY=true"
-            if fenced
-            else b"integration runtime authority requires successful reconciliation"
-        )
-        assert expected in output, output.decode()
+        assert (
+            b"integration runtime authority requires successful reconciliation" in output
+        ), output.decode()
         assert await real_redis.llen(queue) == 1
     finally:
         if process.returncode is None:

@@ -8,7 +8,6 @@ from sqlalchemy import select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
-from app.core.config import get_settings
 from app.core.identifiers import uuid7
 from app.integrations.runtime_authority import require_reconciled
 from app.models import (
@@ -34,12 +33,11 @@ from tests.helpers import run_alembic
 
 
 @pytest.fixture
-async def cutover(state_migration, monkeypatch):
+async def cutover(state_migration):
     url = state_migration.engine.url.render_as_string(hide_password=False)
     result = await run_alembic(url, "-x", "fence_legacy_writes=true", "upgrade", "head")
     assert result.returncode == 0, result.stdout + result.stderr
     factory = async_sessionmaker(state_migration.engine, expire_on_commit=False)
-    monkeypatch.setattr(get_settings(), "INTEGRATION_RUNTIME_AUTHORITY", True)
     await require_reconciled(factory)
     return factory
 
@@ -49,9 +47,8 @@ async def cutover(state_migration, monkeypatch):
     [("TEST_HISTORY_MIGRATION_DATABASE_URL", "postgresql", "http_exchange_runtime_authority")],
     indirect=True,
 )
-async def test_view_migration_preserves_existing_metadata_grants(state_migration, monkeypatch):
+async def test_view_migration_preserves_existing_metadata_grants(state_migration):
     engine = state_migration.engine
-    monkeypatch.setattr(get_settings(), "INTEGRATION_RUNTIME_AUTHORITY", True)
     with pytest.raises(RuntimeError, match="successful reconciliation"):
         await require_reconciled(async_sessionmaker(engine))
     role = "history_existing_" + uuid7().hex
@@ -488,9 +485,6 @@ async def test_retirement_refuses_dependencies_then_drops_only_old_tables(
     async with engine.begin() as connection:
         await retire(connection, evidence, apply=True)
     await require_reconciled(cutover)
-    monkeypatch.setattr(get_settings(), "INTEGRATION_RUNTIME_AUTHORITY", False)
-    with pytest.raises(RuntimeError, match="requires INTEGRATION_RUNTIME_AUTHORITY=true"):
-        await require_reconciled(cutover)
     async with engine.connect() as connection:
         for name in TABLES:
             assert (

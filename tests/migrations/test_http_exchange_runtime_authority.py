@@ -10,7 +10,6 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.businesses._components.sorting_task.contracts import Cancel
-from app.core.config import get_settings
 from app.core.identifiers import uuid7
 from app.http_client import DeliveryState, HttpResult
 from app.integrations import history
@@ -230,8 +229,6 @@ async def test_upgrade_requires_fenced_cutover_and_reconciles_messages_added_bet
     assert plain.returncode
     assert "requires -x fence_legacy_writes=true" in plain.stdout + plain.stderr
 
-    monkeypatch.setattr(get_settings(), "INTEGRATION_RUNTIME_AUTHORITY", True)
-
     async def forbidden(_factory):
         pytest.fail("worker entered business work before database admission")
 
@@ -247,13 +244,6 @@ async def test_upgrade_requires_fenced_cutover_and_reconciles_messages_added_bet
     accepted = await run_alembic(url, "-x", "fence_legacy_writes=true", "upgrade", "head")
     assert accepted.returncode == 0, accepted.stdout + accepted.stderr
     await require_reconciled(factory)
-    wrong_mode = await run_alembic(
-        url, "upgrade", "head", environment={"INTEGRATION_RUNTIME_AUTHORITY": "false"}
-    )
-    assert wrong_mode.returncode
-    assert "database requires INTEGRATION_RUNTIME_AUTHORITY=true" in (
-        wrong_mode.stdout + wrong_mode.stderr
-    )
     async with factory() as session:
         assert await session.scalar(text("SELECT frozen_request_wire FROM reliable_message")) == raw
 
@@ -435,7 +425,6 @@ async def test_runtime_reconciliation_blocks_activation(state_migration, damage,
     )
     assert failed.returncode != 0
     assert expected in failed.stdout + failed.stderr
-    monkeypatch.setattr(get_settings(), "INTEGRATION_RUNTIME_AUTHORITY", True)
     with pytest.raises(RuntimeError, match="successful reconciliation"):
         await require_reconciled(factory)
     async with factory() as session:
@@ -545,7 +534,6 @@ async def test_replay_and_recovery_with_generic_history_inaccessible(state_migra
         "head",
     )
     assert migration.returncode == 0, migration.stdout + migration.stderr
-    monkeypatch.setattr(get_settings(), "INTEGRATION_RUNTIME_AUTHORITY", True)
     await require_reconciled(factory)
     registration = registry.lookup(operation)
     monkeypatch.setitem(registry._registry, operation, replace(registration, data_model=Cancel))
@@ -909,7 +897,6 @@ async def test_ecs_result_reset_cutover_requires_unique_audited_evidence(
         return
 
     assert result.returncode == 0, result.stdout + result.stderr
-    monkeypatch.setattr(get_settings(), "INTEGRATION_RUNTIME_AUTHORITY", True)
     await require_reconciled(factory)
     async with factory.begin() as session:
         stored = await session.get(EcsCommand, command.command_code)

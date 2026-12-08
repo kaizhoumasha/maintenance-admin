@@ -370,17 +370,9 @@ async def run_alembic(url, *arguments, environment=None):
         [sys.executable, "-m", "alembic", *arguments],
         cwd=Path(__file__).parents[1],
         env={
-            **{
-                key: value
-                for key, value in os.environ.items()
-                if key != "INTEGRATION_RUNTIME_AUTHORITY"
-            },
+            **os.environ,
             "DATABASE_URL": url,
-            **{
-                key: value
-                for key, value in (environment or {}).items()
-                if key != "INTEGRATION_RUNTIME_AUTHORITY"
-            },
+            **(environment or {}),
         },
         capture_output=True,
         text=True,
