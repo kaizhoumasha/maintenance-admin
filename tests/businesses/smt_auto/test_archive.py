@@ -141,20 +141,6 @@ async def test_completed_archive_removes_closed_plate_dependency_chain(auto_rece
         session.add(decision)
         await session.flush()
         plate.final_decision_round_id = decision.id
-        session.add(
-            AutoInboundPlate(
-                task_id="plate-task",
-                bin_work_id=work.id,
-                grant_kind="NEXT",
-                grant_parent_plate_id=plate.id,
-                grant_snapshot={},
-                source_locator={},
-                source_params={},
-                source_arrival_snapshot={},
-                pick_call_key="next",
-                pending=False,
-            )
-        )
     async with host.factory.begin() as session:
         assert await archive.clean(session, task_id="plate-task", now_ms=100 + RETENTION_MS)
         for model in (AutoInboundPlate, AutoInboundDecisionRound, AutoBinWork):

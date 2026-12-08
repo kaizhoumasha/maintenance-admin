@@ -4,7 +4,7 @@
 
 2026 年 12 月 7 日至 8 日的 KT11 联调暴露出一条具有系统性代表性的跨系统闭环断链：WMS 的 `putaway.material.decide@v1` 结果已经写入 `wms_http_exchange` 和 `reliable_message`，但 SMT AUTO 的 `AutoInboundDecisionRound` 没有被消费；人工恢复 ARM01 ECS Command 后，ECS 已返回真实 `PUT_FINISHED` Result，但盘片仍未生成 movement report，料箱也未释放。
 
-同一任务还存在两个来源架。`110007` 取尽后，WMS 返回了 `source_rack_exhausted=true`，但没有 `next_source_action`。当前实现只在 response 中带有 `next_source_action` 时创建后继盘片，因此没有继续切换到仍在 `STATION_B/OUT52` 的 `110013`。来源架离场和下一来源架切换没有形成稳定的业务推进链。
+同一任务还存在两个来源架。`110007` 取尽后，WMS 返回了 `source_rack_exhausted=true` 后，系统必须重新请求 `putaway.work_plan@v1`，再由 WMS 授权仍在 `STATION_B/OUT52` 的 `110013`。来源架离场和下一来源架切换没有形成稳定的业务推进链。
 
 本设计面向所有 `smt_auto` AUTO 入库任务，KT11 只是故障样本。设计沿用现有 WMS request、ECS command、Integration History、BIN_Roller 和 RackDispatch，不新增跨业务调度器，不删除历史身份，不把人工清线或设备 ACK 直接写成业务完成。
 
@@ -168,13 +168,14 @@ plate closed + bin release eligible
 
 当当前盘关闭且 source rack 已取尽时，下一来源架选择顺序如下：
 
-1. 优先使用 WMS response 中经过严格校验的 `next_source_action`。
-2. 缺少 `next_source_action` 时，从当前 task 的有效 `smt_auto_inbound_source_member` 读取未撤回、未完成的其他来源架。
-3. 按 `plan_revision`、`rack_array_index` 和有效 source binding 选择下一架。
-4. 选择结果必须通过当前任务、工作线、RackJob、位置和 source binding 校验。
-5. 没有可用下一架时，任务进入等待当前来源架离场或等待新 WMS work plan 的状态。
+1. 当前盘完成后统一重新请求 `putaway.work_plan@v1`。
+2. WMS 返回下一盘 `READY`、`WAIT` 或 `NO_WORK`。
+3. `READY` 时使用当前 task 的 source binding 和新授权创建下一盘。
+4. `WAIT` 时保留料箱和当前 work plan pending。
+5. `NO_WORK` 时进入料箱释放判断。
+6. 选择结果必须通过当前任务、工作线、RackJob、位置和 source binding 校验。
 
-不得只因为 `next_source_action` 缺失就停止整个任务，也不得把其他任务的 source member 接入当前任务。
+`putaway.material.decide@v1` 不再返回或消费后续取料动作。
 
 ## WMS response wakeup
 
@@ -266,7 +267,7 @@ AND 没有未决后继 plate
 AND Bin_Roller 原始 arrival 仍与 task/bin/scan2 identity 匹配
 ```
 
-`next_source_action` 缺失不能阻止当前料箱释放。
+当前料箱是否释放由下一次 work plan 的 `NO_WORK` 结果决定。
 
 ### Report failure
 
@@ -433,7 +434,7 @@ worker 不得只返回数字而没有阶段原因。
 - PUT_FINISHED 生成唯一 movement report。
 - report response 未到时保持 pending。
 - report 成功后释放 bin。
-- 没有 next_source_action 时当前 bin 仍能释放。
+- work plan 返回 NO_WORK 后当前 bin 能释放。
 - 已完成当前盘但存在另一来源架时不错误关闭 task。
 
 ### Rack transition
@@ -526,7 +527,7 @@ KT11 场景只是最小复现。正式验收必须覆盖所有 AUTO inbound work
 
 - WMS response 已存在时，SMT AUTO 最迟在一次 Beat 周期内完成业务 round 消费。
 - ECS 有效 `PUT_FINISHED` Result 已存在时，最迟在一次 advance 内写入 plate put consumption。
-- 盘片 report 和料箱 release 不依赖 `next_source_action`。
+- 盘片 report 和料箱 release 依赖当前盘收口及 work plan 的 NO_WORK。
 - 来源架取尽后能够独立完成 departure，并切换到任务内有效的下一来源架。
 - 同一 operation、command、plate、report、departure 在重放和并发下最多产生一个业务事实。
 - 所有阻塞状态都有可定位的结构化 reason。

@@ -249,22 +249,15 @@ class AutoInboundPlate(Base):
             ),
             sqlite_where=text("report_message_id IS NOT NULL AND report_consumed_at_ms IS NULL"),
         ),
-        CheckConstraint("grant_kind IN ('READY','NEXT','RETRY')", name="inbound_plate_grant"),
+        CheckConstraint("grant_kind IN ('READY','RETRY')", name="inbound_plate_grant"),
         CheckConstraint(
-            "(grant_kind = 'NEXT' AND grant_parent_plate_id IS NOT NULL AND "
-            "grant_round_id IS NULL) OR (grant_kind IN ('READY','RETRY') AND "
-            "grant_round_id IS NOT NULL AND grant_parent_plate_id IS NULL)",
+            "grant_round_id IS NOT NULL",
             name="inbound_plate_grant_origin",
         ),
         ForeignKeyConstraint(
             ["grant_round_id", "task_id"],
             ["smt_auto_inbound_decision_round.id", "smt_auto_inbound_decision_round.task_id"],
             name="inbound_plate_round_fk",
-        ),
-        ForeignKeyConstraint(
-            ["grant_parent_plate_id", "task_id"],
-            ["smt_auto_inbound_plate.id", "smt_auto_inbound_plate.task_id"],
-            name="inbound_plate_parent_fk",
         ),
         CheckConstraint("bin_work_id IS NOT NULL", name="inbound_plate_subject"),
     )
@@ -278,7 +271,6 @@ class AutoInboundPlate(Base):
     target_preparation_action_id: Mapped[str | None] = mapped_column(String(100))
     grant_kind: Mapped[str] = mapped_column(String(20))
     grant_round_id: Mapped[int | None] = mapped_column(unique=True)
-    grant_parent_plate_id: Mapped[int | None] = mapped_column(unique=True)
     grant_snapshot: Mapped[dict] = mapped_column(JSON)
     source_locator: Mapped[dict] = mapped_column(JSON)
     source_params: Mapped[dict] = mapped_column(JSON)
@@ -294,7 +286,6 @@ class AutoInboundPlate(Base):
     pick_result_snapshot: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
     empty_observation: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
     target_snapshot: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
-    next_source_action: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
     put_result_snapshot: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
     report_data: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
     report_response: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))

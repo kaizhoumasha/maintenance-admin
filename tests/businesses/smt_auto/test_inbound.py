@@ -282,18 +282,8 @@ async def inbound_host(s5_roller, request, monkeypatch):
             sys.modules[name].__dict__.update(namespace)
 
 
-@pytest.mark.parametrize(
-    "next_invalid,put_failed",
-    [
-        (False, False),
-        (True, False),
-        ("VALID", False),
-        (False, True),
-    ],
-)
-async def test_one_normal_plate_original_public_physical_report_chain(
-    inbound_host, next_invalid, put_failed
-):
+@pytest.mark.parametrize("put_failed", [False, True])
+async def test_one_normal_plate_original_public_physical_report_chain(inbound_host, put_failed):
     host = inbound_host
     source = dict(
         rack_id="rack",
@@ -355,10 +345,6 @@ async def test_one_normal_plate_original_public_physical_report_chain(
         reel_totalthickness=0,
     )
     decision = dict(result="ACCEPT", target=target)
-    if next_invalid:
-        decision["next_source_action"] = (
-            source if next_invalid == "VALID" else {"rack_id": "unconfirmed"}
-        )
     await host.settle("putaway.material.decide@v1", decision)
     async with host.factory.begin() as session:
         plate = await host.inbound.advance(session, work_line_id=1, plate_id=plate_id, now_ms=60)
@@ -407,12 +393,7 @@ async def test_one_normal_plate_original_public_physical_report_chain(
         plate = await host.inbound.advance_report(session, plate_id=plate_id, now_ms=80)
         assert await host.inbound.closed(session, plate)
         work = await session.get(AutoBinWork, host.work_id)
-        assert await host.inbound.bin_closed(session, work) is (not next_invalid)
-        if next_invalid:
-            assert await session.scalar(select(func.count()).select_from(AutoInboundPlate)) == (
-                2 if next_invalid == "VALID" else 1
-            )
-            return
+        assert await host.inbound.bin_closed(session, work)
         for now in (81, 90):
             await host.inbound.advance(session, work_line_id=1, plate_id=plate_id, now_ms=now)
         assert await session.scalar(select(func.count()).select_from(EcsCommand)) == 2
@@ -561,7 +542,7 @@ async def test_pick_requires_original_source_binding_and_arrival(ready_inbound, 
         assert await session.scalar(select(func.count()).select_from(EcsCommand)) == 0
 
 
-async def decide_exhaustion(host, *, consume=True, next_source=None):
+async def decide_exhaustion(host, *, consume=True):
     async with host.factory.begin() as session:
         plate = await host.inbound.advance(
             session, work_line_id=1, plate_id=host.plate_id, now_ms=40
@@ -582,8 +563,6 @@ async def decide_exhaustion(host, *, consume=True, next_source=None):
         reel_totalthickness=0,
     )
     decision = dict(result="ACCEPT", target=target, source_rack_exhausted=True)
-    if next_source is not None:
-        decision["next_source_action"] = next_source
     await host.settle("putaway.material.decide@v1", decision)
     if consume:
         async with host.factory.begin() as session:
@@ -624,45 +603,6 @@ async def test_exhausted_original_source_is_removed_from_later_work_plan(ready_i
         assert demand.state == "NONE"
         assert handoff.state == "CLEAR"
         assert not await host.inbound.closed(session, plate)
-
-
-async def test_other_rack_material_decision_uses_latest_nonexhausted_scope(ready_inbound):
-    host = ready_inbound
-    next_source = dict(
-        rack_id="other",
-        location_code="Q",
-        bin_code="OTHER",
-        bin_location="B",
-        cell_id="OTHER-CELL",
-        bin_type=3,
-        cell_index=1,
-        reel_layer=1,
-        reel_thickness=20,
-        size_inch=15,
-        reel_diameter=15,
-        reel_totalthickness=20,
-    )
-    await decide_exhaustion(host, next_source=next_source)
-    async with host.factory.begin() as session:
-        successor = await session.scalar(
-            select(AutoInboundPlate).where(AutoInboundPlate.grant_parent_plate_id == host.plate_id)
-        )
-        assert successor
-        await host.inbound.advance(session, work_line_id=1, plate_id=successor.id, now_ms=70)
-        assert successor.pick_command_code
-        successor_id, pick_code = successor.id, successor.pick_command_code
-    await host.arm_result(pick_code, scan=True)
-    async with host.factory.begin() as session:
-        await host.inbound.advance(session, work_line_id=1, plate_id=successor_id, now_ms=80)
-        round_ = await session.scalar(
-            select(AutoInboundDecisionRound).where(
-                AutoInboundDecisionRound.plate_id == successor_id
-            )
-        )
-        assert round_.request_data["source"] == dict(
-            rack_id="other", bin_code="OTHER", cell_id="OTHER-CELL"
-        )
-        assert round_.request_data["source_racks"] == [{"rack_id": "other", "location_code": "Q"}]
 
 
 async def test_inbound_work_plan_wait_refreshes_only_source_scope(inbound_host):
@@ -1196,113 +1136,3 @@ async def test_nonempty_outcome_does_not_authorize_empty_decision(ready_inbound,
                 AutoInboundDecisionRound.purpose == "EMPTY_DECIDE"
             )
         )
-
-
-@pytest.mark.parametrize("exception", ["SOURCE_ABSENT"])
-@pytest.mark.parametrize("broken_grant", [False, True])
-async def test_consumed_next_allows_exception_continuation_before_parent_report(
-    ready_inbound, exception, broken_grant
-):
-    host = ready_inbound
-    async with host.factory.begin() as session:
-        parent = await session.get(AutoInboundPlate, host.plate_id)
-        source = {
-            **parent.source_locator,
-            **parent.source_params,
-            "rack_id": "other",
-            "location_code": "Q",
-        }
-    await decide_exhaustion(host, next_source=source)
-    async with host.factory.begin() as session:
-        parent = await session.get(AutoInboundPlate, host.plate_id)
-        put_code = parent.put_command_code
-        child = await session.scalar(
-            select(AutoInboundPlate).where(AutoInboundPlate.grant_parent_plate_id == parent.id)
-        )
-        child_id = child.id
-        await host.inbound.advance(session, work_line_id=1, plate_id=child_id, now_ms=61)
-        pick_code = child.pick_command_code
-    assert (await host.arm_result(put_code)).status_code == 200
-    async with host.factory.begin() as session:
-        parent = await host.inbound.advance(
-            session, work_line_id=1, plate_id=host.plate_id, now_ms=62
-        )
-        assert parent.report_message_id is not None and parent.report_consumed_at_ms is None
-    assert (
-        await host.arm_result(
-            pick_code,
-            scan=exception == "NG",
-            status="SUCCESS" if exception == "NG" else "FAILED",
-            empty=exception == "SOURCE_ABSENT",
-        )
-    ).status_code == 200
-    async with host.factory.begin() as session:
-        await host.inbound.advance(session, work_line_id=1, plate_id=child_id, now_ms=63)
-    if exception == "NG":
-        await host.settle(
-            "putaway.material.decide@v1",
-            dict(
-                result="REJECT",
-                business_exception_code="MATERIAL_REJECTED",
-                ng_locator=dict(type="NG_ZONE", zone_code="STATION_NG"),
-                source_disposition="CLOSE",
-            ),
-        )
-        async with host.factory.begin() as session:
-            child = await host.inbound.advance(
-                session, work_line_id=1, plate_id=child_id, now_ms=64
-            )
-            ng_code = child.put_command_code
-        assert (await host.arm_result(ng_code)).status_code == 200
-    else:
-        await host.settle("putaway.source.empty_decide@v1", dict(result="SOURCE_ABSENT"))
-    for _ in range(2):
-        async with host.factory.begin() as session:
-            child = await session.get(AutoInboundPlate, child_id)
-            if broken_grant:
-                child.grant_snapshot = {}
-            await host.inbound.advance(session, work_line_id=1, plate_id=child_id, now_ms=65)
-            continuations = list(
-                await session.scalars(
-                    select(AutoInboundDecisionRound).where(
-                        AutoInboundDecisionRound.trigger_plate_id == child_id
-                    )
-                )
-            )
-            assert len(continuations) == (0 if broken_grant else 1)
-            parent = await session.get(AutoInboundPlate, host.plate_id)
-            assert parent.report_consumed_at_ms is None
-            if continuations:
-                work = await session.get(AutoBinWork, host.work_id)
-                assert continuations[0].request_data["scanned_at"] == work.scanned_at
-
-
-async def test_original_ready_can_pick_after_last_source_member_withdrawal(ready_inbound):
-    from app.businesses._components.sorting_task.contracts import Cancel
-    from app.businesses.smt_auto.task_service import AutoTaskService
-    from app.integrations.wms_callback import CallbackContext
-
-    host = ready_inbound
-    async with host.factory.begin() as session:
-        member = await session.scalar(
-            select(AutoInboundSourceMember).where(AutoInboundSourceMember.rack_id == "rack")
-        )
-        payload = Cancel.model_validate(
-            {
-                "task_id": "t",
-                "cancel_scope": "PLAN_MEMBERS",
-                "source_racks": [
-                    {"plan_revision": member.plan_revision, "rack_id": member.rack_id}
-                ],
-            }
-        )
-        ctx = CallbackContext(
-            session, 1, "cancel-original-ready", 35, {}, operation="sorting.task.cancel@v1"
-        )
-        await AutoTaskService().accept_task_cancel(ctx, payload)
-        assert member.withdrawn_at_ms == 35
-        plate = await host.inbound.advance(
-            session, work_line_id=1, plate_id=host.plate_id, now_ms=40
-        )
-        assert plate.pick_command_code
-        assert not await host.inbound.source_clear(session, job_id=member.rack_job_id)

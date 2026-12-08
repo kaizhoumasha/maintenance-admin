@@ -397,13 +397,6 @@ class Inbound:
                 if plate.grant_round_id
                 else None
             )
-            if plate.grant_kind == "NEXT":
-                parent = await session.get(AutoInboundPlate, plate.grant_parent_plate_id)
-                grant = (
-                    await session.get(AutoInboundDecisionRound, parent.final_decision_round_id)
-                    if parent
-                    else None
-                )
             if grant is None or (
                 plate.grant_kind == "READY"
                 and not await self._ready_to_pick(session, work, plate, grant)
@@ -414,7 +407,7 @@ class Inbound:
                 (
                     response.response_data.get("source")
                     if plate.grant_kind == "READY"
-                    else response.response_data.get("next_source_action")
+                    else response.response_data.get("source")
                 )
                 if response
                 else None
@@ -659,7 +652,7 @@ class Inbound:
             not isinstance(data, dict)
             or data.get("result") != "ACCEPT"
             or (not round_.unresolved and plate.final_decision_round_id != round_.id)
-            or set(data) - {"result", "target", "source_rack_exhausted", "next_source_action"}
+            or set(data) - {"result", "target", "source_rack_exhausted"}
             or ("source_rack_exhausted" in data and data["source_rack_exhausted"] is not True)
         ):
             return plate
@@ -676,10 +669,7 @@ class Inbound:
             round_.unresolved = False
             plate.final_decision_round_id = round_.id
             plate.target_snapshot = {"target": target}
-            plate.next_source_action = data.get("next_source_action")
             plate.put_call_key = f"auto:{task.task_id}:plate:{plate.id}:put"
-        if "next_source_action" in data:
-            await self._next(session, plate, round_, work, data)
         if plate.put_command_code is None:
             role = next((b for b in bindings.values() if b and b.device_role == "BIN_ARM"), None)
             if not enabled or role is None or not await arrival_is_open(self.roller, session, work):
@@ -980,42 +970,6 @@ class Inbound:
             self.roller, session, work
         ):
             return False
-        # Independent normal reports do not prevent a new source evaluation.
-        for other in await session.scalars(
-            select(AutoInboundPlate).where(
-                AutoInboundPlate.bin_work_id == work.id, AutoInboundPlate.id != plate.id
-            )
-        ):
-            if other.final_decision_round_id is None:
-                return False
-            final = await session.get(AutoInboundDecisionRound, other.final_decision_round_id)
-            if final is None or final.unresolved:
-                return False
-            data = (final.response_snapshot or {}).get("data", {})
-            if "next_source_action" in data:
-                child = await session.scalar(
-                    select(AutoInboundPlate).where(
-                        AutoInboundPlate.grant_parent_plate_id == other.id
-                    )
-                )
-                source = data["next_source_action"]
-                if (
-                    child is None
-                    or child.task_id != plate.task_id
-                    or child.bin_work_id != work.id
-                    or child.grant_kind != "NEXT"
-                    or child.grant_snapshot != data
-                    or not isinstance(source, dict)
-                    or {**child.source_locator, **child.source_params} != source
-                    or child.source_arrival_snapshot.get("source")
-                    != (final.source_rack_bindings or {}).get(source.get("rack_id"))
-                    or child.pick_consumed_at_ms is None
-                    or not (
-                        await self._result(session, child, "pick")
-                        or await self._empty_result(session, child)
-                    )
-                ):
-                    return False
         continuation = await self.work_plans.start_bin(
             session,
             work_line_id=work.work_line_id,
@@ -1024,53 +978,6 @@ class Inbound:
             trigger_plate_id=plate.id,
         )
         return continuation is not None and continuation.trigger_plate_id == plate.id
-
-    async def _next(self, session, plate, round_, work, data):
-        try:
-            source = InboundSource.model_validate(data["next_source_action"]).model_dump()
-        except (ValidationError, TypeError):
-            return
-        proof = (round_.source_rack_bindings or {}).get(source["rack_id"])
-        if (
-            not proof
-            or {k: source[k] for k in ("rack_id", "location_code")}
-            not in round_.request_data["source_racks"]
-            or (
-                data.get("source_rack_exhausted") is True
-                and source["rack_id"] == plate.source_locator["rack_id"]
-            )
-        ):
-            return
-        if await session.scalar(
-            select(AutoInboundPlate.id).where(AutoInboundPlate.grant_parent_plate_id == plate.id)
-        ):
-            return
-        locator = {
-            k: source[k]
-            for k in ("rack_id", "location_code", "bin_code", "bin_location", "cell_id")
-        }
-        session.add(
-            AutoInboundPlate(
-                task_id=plate.task_id,
-                bin_work_id=work.id,
-                source_rack_job_id=proof["rack_job_id"],
-                source_preparation_action_id=proof["preparation_action_id"],
-                grant_kind="NEXT",
-                grant_parent_plate_id=plate.id,
-                grant_snapshot=data,
-                source_locator=locator,
-                source_params={k: v for k, v in source.items() if k not in locator},
-                source_arrival_snapshot=dict(
-                    arrival_id=work.arrival_id,
-                    work_line_id=work.work_line_id,
-                    scanned_at=work.scanned_at,
-                    source=proof,
-                ),
-                pick_call_key=f"auto:{plate.task_id}:next:{plate.id}",
-                pending=True,
-            )
-        )
-        await session.flush()
 
     async def _material_continuation_due(self, session, plate, current):
         rounds = (
@@ -1271,20 +1178,6 @@ class Inbound:
                 for proof in (round_.source_rack_bindings or {}).values()
             ):
                 return False
-            if round_.plate_id in {p.id for p in plates} and not round_.unresolved:
-                data = (round_.response_snapshot or {}).get("data", {})
-                if "next_source_action" in data:
-                    source = data["next_source_action"]
-                    if isinstance(source, dict) and source.get("rack_id") in (
-                        round_.source_rack_bindings or {}
-                    ):
-                        proof = round_.source_rack_bindings[source["rack_id"]]
-                        if proof.get("rack_job_id") == job_id and not await session.scalar(
-                            select(AutoInboundPlate.id).where(
-                                AutoInboundPlate.grant_parent_plate_id == round_.plate_id
-                            )
-                        ):
-                            return False
         return True
 
     async def bin_closed(self, session, work):
@@ -1302,10 +1195,7 @@ class Inbound:
             round_ = await session.get(AutoInboundDecisionRound, plate.final_decision_round_id)
             data = (round_.response_snapshot or {}).get("data", {})
             if data.get("result") == "ACCEPT":
-                if "next_source_action" not in data:
-                    endings.append(plate.id)
-                elif not any(p.grant_parent_plate_id == plate.id for p in plates):
-                    return False
+                endings.append(plate.id)
             elif data.get("result") == "RETRY":
                 if not any(
                     p.grant_kind == "RETRY" and p.grant_round_id == round_.id for p in plates
