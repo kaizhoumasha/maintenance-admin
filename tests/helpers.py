@@ -85,50 +85,32 @@ async def read_diagnostic_snapshots(session):
     from sqlalchemy import select
 
     from app.core.strict_json import json_object
-    from app.integrations.history import read_bodies
-    from app.models.integration_history import IntegrationRecord
+    from app.models import CallbackReceipt
 
     records = list(
         await session.scalars(
-            select(IntegrationRecord)
-            .where(
-                IntegrationRecord.evidence_class == "DIAGNOSTIC",
-                IntegrationRecord.record_kind == "CALLBACK_RECEIVED",
-                IntegrationRecord.body_state != "PURGED",
-            )
-            .order_by(IntegrationRecord.recorded_at, IntegrationRecord.id)
+            select(CallbackReceipt)
+            .where(CallbackReceipt.active.is_(True))
+            .order_by(CallbackReceipt.created_at, CallbackReceipt.receipt_id)
         )
     )
-    if not records:
-        return []
-    replies = list(
-        await session.scalars(
-            select(IntegrationRecord).where(
-                IntegrationRecord.evidence_class == "DIAGNOSTIC",
-                IntegrationRecord.record_kind == "RESPONSE_PREPARED",
-                IntegrationRecord.parent_record_id.in_(record.id for record in records),
-            )
-        )
-    )
-    bodies = await read_bodies(session, record_ids=tuple(r.id for r in [*records, *replies]))
-    by_request = {reply.parent_record_id: reply for reply in replies}
     result = []
     for record in records:
-        meta = record.details or {}
-        reply = by_request.get(record.id)
-        wire = bodies[record.id].raw_body
-        reply_wire = bodies[reply.id].raw_body if reply is not None else None
+        wire = record.event_envelope or {}
+        reply_wire = record.reply_wire
         result.append(
             SimpleNamespace(
                 id=record.id,
-                request_id=meta.get("request_id"),
-                source=meta.get("source"),
-                received_at=record.occurred_at,
-                body_state=bodies[record.id].body_state,
-                body_b64=base64.b64encode((wire or b"")[: 48 * 1024]).decode("ascii"),
-                truncated=meta.get("truncated", False),
-                outcome=meta.get("outcome"),
-                http_status=reply.http_status if reply is not None else None,
+                request_id=record.operation_id,
+                source=record.operation,
+                received_at=record.created_at,
+                body_state="FULL" if wire else "UNAVAILABLE",
+                body_b64=base64.b64encode(json.dumps(wire).encode()[: 48 * 1024]).decode("ascii"),
+                truncated=False,
+                outcome=(record.diagnostic or [{}])[0].get("reason_code")
+                if record.diagnostic
+                else None,
+                http_status=record.status_code,
                 response_body=json_object(reply_wire) if reply_wire else None,
             )
         )
@@ -140,42 +122,24 @@ async def ecs_attempt_evidence(session, command_code):
 
     from sqlalchemy import select
 
-    from app.integrations.ecs_command.lifecycle import get_attempt_conclusions
-    from app.models.integration_history import IntegrationExchange, IntegrationRecord
+    from app.models import EcsSendEvidence
 
-    exchange_id = await session.scalar(
-        select(IntegrationExchange.id).where(
-            IntegrationExchange.role == "ECS_COMMAND",
-            IntegrationExchange.command_code == command_code,
+    rows = list(
+        await session.scalars(
+            select(EcsSendEvidence)
+            .where(EcsSendEvidence.command_code == command_code)
+            .order_by(EcsSendEvidence.occurred_at, EcsSendEvidence.attempt_revision)
         )
     )
-    if exchange_id is None:
-        return []
-    outcomes = await get_attempt_conclusions(session, exchange_id=exchange_id)
     evidence = []
-    for lease_id, outcome in sorted(outcomes.items()):
-        record = await session.scalar(
-            select(IntegrationRecord)
-            .where(
-                IntegrationRecord.exchange_id == exchange_id,
-                IntegrationRecord.attempt_id == lease_id,
-                IntegrationRecord.record_kind == "ECS_ATTEMPT_CONCLUSION",
-            )
-            .order_by(IntegrationRecord.attempt_revision.desc())
-            .limit(1)
-        )
-        body = (
-            await read_history_body(session, record.parent_record_id)
-            if (record is not None and record.parent_record_id is not None)
-            else None
-        )
+    for record in rows:
         evidence.append(
             SimpleNamespace(
-                lease_id=lease_id,
-                outcome=outcome,
-                response_raw=body,
-                http_status=record.http_status if record else None,
-                late=bool(record.late) if record else False,
+                lease_id=record.lease_id,
+                outcome=record.outcome,
+                response_raw=record.response_wire,
+                http_status=record.http_status,
+                late=bool(record.late),
             )
         )
     return evidence
