@@ -302,38 +302,15 @@ async def callback_db(request, tmp_path, monkeypatch, sqlite_tables):
     finally:
         if request.param == "postgres":
             async with factory.begin() as session:
-                from app.integrations.runtime_authority import enabled
                 from app.models import CallbackReceipt
-                from app.models.integration_history import IntegrationExchange
-                from tests.helpers import clear_integration_history
 
-                outgoing = list(await session.scalars(select(ReliableMessage.exchange_id)))
-                if enabled():
-                    await session.execute(
-                        update(CallbackReceipt)
-                        .where(CallbackReceipt.active.is_(True))
-                        .values(active=False)
-                    )
-                else:
-                    await session.execute(
-                        update(IntegrationExchange)
-                        .where(
-                            IntegrationExchange.role == "RECEIPT",
-                            IntegrationExchange.receipt_active.is_(True),
-                        )
-                        .values(receipt_active=False)
-                    )
+                await session.execute(
+                    update(CallbackReceipt)
+                    .where(CallbackReceipt.active.is_(True))
+                    .values(active=False)
+                )
                 await session.execute(delete(ReliableMessage))  # Transport 回调测试造的任务与消息
                 await session.execute(delete(TransportTask))
-                if not enabled():
-                    received = list(
-                        await session.scalars(
-                            select(IntegrationExchange.id).where(
-                                IntegrationExchange.id.is_not(None)
-                            )
-                        )
-                    )
-                    await clear_integration_history(session, set(outgoing + received))
         await engine.dispose()
 
 
