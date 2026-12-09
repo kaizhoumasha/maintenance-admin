@@ -41,7 +41,14 @@ async def test_workline_lock_timeout_retries_original_command(
         await session.scalar(lock_line)
         return await authorize(session, route)
 
-    monkeypatch.setattr(ecs.routes, "authorize_frozen", authorize_with_workline_lock)
+    before_send = delivery.store.before_send
+
+    async def before_send_with_workline_lock(*args, **kwargs):
+        with monkeypatch.context() as gate:
+            gate.setattr(ecs.routes, "authorize_frozen", authorize_with_workline_lock)
+            return await before_send(*args, **kwargs)
+
+    monkeypatch.setattr(delivery.store, "before_send", before_send_with_workline_lock)
     try:
         async with ecs.factory.begin() as blocker:
             await blocker.scalar(lock_line)

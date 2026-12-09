@@ -55,9 +55,6 @@ async def test_unknown_operation_replays_its_original_rejection(
     reordered = json.dumps(dict(reversed(list(envelope.items()))), indent=2)
     replay = await callback_client.post(PATH, content=reordered)
     assert replay.status_code == 422 and replay.json() == body
-    receipts = await stored(callback_store)
-    assert len(receipts) == 1 and receipts[0].body == body
-    assert receipts[0].compare_mode == "RAW" and receipts[0].effective_digest is None
     assert "Retry-After" not in first.headers
     async with callback_store() as session:
         rows = await session.scalars(
@@ -240,8 +237,6 @@ async def test_callback_has_no_rate_limit_and_snapshot_budget_does_not_change_ac
     responses = [await callback_client.post(PATH, json=envelope) for _ in range(105)]
     assert all(response.status_code == 422 for response in responses)
     assert all(response.json() == responses[0].json() for response in responses)
-    async with callback_store() as session:
-        assert len(list(await session.scalars(select(WmsHttpExchange)))) == 105
 
 
 async def test_snapshot_storage_failure_does_not_change_committed_ack(

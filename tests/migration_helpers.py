@@ -1,10 +1,15 @@
 import asyncio
 import hashlib
+import json
 import os
 import re
 import shutil
+import subprocess
+import sys
+import tempfile
 from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import UTC, datetime
+from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -18,6 +23,102 @@ from sqlalchemy.ext.asyncio import create_async_engine
 
 from app.database import create_database_engine
 from tests.helpers import run_alembic
+
+
+def upgrade_postgres_to_head(url):
+    contract_fd, contract_path = tempfile.mkstemp(
+        prefix="integration-history-contract-", suffix=".json"
+    )
+    os.close(contract_fd)
+    Path(contract_path).write_text(
+        json.dumps(
+            {
+                "api": "DRAINED",
+                "sender": "DRAINED",
+                "worker": "DRAINED",
+                "beat": "DRAINED",
+                "background": "DRAINED",
+                "one_off": "DRAINED",
+                "manual": "DRAINED",
+                "database_transactions": "DRAINED",
+                "attestation": "test-fixture",
+                "authority_acceptance": "test-fixture",
+            }
+        )
+    )
+    try:
+        subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "alembic",
+                "-x",
+                f"integration_history_contract_evidence={contract_path}",
+                "upgrade",
+                "coarse_rack_face_optional_v1",
+            ],
+            cwd=Path(__file__).parents[1],
+            env={**os.environ, "DATABASE_URL": url},
+            check=True,
+        )
+    finally:
+        Path(contract_path).unlink(missing_ok=True)
+    retirement_fd, retirement_path = tempfile.mkstemp(
+        prefix="integration-history-retirement-", suffix=".json"
+    )
+    os.close(retirement_fd)
+    Path(retirement_path).write_text(
+        json.dumps(
+            {
+                **{
+                    name: "DRAINED"
+                    for name in (
+                        "api",
+                        "sender",
+                        "worker",
+                        "beat",
+                        "background",
+                        "one_off",
+                        "manual",
+                        "database_transactions",
+                    )
+                },
+                **{name: "RETIRED" for name in ("cleanup", "backfill", "scripts")},
+                **{
+                    name: "test-fixture"
+                    for name in (
+                        "isolated_acceptance",
+                        "integration_acceptance",
+                        "running_version",
+                        "backup",
+                    )
+                },
+            }
+        )
+    )
+    try:
+        subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "scripts.retire_http_exchange_legacy",
+                "--evidence",
+                retirement_path,
+                "--cleanup",
+                "--apply",
+            ],
+            cwd=Path(__file__).parents[1],
+            env={**os.environ, "DATABASE_URL": url},
+            check=True,
+        )
+    finally:
+        Path(retirement_path).unlink(missing_ok=True)
+    subprocess.run(
+        [sys.executable, "-m", "alembic", "-x", "fence_legacy_writes=true", "upgrade", "head"],
+        cwd=Path(__file__).parents[1],
+        env={**os.environ, "DATABASE_URL": url},
+        check=True,
+    )
 
 
 def _reliable_runtime_test_columns(operations, schema, *, present):
@@ -309,8 +410,11 @@ async def _build_revision_template(pg_url, name, revision, *, downgrade_base):
         if downgrade_base:
             result = await run_alembic(url, "downgrade", "base")
             assert result.returncode == 0, result.stdout + result.stderr
-        result = await run_alembic(url, "upgrade", revision)
-        assert result.returncode == 0, result.stdout + result.stderr
+        if revision == "head":
+            await asyncio.to_thread(upgrade_postgres_to_head, url)
+        else:
+            result = await run_alembic(url, "upgrade", revision)
+            assert result.returncode == 0, result.stdout + result.stderr
         await _freeze_template(pg_url, name)
     except Exception:
         await migration_database_ddl(pg_url, name, create=False)

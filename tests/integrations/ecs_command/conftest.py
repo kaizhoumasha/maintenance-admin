@@ -36,34 +36,33 @@ async def ecs(request, sqlite_tables, tmp_path):
     from app.reliable import Outbox
     from app.reliable.config import TargetConfig
 
-    if request.param == "postgres":
-        engine = create_database_engine(request.getfixturevalue("pg_url"))
-        factory = async_sessionmaker(engine, expire_on_commit=False)
-    else:
-        engine = create_database_engine(
-            f"sqlite+aiosqlite:///{tmp_path / 'ecs.sqlite'}", poolclass=NullPool
-        )
-        await sqlite_tables(engine)
-        factory = async_sessionmaker(engine, expire_on_commit=False)
-    if request.param == "postgres":
-        from sqlalchemy import delete
+    async with AsyncExitStack() as resources:
+        if request.param == "postgres":
+            from tests.migration_helpers import cloned_revision_database
 
-        from app.models import ReliableMessage
-
-        async with factory.begin() as session:
-            await session.execute(
-                delete(ReliableMessage).where(ReliableMessage.target == "old-static")
+            url = await resources.enter_async_context(
+                cloned_revision_database(
+                    request.getfixturevalue("pg_url"), "head", downgrade_base=False
+                )
             )
-    target = TargetConfig("ecs", None, PROTOCOL, address_mode="SNAPSHOT")
-    targets = {"ecs": target}
-    adapters = {PROTOCOL: EcsCommandAdapter()}
-    routes = Routes()
-    outbox = Outbox(targets, adapters, records=history_records)
-    service = EcsCommands(outbox, "ecs", routes, compile_commands(EcsMove)[1])
-    from app.integrations.ecs_command.lifecycle import EcsLifecycle
+            engine = create_database_engine(url)
+        else:
+            engine = create_database_engine(
+                f"sqlite+aiosqlite:///{tmp_path / 'ecs.sqlite'}", poolclass=NullPool
+            )
+        resources.push_async_callback(engine.dispose)
+        if request.param == "sqlite":
+            await sqlite_tables(engine)
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+        target = TargetConfig("ecs", None, PROTOCOL, address_mode="SNAPSHOT")
+        targets = {"ecs": target}
+        adapters = {PROTOCOL: EcsCommandAdapter()}
+        routes = Routes()
+        outbox = Outbox(targets, adapters, records=history_records)
+        service = EcsCommands(outbox, "ecs", routes, compile_commands(EcsMove)[1])
+        from app.integrations.ecs_command.lifecycle import EcsLifecycle
 
-    outbox.lifecycles = {PROTOCOL: EcsLifecycle(service)}
-    try:
+        outbox.lifecycles = {PROTOCOL: EcsLifecycle(service)}
         yield SimpleNamespace(
             engine=engine,
             factory=factory,
@@ -74,45 +73,6 @@ async def ecs(request, sqlite_tables, tmp_path):
             targets=targets,
             adapters=adapters,
         )
-    finally:
-        if request.param == "postgres":
-            from sqlalchemy import delete
-
-            from app.models import (
-                CallbackReceipt,
-                EcsCommand,
-                EcsResultEvidence,
-                EcsSendEvidence,
-                ReliableMessage,
-            )
-
-            async with factory.begin() as session:
-                codes = list(
-                    await session.scalars(
-                        select(EcsCommand.command_code)
-                        .join(ReliableMessage, ReliableMessage.exchange_id == EcsCommand.id)
-                        .where(ReliableMessage.target == target.name)
-                    )
-                )
-                if codes:
-                    receipts = list(
-                        await session.scalars(
-                            select(EcsResultEvidence.receipt_id).where(
-                                EcsResultEvidence.command_code.in_(codes)
-                            )
-                        )
-                    )
-                    for model in (EcsResultEvidence, EcsSendEvidence, EcsCommand):
-                        await session.execute(delete(model).where(model.command_code.in_(codes)))
-                    await session.execute(
-                        delete(CallbackReceipt).where(CallbackReceipt.receipt_id.in_(receipts))
-                    )
-                await session.execute(
-                    delete(ReliableMessage).where(
-                        ReliableMessage.target.in_(("ecs", "old-static", "ecs-local"))
-                    )
-                )
-        await engine.dispose()
 
 
 class Reference:

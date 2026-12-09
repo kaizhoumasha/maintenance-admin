@@ -57,8 +57,22 @@ async def test_concurrent_create_and_result_apply_once(ecs):
     a, b = await asyncio.gather(receive(), receive())
     assert a.status_code == b.status_code == 200 and a.body == b.body
     async with ecs.factory() as session:
-        assert await session.scalar(select(func.count()).select_from(EcsResultEvidence)) == 1
-        assert await session.scalar(select(func.count()).select_from(ReliableMessage)) == 1
+        assert (
+            await session.scalar(
+                select(func.count())
+                .select_from(EcsResultEvidence)
+                .where(EcsResultEvidence.command_code == first.command_code)
+            )
+            == 1
+        )
+        assert (
+            await session.scalar(
+                select(func.count())
+                .select_from(ReliableMessage)
+                .where(ReliableMessage.operation_id == first.command_code)
+            )
+            == 1
+        )
 
 
 async def test_projection_failure_rolls_back_both_records_and_maintenance_continues(ecs, caplog):

@@ -1112,9 +1112,6 @@ async def business_flow_fixture(factory, monkeypatch):
     )
     engine = factory.kw["bind"]
     async with engine.begin() as connection:
-        from app.models import Base
-
-        await connection.run_sync(Base.metadata.create_all, checkfirst=True)
         await connection.run_sync(table.drop, checkfirst=True)
         await connection.run_sync(table.create)
     try:

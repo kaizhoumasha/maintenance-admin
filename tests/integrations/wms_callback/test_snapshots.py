@@ -2,6 +2,7 @@ from datetime import UTC, datetime
 
 from sqlalchemy import select
 
+from app.core.identifiers import uuid7
 from app.integrations.wms_callback import snapshots
 from app.integrations.wms_callback.receiver import CallbackResponse
 from app.models import WmsHttpExchange
@@ -22,21 +23,24 @@ def test_default_source_is_wms(callback_store, monkeypatch):
 
 
 async def test_record_snapshot_stores_source(callback_store):
-    for index, source in enumerate(["ecs", None]):
+    trace_ids = [str(uuid7()), str(uuid7())]
+    for trace_id, source in zip(trace_ids, ("ecs", None), strict=True):
         await snapshots.record_snapshot(
             callback_store,
             preview=b"{}",
             truncated=False,
             response=CallbackResponse(200, {}, "ok"),
-            request_id=f"req-{index}",
+            request_id=trace_id,
             received_at=datetime.now(UTC),
             **({"source": source} if source else {}),
         )
     async with callback_store() as session:
         rows = list(
             await session.scalars(
-                select(WmsHttpExchange).order_by(WmsHttpExchange.started_at, WmsHttpExchange.id)
+                select(WmsHttpExchange)
+                .where(WmsHttpExchange.trace_id.in_(trace_ids))
+                .order_by(WmsHttpExchange.started_at, WmsHttpExchange.id)
             )
         )
-    assert [row.trace_id for row in rows] == ["req-0", "req-1"]
+    assert [row.trace_id for row in rows] == trace_ids
     assert all(row.interaction_kind == "CALLBACK" for row in rows)

@@ -82,10 +82,12 @@ async def test_failed_template_build_is_not_reused(monkeypatch):
     monkeypatch.setattr(migration_helpers, "_create_from_template", copy)
     with pytest.raises(AssertionError, match="failed"):
         async with migration_helpers.cloned_revision_database(
-            ADMIN_URL, "head", downgrade_base=False
+            ADMIN_URL, "historical_revision", downgrade_base=False
         ):
             pass
-    async with migration_helpers.cloned_revision_database(ADMIN_URL, "head", downgrade_base=False):
+    async with migration_helpers.cloned_revision_database(
+        ADMIN_URL, "historical_revision", downgrade_base=False
+    ):
         pass
     assert attempts["n"] == 2
 
