@@ -39,12 +39,7 @@ class OpaqueHistoryAdapter:
 async def read_history_body(session, record_id):
     from sqlalchemy import select
 
-    from app.integrations.history import read_bodies
-
     assert session.in_transaction(), "read the body before leaving the caller's transaction"
-    bodies = await read_bodies(session, record_ids=(record_id,))
-    if record_id in bodies:
-        return bodies[record_id].raw_body
     from app.models import ReliableMessage
 
     message = await session.scalar(
@@ -2208,27 +2203,19 @@ def bin_roller_query(tables, key):
     """Read current checkpoints; host tests keep their responsibility-oriented helpers."""
     from sqlalchemy import BigInteger, case, literal, select, union_all
 
-    from app.integrations.runtime_authority import enabled
     from app.models import CallbackReceipt
-    from app.models.integration_history import IntegrationExchange
 
-    receipt_model = CallbackReceipt if enabled() else IntegrationExchange
     receipt = select(
-        receipt_model.receipt_id.label("id"),
-        receipt_model.operation,
-        receipt_model.operation_id,
-        receipt_model.device_code,
-        receipt_model.event_envelope,
-        receipt_model.application_ref,
-        receipt_model.event_context,
-        receipt_model.created_at,
+        CallbackReceipt.receipt_id.label("id"),
+        CallbackReceipt.operation,
+        CallbackReceipt.operation_id,
+        CallbackReceipt.device_code,
+        CallbackReceipt.event_envelope,
+        CallbackReceipt.application_ref,
+        CallbackReceipt.event_context,
+        CallbackReceipt.created_at,
     )
-    if enabled():
-        receipt = receipt.where(CallbackReceipt.active.is_(True))
-    else:
-        receipt = receipt.where(
-            IntegrationExchange.role == "RECEIPT", IntegrationExchange.receipt_active.is_(True)
-        )
+    receipt = receipt.where(CallbackReceipt.active.is_(True))
     receipt = receipt.subquery()
     if key == "scan2_release":
         c = tables["bin_passage"].c
@@ -2763,31 +2750,12 @@ async def message_history_view(session, message):
         return None
     from types import SimpleNamespace
 
-    from app.integrations.history import read_bodies
-    from app.integrations.runtime_authority import enabled
-
-    if enabled():
-        values = {c.key: getattr(message, c.key) for c in message.__table__.c}
-        values.update(
-            request_raw=message.frozen_request_wire,
-            response_raw=message.terminal_response_wire,
-            last_response_raw=message.last_response_wire,
-        )
-        return SimpleNamespace(**values)
-
-    refs = {
-        "request_raw": message.request_record_id,
-        "response_raw": message.terminal_response_record_id,
-        "last_response_raw": message.last_response_record_id,
-    }
-    bodies = await read_bodies(
-        session, record_ids=tuple(identity for identity in refs.values() if identity)
-    )
     values = {c.key: getattr(message, c.key) for c in message.__table__.c}
     values.update(
         {
-            name: bodies[identity].raw_body if identity in bodies else None
-            for name, identity in refs.items()
+            "request_raw": message.frozen_request_wire,
+            "response_raw": message.terminal_response_wire,
+            "last_response_raw": message.last_response_wire,
         }
     )
     return SimpleNamespace(**values)
@@ -2796,60 +2764,15 @@ async def message_history_view(session, message):
 async def set_message_bodies(session, message, **values):
     from hashlib import sha256
 
-    from app.core.identifiers import uuid7
-    from app.integrations.history import RecordDraft, write_record
-    from app.integrations.runtime_authority import enabled
-
-    if enabled():
-        from app.core.identifiers import uuid7
-
-        for name, raw in values.items():
-            field = {
-                "request_raw": "frozen_request_wire",
-                "response_raw": "terminal_response_wire",
-                "last_response_raw": "last_response_wire",
-            }[name]
-            setattr(message, field, raw)
-            if raw is not None and name != "request_raw":
-                identity_field = {
-                    "response_raw": "terminal_response_record_id",
-                    "last_response_raw": "last_response_record_id",
-                }[name]
-                if getattr(message, identity_field) is None:
-                    setattr(message, identity_field, uuid7())
-            elif raw is None and name != "request_raw":
-                identity_field = {
-                    "response_raw": "terminal_response_record_id",
-                    "last_response_raw": "last_response_record_id",
-                }[name]
-                setattr(message, identity_field, None)
-            if name == "request_raw" and raw is not None:
-                message.frozen_request_sha256 = sha256(raw).hexdigest()
-        return
-
     for name, raw in values.items():
         field = {
-            "request_raw": "request_record_id",
-            "response_raw": "terminal_response_record_id",
-            "last_response_raw": "last_response_record_id",
+            "request_raw": "frozen_request_wire",
+            "response_raw": "terminal_response_wire",
+            "last_response_raw": "last_response_wire",
         }[name]
-        identity = (
-            None
-            if raw is None
-            else await write_record(
-                session,
-                draft=RecordDraft(
-                    exchange_id=message.exchange_id,
-                    record_kind="REQUEST_REGISTERED"
-                    if name == "request_raw"
-                    else "HTTP_RESPONSE_OBSERVED",
-                    event_key="TEST_SEED:" + str(uuid7()),
-                    direction="OUTBOUND" if name == "request_raw" else "INBOUND",
-                    raw_body=raw,
-                ),
-            )
-        )
-        setattr(message, field, identity)
+        setattr(message, field, raw)
+        if name == "request_raw" and raw is not None:
+            message.frozen_request_sha256 = sha256(raw).hexdigest()
 
 
 async def update_message_bodies(session, statement, **values):
@@ -2869,32 +2792,8 @@ async def update_message_bodies(session, statement, **values):
 
 async def seed_transport_task(session, task):
     from app.core.identifiers import uuid7
-    from app.integrations.runtime_authority import enabled
-    from app.models.integration_history import IntegrationExchange
 
-    if enabled():
-        task.submission_exchange_id = uuid7()
-        session.add(task)
-        await session.flush()
-        return task
-
-    root = IntegrationExchange(
-        role="OUTGOING",
-        protocol="wms-transport",
-        peer_system="WMS",
-        direction="OUTBOUND",
-        interaction_kind="REQUEST",
-        identity_kind="OPERATION_ID",
-        identity_value=task.operation_id,
-        operation="transport.task.submit@v1",
-        operation_id=task.operation_id,
-        owner_domain=task.owner_domain,
-        created_at=task.created_at,
-        coverage="PARTIAL",
-    )
-    session.add(root)
-    await session.flush()
-    task.submission_exchange_id = root.id
+    task.submission_exchange_id = uuid7()
     session.add(task)
     await session.flush()
     return task
@@ -2975,33 +2874,7 @@ async def get_receipt_by_id(session, receipt_id):
 
 
 async def set_submission_acceptance(session, task, evidence):
-    from app.core.identifiers import uuid7
-    from app.integrations.history import RecordDraft, write_record
-    from app.integrations.runtime_authority import enabled
-
-    if not enabled():
-        for slot, field in (
-            ("request", "acceptance_request_record_id"),
-            ("response", "acceptance_response_record_id"),
-        ):
-            identity = await write_record(
-                session,
-                draft=RecordDraft(
-                    exchange_id=task.submission_exchange_id,
-                    record_kind="REQUEST_REGISTERED"
-                    if slot == "request"
-                    else "HTTP_RESPONSE_OBSERVED",
-                    event_key="TEST_ACCEPTANCE:" + str(uuid7()),
-                    direction="OUTBOUND" if slot == "request" else "INBOUND",
-                    raw_body=evidence[slot + "_raw"].encode(),
-                ),
-            )
-            setattr(task, field, identity)
     task.submission_acceptance = {
-        **(
-            evidence
-            if enabled()
-            else {k: v for k, v in evidence.items() if k not in {"request_raw", "response_raw"}}
-        ),
+        **evidence,
         "format_version": 2,
     }
