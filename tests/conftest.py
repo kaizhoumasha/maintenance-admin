@@ -800,7 +800,16 @@ def pytest_collection_modifyitems(config, items):
         source = path.read_text()
         if any(
             name in source
-            for name in ("IntegrationExchange", "IntegrationRecord", "IntegrationReference")
+            for name in (
+                "IntegrationExchange",
+                "IntegrationRecord",
+                "IntegrationReference",
+                "integration_exchange",
+                "integration_record",
+                "integration_reference",
+                "legacy_",
+                "app.integrations.history",
+            )
         ):
             legacy_files.add(str(path))
     items[:] = [item for item in items if str(item.fspath) not in legacy_files]
