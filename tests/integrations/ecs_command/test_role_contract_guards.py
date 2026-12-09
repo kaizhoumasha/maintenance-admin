@@ -24,7 +24,7 @@ from app.integrations.ecs_command.dev import (
     configure_local_ecs,
 )
 from app.integrations.ecs_command.routing import RouteAuthorization
-from app.models.integration_history import IntegrationExchange
+from app.models import CallbackReceipt
 from tests.helpers import TrialPayload, ecs_binding, ecs_history_annexes
 
 
@@ -202,10 +202,10 @@ async def test_injected_event_resolver_failure_returns_503_then_retries_original
         async with callback_store() as session:
             assert (
                 await session.scalar(
-                    select(IntegrationExchange.id).where(
-                        IntegrationExchange.role == "RECEIPT",
-                        IntegrationExchange.operation == "ecs.event",
-                        IntegrationExchange.operation_id == canonical_digest(body),
+                    select(CallbackReceipt.id).where(
+                        CallbackReceipt.active.is_(True),
+                        CallbackReceipt.operation == "ecs.event",
+                        CallbackReceipt.operation_id == canonical_digest(body),
                     )
                 )
                 is None
