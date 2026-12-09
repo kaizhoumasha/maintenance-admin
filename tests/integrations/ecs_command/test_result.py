@@ -7,7 +7,7 @@ from sqlalchemy import func, select
 from app.core.strict_json import canonical_digest
 from app.integrations import history as history_records
 from app.integrations.ecs_command.result import receive_ecs_result
-from app.models.integration_history import IntegrationExchange, IntegrationRecord
+from app.models import EcsCommand, EcsResultEvidence
 from tests.helpers import EcsMove, read_history_body
 
 
@@ -72,30 +72,15 @@ async def test_invalid_result_has_no_evidence(ecs, payload):
         reply = await receive_ecs_result(session, json.dumps(payload).encode(), ecs.service)
         assert reply.status_code == 400
         assert "secret" not in json.dumps(reply.body)
-        for model in (IntegrationExchange, IntegrationRecord):
-            statement = (
-                select(func.count())
-                .select_from(model)
-                .where(
-                    IntegrationExchange.role == "ECS_COMMAND"
-                    if model is IntegrationExchange
-                    else True
-                )
-            )
-            if model is IntegrationRecord:
-                statement = statement.where(IntegrationRecord.record_kind == "RESULT_EVIDENCE")
-            elif model is IntegrationExchange:
-                statement = statement.where(IntegrationExchange.role == "ECS_COMMAND")
-            assert await session.scalar(statement) == 0
+        assert await session.scalar(select(func.count()).select_from(EcsCommand)) == 0
+        assert await session.scalar(select(func.count()).select_from(EcsResultEvidence)) == 0
 
 
 async def test_unknown_result_does_not_negative_cache(ecs):
     raw = b'{"command_code":"x","device_code":"D","result":"SUCCESS","finish_time":1}'
-    receipt_count = (
-        select(func.count())
-        .select_from(IntegrationExchange)
-        .where(IntegrationExchange.role == "RECEIPT")
-    )
+    from app.models import CallbackReceipt
+
+    receipt_count = select(func.count()).select_from(CallbackReceipt)
     async with ecs.factory.begin() as session:
         before = await session.scalar(receipt_count)
         assert (await receive_ecs_result(session, raw, ecs.service)).status_code == 404
@@ -105,7 +90,6 @@ async def test_unknown_result_does_not_negative_cache(ecs):
 async def test_result_receipts_keep_device_for_applied_and_conflicting_results(ecs):
     from app.integrations.ecs_command.lifecycle import EcsLifecycle
     from app.integrations.ecs_command.protocol import PROTOCOL
-    from app.integrations.runtime_authority import enabled
     from app.models import EcsResultEvidence
     from app.reliable.store import MessageStore
 
@@ -137,27 +121,15 @@ async def test_result_receipts_keep_device_for_applied_and_conflicting_results(e
             )
             assert result.status_code == status
     async with ecs.factory() as session:
-        if enabled():
-            rows = list(
-                await session.scalars(
-                    select(EcsResultEvidence).where(
-                        EcsResultEvidence.command_code == command.command_code
-                    )
-                )
-            )
-            assert len(rows) == 2
-            assert {row.http_status for row in rows} == {200, 409}
-            return
         rows = list(
             await session.scalars(
-                select(IntegrationExchange).where(
-                    IntegrationExchange.role == "RECEIPT", IntegrationExchange.device_code == "D1"
+                select(EcsResultEvidence).where(
+                    EcsResultEvidence.command_code == command.command_code
                 )
             )
         )
         assert len(rows) == 2
-        assert {row.status_code for row in rows} == {200, 409}
-        assert {row.operation for row in rows} == {"ecs.result"}
+        assert {row.http_status for row in rows} == {200, 409}
 
 
 @pytest.mark.parametrize("extension_on_first_delivery", [False, True])
@@ -252,8 +224,8 @@ async def test_result_transaction_rollback_removes_evidence_and_projection(ecs):
         assert (await receive_ecs_result(session, raw, ecs.service)).status_code == 200
         await session.rollback()
         async with ecs.factory() as session:
-            evidence_table = EcsResultEvidence if enabled() else IntegrationRecord
-            command_table = EcsCommand if enabled() else IntegrationExchange
+            evidence_table = EcsResultEvidence
+            command_table = EcsCommand
         assert (
             await session.scalar(
                 select(func.count())
@@ -367,7 +339,7 @@ async def test_shared_permissive_models_keep_original_result_contract(ecs):
     )(LegacyData)
     annex = compile_commands(LegacyData)[1]["test", "1"]
     ecs.service.annexes = {("test", "1"): annex}
-    command_table = EcsCommand if enabled() else IntegrationExchange
+    command_table = EcsCommand
     params = {"qty": 1, "vendor_extension": {"station": "旧站点"}}
     async with ecs.factory.begin() as session:
         command = await ecs.service.create(
