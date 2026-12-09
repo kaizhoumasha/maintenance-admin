@@ -91,9 +91,9 @@ async def test_worker_rejects_unreconciled_database_before_consuming(tmp_path, r
                 output += line
                 assert b" ready." not in line, output.decode()
         assert await process.wait() != 0, output.decode()
-        assert (
-            b"integration runtime authority requires successful reconciliation" in output
-        ), output.decode()
+        assert b"integration runtime authority requires successful reconciliation" in output, (
+            output.decode()
+        )
         assert await real_redis.llen(queue) == 1
     finally:
         if process.returncode is None:

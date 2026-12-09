@@ -114,11 +114,11 @@ def pg_url():
     url = os.environ.get("TEST_DATABASE_URL")
     if not url:
         pytest.skip("设置 TEST_DATABASE_URL 指向独立测试库后运行 PostgreSQL 测试")
-    evidence_fd, evidence_path = tempfile.mkstemp(
+    contract_fd, contract_path = tempfile.mkstemp(
         prefix="integration-history-contract-", suffix=".json"
     )
-    os.close(evidence_fd)
-    Path(evidence_path).write_text(
+    os.close(contract_fd)
+    Path(contract_path).write_text(
         json.dumps(
             {
                 "api": "DRAINED",
@@ -141,9 +141,7 @@ def pg_url():
                 "-m",
                 "alembic",
                 "-x",
-                f"integration_history_contract_evidence={evidence_path}",
-                "-x",
-                "fence_legacy_writes=true",
+                f"integration_history_contract_evidence={contract_path}",
                 "upgrade",
                 "coarse_rack_face_optional_v1",
             ],
@@ -151,14 +149,64 @@ def pg_url():
             env={**os.environ, "DATABASE_URL": url},
             check=True,
         )
+    finally:
+        Path(contract_path).unlink(missing_ok=True)
+    retirement_fd, retirement_path = tempfile.mkstemp(
+        prefix="integration-history-retirement-", suffix=".json"
+    )
+    os.close(retirement_fd)
+    Path(retirement_path).write_text(
+        json.dumps(
+            {
+                **{
+                    name: "DRAINED"
+                    for name in (
+                        "api",
+                        "sender",
+                        "worker",
+                        "beat",
+                        "background",
+                        "one_off",
+                        "manual",
+                        "database_transactions",
+                    )
+                },
+                **{name: "RETIRED" for name in ("cleanup", "backfill", "scripts")},
+                **{
+                    name: "test-fixture"
+                    for name in (
+                        "isolated_acceptance",
+                        "integration_acceptance",
+                        "running_version",
+                        "backup",
+                    )
+                },
+            }
+        )
+    )
+    try:
         subprocess.run(
-            [sys.executable, "-m", "alembic", "stamp", "head"],
+            [
+                sys.executable,
+                "-m",
+                "scripts.retire_http_exchange_legacy",
+                "--evidence",
+                retirement_path,
+                "--cleanup",
+                "--apply",
+            ],
             cwd=Path(__file__).parents[1],
             env={**os.environ, "DATABASE_URL": url},
             check=True,
         )
     finally:
-        Path(evidence_path).unlink(missing_ok=True)
+        Path(retirement_path).unlink(missing_ok=True)
+    subprocess.run(
+        [sys.executable, "-m", "alembic", "-x", "fence_legacy_writes=true", "upgrade", "head"],
+        cwd=Path(__file__).parents[1],
+        env={**os.environ, "DATABASE_URL": url},
+        check=True,
+    )
     return url
 
 
