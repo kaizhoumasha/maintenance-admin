@@ -1495,7 +1495,6 @@ async def formal_manual_fixture(
     from app.integrations.ecs_command.result import receive_ecs_result
     from app.integrations.wms_callback.receiver import receive
     from app.models import Device, DeviceRoute, ReliableMessage, TransportTask, WorkLine
-    from app.models.integration_history import IntegrationExchange, IntegrationRecord
     from app.reliable.sender import Sender
     from app.reliable.store import MessageStore
     from app.services.device_bindings import resolve_binding
@@ -1858,15 +1857,7 @@ async def formal_manual_fixture(
                         evidence["/".join(key)] = [
                             dict(r) for r in (await session.execute(select(table))).mappings()
                         ]
-                    for model in (
-                        WorkLine,
-                        Device,
-                        DeviceRoute,
-                        IntegrationExchange,
-                        ReliableMessage,
-                        TransportTask,
-                        IntegrationRecord,
-                    ):
+                    for model in (WorkLine, Device, DeviceRoute, ReliableMessage, TransportTask):
                         evidence[model.__tablename__] = [
                             dict(r)
                             for r in (await session.execute(select(model.__table__))).mappings()
@@ -1881,15 +1872,6 @@ async def formal_manual_fixture(
                 )
             await sender.aclose()
             async with factory.begin() as session:
-                history_ids = list(
-                    await session.scalars(
-                        select(IntegrationExchange.id).where(
-                            owned_device(IntegrationExchange.device_code)
-                            | IntegrationExchange.operation_id.in_(state.receipts)
-                            | IntegrationExchange.target_key.in_(targets)
-                        )
-                    )
-                )
                 await session.execute(
                     delete(TransportTask).where(
                         TransportTask.operation_id.in_(
@@ -1900,12 +1882,8 @@ async def formal_manual_fixture(
                     )
                 )
                 await session.execute(
-                    delete(ReliableMessage).where(
-                        ReliableMessage.target.in_(targets)
-                        | ReliableMessage.exchange_id.in_(history_ids)
-                    )
+                    delete(ReliableMessage).where(ReliableMessage.target.in_(targets))
                 )
-                await clear_integration_history(session, history_ids)
                 await clear_test_rack_jobs(session, state.lines)
                 cleanup_tables = list(reversed(tuple(tables.items())))
                 cleanup_tables.sort(key=lambda pair: pair[1].name != "bin_roller_bin_return")
