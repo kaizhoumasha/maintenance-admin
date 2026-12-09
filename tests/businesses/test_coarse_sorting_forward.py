@@ -270,9 +270,7 @@ async def test_result_before_ack_and_receipt_cleanup_keep_original_move(coarse_f
     retained = (await flow.rows())[0]
     async with flow.factory.begin() as session:
         await session.execute(
-            update(CallbackReceipt)
-            .where(CallbackReceipt.active.is_(True))
-            .values(active=False)
+            update(CallbackReceipt).where(CallbackReceipt.active.is_(True)).values(active=False)
         )
     flow.rebuild()
     assert (await flow.post(flow.event())).status_code == 200

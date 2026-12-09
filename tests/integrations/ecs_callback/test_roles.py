@@ -7,7 +7,7 @@ from sqlalchemy import func, select
 from app.integrations.ecs_callback import CallbackPayload, registry
 from app.integrations.ecs_callback.binding import DeviceBinding
 from app.integrations.ecs_callback.receiver import receive_ecs_event
-from app.models.integration_history import IntegrationExchange
+from app.models import CallbackReceipt
 
 
 class BinScan(CallbackPayload):
@@ -75,19 +75,9 @@ async def test_shared_event_dispatches_by_role_and_replays_before_binding_lookup
     async with callback_store.begin() as session:
         replay = await receive_ecs_event(session, raw, resolve_binding=forbidden)
         assert replay.outcome == "duplicate"
-        from app.integrations.runtime_authority import enabled
-        from app.models import CallbackReceipt
-
-        receipt_table = CallbackReceipt if enabled() else IntegrationExchange
         assert (
             await session.scalar(
-                select(func.count())
-                .select_from(receipt_table)
-                .where(
-                    receipt_table.active.is_(True)
-                    if enabled()
-                    else (receipt_table.role == "RECEIPT") & receipt_table.receipt_active.is_(True),
-                )
+                select(func.count()).select_from(CallbackReceipt).where(CallbackReceipt.active.is_(True))
             )
             == 2
         )
@@ -132,11 +122,8 @@ async def test_binding_failure_rolls_back_without_acknowledging(callback_store, 
         assert (
             await session.scalar(
                 select(func.count())
-                .select_from(IntegrationExchange)
-                .where(
-                    IntegrationExchange.role == "RECEIPT",
-                    IntegrationExchange.receipt_active.is_(True),
-                )
+                .select_from(CallbackReceipt)
+                .where(CallbackReceipt.active.is_(True))
             )
             == 0
         )
