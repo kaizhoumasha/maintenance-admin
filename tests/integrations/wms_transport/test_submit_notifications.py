@@ -442,10 +442,7 @@ async def test_acceptance_body_references_preserve_original_basis(submit, transp
             )
         )
         stored = task.submission_acceptance
-        from app.integrations.runtime_authority import enabled
 
-        if not enabled():
-            assert "request_raw" not in stored and "response_raw" not in stored
         assert stored["format_version"] == 2
         assert stored["evidence_sha256"] == canonical_digest(asdict(result.basis))
         assert result.basis.lease_id == flow.claim.lease_id and result.basis.saved_at is not None
@@ -454,8 +451,6 @@ async def test_acceptance_body_references_preserve_original_basis(submit, transp
 async def test_acceptance_observer_survives_later_finish_failure_without_duplicate_body(
     submit, transport_request, monkeypatch
 ):
-    from app.integrations.runtime_authority import enabled
-    from app.models.integration_history import IntegrationRecord
 
     flow = submit
     outcome = flow.outcome()
@@ -477,103 +472,16 @@ async def test_acceptance_observer_survives_later_finish_failure_without_duplica
             )
         )
         assert task.submission_acceptance is not None
-        if enabled():
-            assert task.submission_acceptance["response_raw"].encode() == outcome.result.body
-            before = None
-        else:
-            before = list(
-                await session.scalars(
-                    select(IntegrationRecord).where(
-                        IntegrationRecord.exchange_id == flow.claim.message.exchange_id,
-                        IntegrationRecord.record_kind == "HTTP_RESPONSE_OBSERVED",
-                    )
-                )
-            )
-            assert len(before) == 1 and before[0].raw_body == outcome.result.body
+        assert task.submission_acceptance["response_raw"].encode() == outcome.result.body
     monkeypatch.setattr(history_records, "finished", original_finish)
     assert await flow.store.finish(flow.claim, outcome)
     async with flow.rig.factory() as session:
-        if enabled():
-            task = await session.scalar(
-                select(TransportTask).where(
-                    TransportTask.transport_task_id == flow.handle.transport_task_id
-                )
-            )
-            assert task.submission_acceptance["response_raw"].encode() == outcome.result.body
-        else:
-            rows = list(
-                await session.scalars(
-                    select(IntegrationRecord).where(
-                        IntegrationRecord.exchange_id == flow.claim.message.exchange_id,
-                        IntegrationRecord.raw_body == outcome.result.body,
-                    )
-                )
-            )
-            assert len(rows) == 1 and rows[0].id == before[0].id
-
-
-async def test_observer_retries_whole_transaction_after_core_record_serialization_failure(
-    submit, monkeypatch
-):
-    pytest.skip("legacy IntegrationRecord serialization hook retired")
-    flow = submit
-    original = history_records.observe_response
-    sessions = []
-
-    class Failure(Exception):
-        sqlstate = "40001"
-
-    async def fail_twice(session, **kwargs):
-        sessions.append(session)
-        if len(sessions) <= 2:
-            try:
-                raise OperationalError(None, None, Failure())
-            except OperationalError as error:
-                raise history_records.EvidencePersistenceError(
-                    "integration evidence unavailable"
-                ) from error
-        return await original(session, **kwargs)
-
-    monkeypatch.setattr(history_records, "observe_response", fail_twice)
-    await submission_observer(flow.rig.outbox.targets, flow.rig.factory, flow.notices.append)(
-        flow.claim, flow.outcome()
-    )
-    assert len(sessions) == 3 and len({id(s) for s in sessions}) == 3
-    assert flow.notices == ["original"]
-
-
-async def test_consumption_keeps_independent_acceptance_source_after_outbox_cleanup(submit):
-    from app.integrations.runtime_authority import enabled
-    from app.models.integration_history import IntegrationRecord
-
-    flow = submit
-    await submission_observer(flow.rig.outbox.targets, flow.rig.factory, flow.notices.append)(
-        flow.claim, flow.outcome()
-    )
-    async with flow.rig.factory.begin() as session:
         task = await session.scalar(
             select(TransportTask).where(
                 TransportTask.transport_task_id == flow.handle.transport_task_id
             )
         )
-        reply_id = task.acceptance_response_record_id
-        await session.execute(
-            delete(ReliableMessage).where(ReliableMessage.id == flow.claim.message_id)
-        )
-        identity = await history_records.record_consumption(
-            session,
-            owner_domain="original",
-            action_id="departure",
-            source=history_records.SourceRef("TRANSPORT_TASK", task.transport_task_id),
-            consumed_at=datetime.now(UTC),
-        )
-        if enabled():
-            assert identity is None
-            return
-    async with flow.rig.factory() as session:
-        record = await session.get(IntegrationRecord, identity)
-        assert record.parent_record_id == reply_id
-        assert record.details["coverage_reason"] == "ORIGINAL_REFERENCE"
+        assert task.submission_acceptance["response_raw"].encode() == outcome.result.body
 
 
 @pytest.mark.parametrize("late", [False, True])

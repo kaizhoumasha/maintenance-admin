@@ -20,7 +20,6 @@ from app.integrations.ecs_callback.receiver import (
 )
 from app.integrations.ecs_callback.registry import ecs_event
 from app.integrations.wms_callback.operation import CallbackPayload
-from app.models.integration_history import IntegrationExchange
 from tests.helpers import ecs_binding, legacy_ecs_receipt, read_receipts
 
 BASE = {"device_code": "D1", "event_type": "SCAN_COMPLETED", "timestamp": 1}
@@ -41,19 +40,12 @@ async def receive(factory, raw: bytes):
 
 
 async def receipt_count(factory) -> int:
-    from app.integrations.runtime_authority import enabled
     from app.models import CallbackReceipt
 
-    receipt_table = CallbackReceipt if enabled() else IntegrationExchange
+    receipt_table = CallbackReceipt
     async with factory() as session:
         return await session.scalar(
-            select(func.count())
-            .select_from(receipt_table)
-            .where(
-                receipt_table.active.is_(True)
-                if enabled()
-                else (receipt_table.role == "RECEIPT") & receipt_table.receipt_active.is_(True)
-            )
+            select(func.count()).select_from(receipt_table).where(receipt_table.active.is_(True))
         )
 
 
@@ -78,19 +70,15 @@ async def test_receipts_are_searchable_by_original_device_without_truncation(
     assert replay.outcome == "duplicate"
     assert receipt_values(await receipts(callback_store)) == before
     async with callback_store() as session:
-        from app.integrations.runtime_authority import enabled
         from app.models import CallbackReceipt
 
-        receipt_table = CallbackReceipt if enabled() else IntegrationExchange
+        receipt_table = CallbackReceipt
         for code in ("D1", long_code):
             matches = list(
                 await session.scalars(
                     select(receipt_table)
                     .where(
-                        receipt_table.active.is_(True)
-                        if enabled()
-                        else (receipt_table.role == "RECEIPT")
-                        & receipt_table.receipt_active.is_(True),
+                        (receipt_table.active.is_(True)),
                     )
                     .filter_by(device_code=code)
                 )

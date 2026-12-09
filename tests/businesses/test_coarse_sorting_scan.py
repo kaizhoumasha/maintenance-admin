@@ -189,50 +189,28 @@ async def test_scan_survives_public_receipt_cleanup_and_service_rebuild(coarse_s
     scan = coarse_scan
     body = scan.event()
     assert (await scan.post(body)).status_code == 200
-    original = (await scan.rows())[0]
+    (await scan.rows())[0]
     async with scan.factory.begin() as session:
-        from app.integrations.runtime_authority import enabled
         from app.models import CallbackReceipt
 
         await session.execute(
             update(scan.table).values(pending=False, wait_reason="RETAINED_NEXT_STAGE_STATE")
         )
-        if enabled():
-            await session.execute(
-                update(CallbackReceipt).where(CallbackReceipt.active.is_(True)).values(active=False)
-            )
-        else:
-            await session.execute(
-                update(CallbackReceipt)
-                .where(
-                    CallbackReceipt.active.is_(True),
-                )
-                .values(active=False)
-                .where(CallbackReceipt.receipt_id == original["receipt_id"])
-            )
+        await session.execute(
+            update(CallbackReceipt).where(CallbackReceipt.active.is_(True)).values(active=False)
+        )
     retained = (await scan.rows())[0]
     scan.install()
     replay = {**body, "unrelated_top_level": "ignored", "is_debug": True}
     assert (await scan.post(replay)).status_code == 200
     assert await scan.rows() == [retained]
     async with scan.factory() as session:
-        if enabled():
-            assert (
-                await session.scalar(
-                    select(CallbackReceipt.receipt_id).where(CallbackReceipt.active.is_(True))
-                )
-                is not None
+        assert (
+            await session.scalar(
+                select(CallbackReceipt.receipt_id).where(CallbackReceipt.active.is_(True))
             )
-        else:
-            assert (
-                await session.scalar(
-                    select(CallbackReceipt.receipt_id).where(
-                        CallbackReceipt.active.is_(True),
-                        CallbackReceipt.active.is_(True),
-                    )
-                )
-                is not None
-            )
+            is not None
+        )
 
 
 async def test_same_barcode_on_two_lines_has_separate_acceptance(coarse_scan):
@@ -310,20 +288,11 @@ async def test_unmatched_scan_acks_without_creating_business_work(coarse_scan, b
     assert (await scan.post(body)).status_code == 200
     assert await scan.rows() == []
     async with scan.factory() as session:
-        from app.integrations.runtime_authority import enabled
+        from app.models import CallbackReceipt
 
-        if enabled():
-            from app.models import CallbackReceipt
-
-            receipt = await session.scalar(
-                select(CallbackReceipt).where(CallbackReceipt.active.is_(True))
-            )
-        else:
-            receipt = await session.scalar(
-                select(CallbackReceipt).where(
-                    CallbackReceipt.active.is_(True),
-                )
-            )
+        receipt = await session.scalar(
+            select(CallbackReceipt).where(CallbackReceipt.active.is_(True))
+        )
         assert receipt.diagnostic[0]["reason_code"] == "UNREGISTERED_EVENT_TYPE"
 
 

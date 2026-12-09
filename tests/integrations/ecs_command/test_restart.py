@@ -18,12 +18,11 @@ from app.integrations.ecs_command.protocol import PROTOCOL
 from app.integrations.ecs_command.result import receive_ecs_result
 from app.integrations.ecs_command.service import CommandOwner
 from app.models import ReliableMessage
-from app.models.integration_history import IntegrationExchange
 from app.reliable import lifecycle
 from app.reliable.sender import Sender
 from app.reliable.store import MessageStore
 from app.reliable.testing import FakeClock, ScriptedHttpClient
-from tests.helpers import EcsMove, ecs_attempt_evidence, ecs_protocol_annexes, read_history_body
+from tests.helpers import EcsMove, ecs_protocol_annexes
 
 
 def reply(code=200, message="ACK", retry_after=None):
@@ -83,10 +82,9 @@ async def restart(ecs, request):
     if historical_window is not None and not xray:
         # A pre-upgrade formal snapshot fixture; no old dev policy is sent.
         async with ecs.factory.begin() as session:
-            from app.integrations.runtime_authority import enabled
             from app.models import EcsCommand
 
-            command_table = EcsCommand if enabled() else IntegrationExchange
+            command_table = EcsCommand
             row = await session.scalar(select(command_table))
             row.route = {**row.route, "retry_window": historical_window}
             row.expires_at = row.created_at + timedelta(seconds=historical_window)
@@ -149,46 +147,35 @@ async def retry_after_expiry(sender):
 
 async def state(ecs):
     async with ecs.factory() as session:
-        from app.integrations.runtime_authority import enabled
         from app.models import EcsCommand, EcsSendEvidence
 
-        command_table = EcsCommand if enabled() else IntegrationExchange
+        command_table = EcsCommand
         command = await session.scalar(select(command_table))
         message = await session.scalar(
             select(ReliableMessage).where(ReliableMessage.target == "ecs")
         )
-        if enabled():
-            attempts = list(
-                await session.scalars(
-                    select(EcsSendEvidence).where(
-                        EcsSendEvidence.command_code == command.command_code
-                    )
-                )
+        attempts = list(
+            await session.scalars(
+                select(EcsSendEvidence).where(EcsSendEvidence.command_code == command.command_code)
             )
-            evidence = [
-                (a.lease_id, a.outcome, a.response_wire)
-                for a in attempts
-                if a.outcome != "OPEN_ATTEMPT"
-            ]
-        else:
-            attempts = await ecs_attempt_evidence(session, command.command_code)
-            evidence = [(a.lease_id, a.outcome, a.response_raw) for a in attempts]
+        )
+        evidence = [
+            (a.lease_id, a.outcome, a.response_wire)
+            for a in attempts
+            if a.outcome != "OPEN_ATTEMPT"
+        ]
         frozen = {
             name: getattr(command, name)
             for name in (
                 "command_code",
                 "call_key",
                 "route",
-                "request_record_id" if not enabled() else "request_wire",
+                ("request_wire"),
                 "delivery_snapshot",
                 "expires_at",
             )
         }
-        frozen["request_raw"] = (
-            command.request_wire
-            if enabled()
-            else await read_history_body(session, command.request_record_id)
-        )
+        frozen["request_raw"] = command.request_wire
         return {
             "frozen": frozen,
             "status": message.status,

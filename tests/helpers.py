@@ -140,10 +140,6 @@ async def ecs_attempt_evidence(session, command_code):
     return evidence
 
 
-async def clear_integration_history(session, exchange_ids):
-    return None
-
-
 METADATA_ONLY_GUARD = """
 import importlib.abc
 import socket

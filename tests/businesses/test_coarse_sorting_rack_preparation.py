@@ -11,7 +11,6 @@ from sqlalchemy import String, cast, delete, func, literal, select, true
 from app.businesses.coarse_sorting import composition
 from app.businesses.coarse_sorting.models import RackPreparation
 from app.models import WorkLine
-from app.models.integration_history import IntegrationExchange
 from app.tasks.reliable_tasks import run_cleanup
 from tests.helpers import (
     allocated,
@@ -343,7 +342,6 @@ async def test_new_put_and_departure_cannot_both_get_conflicting_authority(rack,
 async def test_new_preparation_rechecks_placed_put_while_report_is_pending(rack, proof):
     from app.core.strict_json import canonical_digest
     from app.models import ReliableMessage
-    from tests.helpers import clear_integration_history
 
     flow = rack
     flow.sender.uniform = lambda _lower, upper: upper
@@ -377,27 +375,23 @@ async def test_new_preparation_rechecks_placed_put_while_report_is_pending(rack,
         assert conflict.status_code == 409
         assert conflict.json()["message"] == "IDEMPOTENCY_CONFLICT"
     elif proof == "contradictory-saved":
-        from app.integrations.runtime_authority import enabled
         from app.models import EcsCommand
 
         async with flow.factory.begin() as session:
-            command_table = EcsCommand if enabled() else IntegrationExchange
+            command_table = EcsCommand
             root_id = await session.scalar(
                 select(command_table.id).where(
                     command_table.command_code == put["command_code"],
-                    *(() if enabled() else (command_table.role == "ECS_COMMAND",)),
+                    *(()),
                 )
             )
             assert root_id is not None
             await session.execute(
                 delete(ReliableMessage).where(ReliableMessage.exchange_id == root_id)
             )
-            if enabled():
-                await session.execute(
-                    delete(EcsCommand).where(EcsCommand.command_code == put["command_code"])
-                )
-            else:
-                await clear_integration_history(session, (root_id,))
+            await session.execute(
+                delete(EcsCommand).where(EcsCommand.command_code == put["command_code"])
+            )
             saved = original_put["evidence_history"][-1]
             data = {
                 **saved["data"],
@@ -984,24 +978,19 @@ async def test_original_saved_put_outcome_is_required_when_command_was_removed(r
             assert await flow.dispatch() == 1
             assert await flow.service.advance(first["id"]) == "COMPLETED"
     async with flow.factory.begin() as session:
-        from app.integrations.runtime_authority import enabled
         from app.models import EcsCommand, ReliableMessage
-        from tests.helpers import clear_integration_history
 
-        command_table = EcsCommand if enabled() else IntegrationExchange
+        command_table = EcsCommand
         root_id = await session.scalar(
             select(command_table.id).where(
                 command_table.command_code == put["command_code"],
-                *(() if enabled() else (command_table.role == "ECS_COMMAND",)),
+                *(()),
             )
         )
         await session.execute(delete(ReliableMessage).where(ReliableMessage.exchange_id == root_id))
-        if enabled():
-            await session.execute(
-                delete(EcsCommand).where(EcsCommand.command_code == put["command_code"])
-            )
-        else:
-            await clear_integration_history(session, (root_id,))
+        await session.execute(
+            delete(EcsCommand).where(EcsCommand.command_code == put["command_code"])
+        )
         if proof == "missing":
             await session.execute(
                 flow.actions.update()

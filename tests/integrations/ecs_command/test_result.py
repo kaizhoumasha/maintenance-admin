@@ -7,7 +7,7 @@ from sqlalchemy import func, select
 from app.core.strict_json import canonical_digest
 from app.integrations import history as history_records
 from app.integrations.ecs_command.result import receive_ecs_result
-from tests.helpers import EcsMove, read_history_body
+from tests.helpers import EcsMove
 
 
 def test_result_requires_barcode_identity():
@@ -190,7 +190,6 @@ async def test_failed_result_ignores_error_notes_and_replays_original_digest(
 async def test_result_transaction_rollback_removes_evidence_and_projection(ecs):
     from app.integrations.ecs_command.lifecycle import EcsLifecycle
     from app.integrations.ecs_command.protocol import PROTOCOL
-    from app.integrations.runtime_authority import enabled
     from app.models import EcsCommand, EcsResultEvidence
     from app.reliable.store import MessageStore
 
@@ -227,21 +226,13 @@ async def test_result_transaction_rollback_removes_evidence_and_projection(ecs):
             await session.scalar(
                 select(func.count())
                 .select_from(evidence_table)
-                .where(
-                    evidence_table.command_code == command.command_code
-                    if enabled()
-                    else evidence_table.record_kind == "RESULT_EVIDENCE"
-                )
+                .where(evidence_table.command_code == command.command_code)
             )
             == 0
         )
         assert (
             await session.scalar(
-                select(command_table).where(
-                    command_table.command_code == command.command_code
-                    if enabled()
-                    else command_table.role == "ECS_COMMAND"
-                )
+                select(command_table).where(command_table.command_code == command.command_code)
             )
         ).status == "DISPATCHING"
 
@@ -317,7 +308,6 @@ async def test_shared_permissive_models_keep_original_result_contract(ecs):
     from app.integrations.ecs_command.dev import configure_local_ecs
     from app.integrations.ecs_command.lifecycle import EcsLifecycle
     from app.integrations.ecs_command.protocol import PROTOCOL
-    from app.integrations.runtime_authority import enabled
     from app.models import EcsCommand
     from app.reliable.store import MessageStore
 
@@ -348,18 +338,9 @@ async def test_shared_permissive_models_keep_original_result_contract(ecs):
             command=LegacyData.model_validate(params),
         )
         row = await session.scalar(
-            select(command_table).where(
-                command_table.command_code == command.command_code
-                if enabled()
-                else (command_table.role == "ECS_COMMAND")
-                & (command_table.command_code == command.command_code)
-            )
+            select(command_table).where(command_table.command_code == command.command_code)
         )
-        raw = (
-            row.request_wire
-            if enabled()
-            else await read_history_body(session, row.request_record_id)
-        )
+        raw = row.request_wire
         assert json.loads(raw)["params"] == {"qty": 1}
         frozen = (
             raw,
@@ -414,18 +395,9 @@ async def test_shared_permissive_models_keep_original_result_contract(ecs):
         assert view.status == "SUCCEEDED" and view.result["data"] == result["data"]
         assert "extension" not in view.result
         row = await session.scalar(
-            select(command_table).where(
-                command_table.command_code == command.command_code
-                if enabled()
-                else (command_table.role == "ECS_COMMAND")
-                & (command_table.command_code == command.command_code)
-            )
+            select(command_table).where(command_table.command_code == command.command_code)
         )
-        raw = (
-            row.request_wire
-            if enabled()
-            else await read_history_body(session, row.request_record_id)
-        )
+        raw = row.request_wire
         assert (
             raw,
             row.route,

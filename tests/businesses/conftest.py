@@ -488,7 +488,7 @@ async def coarse_scan(callback_store, monkeypatch):
                 await session.scalar(
                     select(func.count())
                     .select_from(EcsCommand)
-                    .where(EcsCommand.command_code.is_not(None))
+                    .where(EcsCommand.device_code.in_(conveyor_codes))
                 ),
             )
 

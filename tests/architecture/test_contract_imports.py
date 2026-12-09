@@ -176,16 +176,3 @@ assert "coarse_sorting" in {definition.code for definition in catalog.definition
 assert "transport.task.resulted@v1" in operations()
 """,
     )
-
-
-def test_runtime_model_import_does_not_load_retired_history_models(tmp_path):
-    _cold_process(
-        tmp_path,
-        """
-import sys
-
-import app.tasks.reliable_tasks
-assert "app.models.integration_history" not in sys.modules
-""",
-        settings=SETTINGS,
-    )

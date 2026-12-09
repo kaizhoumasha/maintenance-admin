@@ -9,8 +9,7 @@ from app.integrations import history as history_records
 from app.integrations.ecs_command import compile_commands
 from app.integrations.ecs_command.lifecycle import EcsLifecycle
 from app.integrations.ecs_command.protocol import PROTOCOL
-from app.models import Device, DeviceRoute, WorkLine
-from app.models.integration_history import IntegrationExchange
+from app.models import Device, DeviceRoute, EcsCommand, WorkLine
 from app.reliable.store import MessageStore
 from app.services.device_routes import DeviceRoutes
 from tests.helpers import EcsMove, add_bound_device, loopback_app, simulator_sender
@@ -74,9 +73,8 @@ async def test_configuration_commit_before_gate_stops_the_claim(role_device, wai
         assert not await asyncio.wait_for(pending, 5)
         async with ecs.factory() as session:
             saved = await session.scalar(
-                select(IntegrationExchange).where(
-                    IntegrationExchange.role == "ECS_COMMAND",
-                    IntegrationExchange.command_code == command.command_code,
+                select(EcsCommand).where(
+                    EcsCommand.command_code == command.command_code,
                 )
             )
             assert saved.hold_reason == "AUTHORIZATION_REVOKED"
@@ -127,9 +125,8 @@ async def test_gate_commit_precedes_configuration_and_later_attempt_is_blocked(
         assert not await store.before_send(claim, ecs.targets["ecs"])
         async with ecs.factory() as session:
             saved = await session.scalar(
-                select(IntegrationExchange).where(
-                    IntegrationExchange.role == "ECS_COMMAND",
-                    IntegrationExchange.command_code == command.command_code,
+                select(EcsCommand).where(
+                    EcsCommand.command_code == command.command_code,
                 )
             )
             assert saved.dispatch_started_at is not None
@@ -147,7 +144,6 @@ async def test_gate_commit_precedes_configuration_and_later_attempt_is_blocked(
 
 
 async def test_loopback_only_receives_commands_from_current_configuration(role_device):
-    from app.integrations.runtime_authority import enabled
     from app.models import EcsCommand
 
     ecs = role_device.ecs
@@ -178,14 +174,9 @@ async def test_loopback_only_receives_commands_from_current_configuration(role_d
                 await asyncio.gather(*list(sender.inflight))
         assert [row["command_code"] for row in received] == [current.command_code]
         async with ecs.factory() as session:
-            command_table = EcsCommand if enabled() else IntegrationExchange
+            command_table = EcsCommand
             old = await session.scalar(
-                select(command_table).where(
-                    command_table.command_code == original.command_code
-                    if enabled()
-                    else (command_table.role == "ECS_COMMAND")
-                    & (command_table.command_code == original.command_code)
-                )
+                select(command_table).where(command_table.command_code == original.command_code)
             )
             assert old.hold_reason == "AUTHORIZATION_REVOKED"
             assert (

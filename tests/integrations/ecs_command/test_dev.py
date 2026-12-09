@@ -4,12 +4,11 @@ from sqlalchemy import select
 
 from app.integrations import history as history_records
 from app.integrations.ecs_command.dev import create_debug_command
-from app.models.integration_history import IntegrationExchange
+from app.models import EcsCommand
 from tests.helpers import (
     EcsMove,
     ecs_history_annexes,
     ecs_protocol_annexes,
-    read_history_body,
     reset_ecs_assembly,
     simulator_sender,
 )
@@ -263,23 +262,10 @@ async def test_main_lifespan_assembles_ecs_once_with_restricted_factory(
                     "LIFT",
                 }
 
-                from app.models.integration_history import IntegrationExchange
-
                 async with ecs.factory() as session:
                     for sent_code, raw in peers.raw_requests.items():
-                        assert (
-                            await read_history_body(
-                                session,
-                                (
-                                    await session.scalar(
-                                        select(IntegrationExchange).where(
-                                            IntegrationExchange.role == "ECS_COMMAND",
-                                            IntegrationExchange.command_code == sent_code,
-                                        )
-                                    )
-                                ).request_record_id,
-                            )
-                        ) == raw
+                        command = await session.get(EcsCommand, sent_code)
+                        assert command.request_wire == raw
                     from tests.helpers import ecs_attempt_evidence
 
                     assert not await ecs_attempt_evidence(session, blocked.json()["command_code"])
@@ -390,21 +376,12 @@ async def test_debug_concurrent_identity_uses_final_winner_origin(
         assert len(winners) == (2 if same_origin else 1)
         assert len(set(winners)) == 1
         async with ecs.factory() as session:
-            assert (
-                await session.scalar(
-                    select(func.count())
-                    .select_from(IntegrationExchange)
-                    .where(IntegrationExchange.role == "ECS_COMMAND")
-                )
-                == 1
-            )
+            assert await session.scalar(select(func.count()).select_from(EcsCommand)) == 1
             assert await session.scalar(select(func.count()).select_from(ReliableMessage)) == 1
-            row = await session.scalar(
-                select(IntegrationExchange).where(IntegrationExchange.role == "ECS_COMMAND")
-            )
+            row = await session.scalar(select(EcsCommand))
             assert row.route["origin"] == winners[0][1]
             assert row.delivery_snapshot["origin"] == winners[0][1]
-            expected_request = await read_history_body(session, row.request_record_id)
+            expected_request = row.request_wire
 
         async with simulator_sender(ecs, [a, b]) as sender:
             assert await sender.tick() == 1
@@ -441,17 +418,11 @@ async def test_sender_fences_unavailable_policy_without_unholding(ecs, change):
                 authorize_send=authorized_debug,
             )
         )[0]
-        from app.integrations.runtime_authority import enabled
         from app.models import EcsCommand
 
-        command_table = EcsCommand if enabled() else IntegrationExchange
+        command_table = EcsCommand
         row = await session.scalar(
-            select(command_table).where(
-                command_table.command_code == command.command_code
-                if enabled()
-                else (command_table.role == "ECS_COMMAND")
-                & (command_table.command_code == command.command_code)
-            )
+            select(command_table).where(command_table.command_code == command.command_code)
         )
         if change in ("v1", "v2"):
             row.route = {**row.route, "version": change[1:]}
@@ -471,40 +442,21 @@ async def test_sender_fences_unavailable_policy_without_unholding(ecs, change):
     assert not await store.before_send(claim, ecs.targets["ecs"])
     async with ecs.factory() as session:
         row = await session.scalar(
-            select(command_table).where(
-                command_table.command_code == command.command_code
-                if enabled()
-                else (command_table.role == "ECS_COMMAND")
-                & (command_table.command_code == command.command_code)
-            )
+            select(command_table).where(command_table.command_code == command.command_code)
         )
         assert row.delivery_status == "HELD"
         original, frozen = (
-            row.request_wire
-            if enabled()
-            else await read_history_body(session, row.request_record_id),
+            (row.request_wire),
             dict(row.route),
         )
     ecs.service.routes = DevEcsRoutes()
     assert not await store.claim(1, ecs.targets)
     async with ecs.factory() as session:
         row = await session.scalar(
-            select(command_table).where(
-                command_table.command_code == command.command_code
-                if enabled()
-                else (command_table.role == "ECS_COMMAND")
-                & (command_table.command_code == command.command_code)
-            )
+            select(command_table).where(command_table.command_code == command.command_code)
         )
         assert (
-            row.delivery_status == "HELD"
-            and (
-                row.request_wire
-                if enabled()
-                else await read_history_body(session, row.request_record_id)
-            )
-            == original
-            and row.route == frozen
+            row.delivery_status == "HELD" and (row.request_wire) == original and row.route == frozen
         )
 
 
@@ -555,25 +507,15 @@ async def test_request_contexts_send_frozen_bytes_to_independent_simulators(ecs,
             async with asyncio.timeout(10):
                 await asyncio.gather(*list(sender.inflight))
             assert set(hits) == {"A", "B"}
-            from app.integrations.runtime_authority import enabled
             from app.models import EcsCommand
 
-            command_table = EcsCommand if enabled() else IntegrationExchange
+            command_table = EcsCommand
             async with ecs.factory() as session:
                 for key, code in commands.items():
                     row = await session.scalar(
-                        select(command_table).where(
-                            command_table.command_code == code
-                            if enabled()
-                            else (command_table.role == "ECS_COMMAND")
-                            & (command_table.command_code == code)
-                        )
+                        select(command_table).where(command_table.command_code == code)
                     )
-                    assert hits[key] == (
-                        row.request_wire
-                        if enabled()
-                        else await read_history_body(session, row.request_record_id)
-                    )
+                    assert hits[key] == (row.request_wire)
                     assert row.delivery_status == "DONE" and row.status == "WAITING_RESULT"
 
 
@@ -656,10 +598,9 @@ async def test_formal_route_provider_uses_automatic_channel_without_debug_defaul
         ("DEVICE_B", "http://127.0.0.1:9000"),
     ):
         ecs.routes.origin = origin
-        from app.integrations.runtime_authority import enabled
         from app.models import EcsCommand
 
-        command_table = EcsCommand if enabled() else IntegrationExchange
+        command_table = EcsCommand
         async with ecs.factory.begin() as session:
             command = await service.create(
                 session,
@@ -670,12 +611,7 @@ async def test_formal_route_provider_uses_automatic_channel_without_debug_defaul
                 command=EcsMove(qty=1),
             )
             row = await session.scalar(
-                select(command_table).where(
-                    command_table.command_code == command.command_code
-                    if enabled()
-                    else (command_table.role == "ECS_COMMAND")
-                    & (command_table.command_code == command.command_code)
-                )
+                select(command_table).where(command_table.command_code == command.command_code)
             )
             assert row.route["origin"] == origin and row.device_code == device
     async with ecs.factory() as session:
@@ -739,17 +675,11 @@ async def test_isolated_sender_rejects_unowned_origin_before_tcp(ecs, monkeypatc
             await asyncio.gather(*list(sender.inflight))
         assert connections == []
         async with ecs.factory() as session:
-            from app.integrations.runtime_authority import enabled
             from app.models import EcsCommand
 
-            command_table = EcsCommand if enabled() else IntegrationExchange
+            command_table = EcsCommand
             row = await session.scalar(
-                select(command_table).where(
-                    command_table.command_code == view.command_code
-                    if enabled()
-                    else (command_table.role == "ECS_COMMAND")
-                    & (command_table.command_code == view.command_code)
-                )
+                select(command_table).where(command_table.command_code == view.command_code)
             )
             assert row.route["origin"] == destination and row.delivery_status == "PENDING"
             assert row.hold_reason is None
@@ -788,12 +718,11 @@ async def test_startup_merges_history_annexes_for_original_results(
     from datetime import timedelta
 
     import httpx
-    from sqlalchemy import func, select
+    from sqlalchemy import select
 
     import app.main as main
     import app.reliable_runtime as runtime
     from app.models import ReliableMessage
-    from app.models.integration_history import IntegrationRecord
 
     if ecs.engine.dialect.name != "postgresql":
         pytest.skip("Application Sender uses an independent PostgreSQL connection")
@@ -809,9 +738,8 @@ async def test_startup_merges_history_annexes_for_original_results(
                 command=EcsMove(qty=1),
             )
             row = await session.scalar(
-                select(IntegrationExchange).where(
-                    IntegrationExchange.role == "ECS_COMMAND",
-                    IntegrationExchange.command_code == view.command_code,
+                select(EcsCommand).where(
+                    EcsCommand.command_code == view.command_code,
                 )
             )
             # Durable pre-upgrade fixture; no old dev policy is ever dispatched.
@@ -925,25 +853,6 @@ async def test_startup_merges_history_annexes_for_original_results(
                     "/api/v1/callback/result", json={**applied, "data": {"qty": True}}
                 )
                 assert invalid.status_code == 400
-                for code in codes:
-                    async with ecs.factory() as session:
-                        assert (
-                            await session.scalar(
-                                select(func.count())
-                                .select_from(IntegrationRecord)
-                                .where(IntegrationRecord.record_kind == "RESULT_EVIDENCE")
-                                .where(
-                                    IntegrationRecord.exchange_id
-                                    == select(IntegrationExchange.id)
-                                    .where(
-                                        IntegrationExchange.role == "ECS_COMMAND",
-                                        IntegrationExchange.command_code == code,
-                                    )
-                                    .scalar_subquery()
-                                )
-                            )
-                            == 0
-                        )
                 result = await client.post("/api/v1/callback/result", json=applied)
                 assert result.status_code == 200, result.text
                 conflict = await client.post(
@@ -953,9 +862,8 @@ async def test_startup_merges_history_annexes_for_original_results(
             else:
                 async with ecs.factory() as session:
                     original = await session.scalar(
-                        select(IntegrationExchange).where(
-                            IntegrationExchange.role == "ECS_COMMAND",
-                            IntegrationExchange.command_code == codes[1],
+                        select(EcsCommand).where(
+                            EcsCommand.command_code == codes[1],
                         )
                     )
                     before = (
@@ -970,9 +878,8 @@ async def test_startup_merges_history_annexes_for_original_results(
                 assert unavailable.status_code == 503
                 async with ecs.factory() as session:
                     original = await session.scalar(
-                        select(IntegrationExchange).where(
-                            IntegrationExchange.role == "ECS_COMMAND",
-                            IntegrationExchange.command_code == codes[1],
+                        select(EcsCommand).where(
+                            EcsCommand.command_code == codes[1],
                         )
                     )
                     assert (
@@ -981,23 +888,6 @@ async def test_startup_merges_history_annexes_for_original_results(
                         original.applied_result_id,
                         original.hold_reason,
                     ) == before
-                    assert (
-                        await session.scalar(
-                            select(func.count())
-                            .select_from(IntegrationRecord)
-                            .where(IntegrationRecord.record_kind == "RESULT_EVIDENCE")
-                            .where(
-                                IntegrationRecord.exchange_id
-                                == select(IntegrationExchange.id)
-                                .where(
-                                    IntegrationExchange.role == "ECS_COMMAND",
-                                    IntegrationExchange.command_code == codes[1],
-                                )
-                                .scalar_subquery()
-                            )
-                        )
-                        == 0
-                    )
             duplicate = await client.post("/api/v1/callback/result", json=applied)
             assert duplicate.status_code == 200
             assert duplicate.json() == {"code": 200, "message": "ACK"}

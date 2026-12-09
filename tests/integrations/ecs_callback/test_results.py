@@ -5,7 +5,6 @@ from sqlalchemy import select
 from app.integrations.ecs_callback import registry
 from app.integrations.ecs_callback.receiver import receive_ecs_event
 from app.integrations.wms_callback import CallbackPayload
-from app.models.integration_history import IntegrationExchange
 from tests.helpers import ecs_binding
 
 
@@ -30,17 +29,10 @@ async def test_original_event_and_application_are_atomic_and_detached(callback_s
     }
     async with callback_store.begin() as session:
         await receive_ecs_event(session, json.dumps(envelope).encode(), resolve_binding=ecs_binding)
-        from app.integrations.runtime_authority import enabled
         from app.models import CallbackReceipt
 
-        receipt_table = CallbackReceipt if enabled() else IntegrationExchange
-        row = await session.scalar(
-            select(receipt_table).where(
-                receipt_table.active.is_(True)
-                if enabled()
-                else (receipt_table.role == "RECEIPT") & receipt_table.receipt_active.is_(True)
-            )
-        )
+        receipt_table = CallbackReceipt
+        row = await session.scalar(select(receipt_table).where(receipt_table.active.is_(True)))
         event_id = row.receipt_id
         assert row.event_envelope == envelope
     async with callback_store() as session:
@@ -61,11 +53,7 @@ async def test_original_event_and_application_are_atomic_and_detached(callback_s
         assert (await get_event(session, event_id=event_id + 100)).availability == "NOT_FOUND"
     async with callback_store.begin() as session:
         row = await session.scalar(
-            select(receipt_table).where(
-                receipt_table.receipt_id == event_id
-                if enabled()
-                else (receipt_table.role == "RECEIPT") & (receipt_table.receipt_id == event_id)
-            )
+            select(receipt_table).where(receipt_table.receipt_id == event_id)
         )
         row.event_envelope = None
     async with callback_store() as session:

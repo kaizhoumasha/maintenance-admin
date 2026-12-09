@@ -112,13 +112,10 @@ async def test_replacement_requires_proof_the_current_lease_did_not_send(
         request = wms.outbox.adapters[target.protocol].build_request(claim.message, target)
         assert await store.before_send(replace(claim, request=request), target)
         async with sessions.begin() as session:
-            for table, column in (
-                ("reliable_delivery_attempt", "lease_id"),
-                ("integration_record", "attempt_id"),
-            ):
-                await session.execute(
-                    text(f"DELETE FROM {table} WHERE {column}=:lease"), {"lease": claim.lease_id}
-                )
+            await session.execute(
+                text("DELETE FROM reliable_delivery_attempt WHERE lease_id=:lease"),
+                {"lease": claim.lease_id},
+            )
 
     identity = dict(message_id=reference.message_id, operation=operation, operation_id=operation_id)
     async with sessions.begin() as session:

@@ -7,7 +7,6 @@ from sqlalchemy import select
 from app.http_client import DeliveryState, HttpResult
 from app.integrations import history as history_records
 from app.models import ReliableMessage
-from app.models.integration_history import IntegrationExchange
 from tests.helpers import EcsMove, read_history_body
 
 
@@ -53,7 +52,6 @@ async def test_finished_nonacceptance_replaces_open_of_same_lease(ecs):
     from datetime import UTC, datetime
 
     from app.models import EcsCommand
-    from app.models.integration_history import IntegrationExchange
     from app.reliable.store import AttemptOutcome
     from app.reliable.types import MessageStatus
 
@@ -70,16 +68,9 @@ async def test_finished_nonacceptance_replaces_open_of_same_lease(ecs):
         ),
     )
     async with ecs.factory() as session:
-        from app.integrations.runtime_authority import enabled
-
-        command_table = EcsCommand if enabled() else IntegrationExchange
+        command_table = EcsCommand
         root = await session.scalar(
-            select(command_table).where(
-                command_table.command_code == command.command_code
-                if enabled()
-                else (command_table.role == "ECS_COMMAND")
-                & (command_table.command_code == command.command_code)
-            )
+            select(command_table).where(command_table.command_code == command.command_code)
         )
         assert root is not None
         from app.integrations.ecs_command.lifecycle import get_attempt_conclusions
@@ -101,7 +92,6 @@ async def test_result_replay_survives_unified_history_cleanup(ecs):
 
     from app.integrations.ecs_command.result import receive_ecs_result
     from app.models import EcsResultEvidence
-    from app.models.integration_history import IntegrationExchange, IntegrationRecord
 
     command = await prepare(ecs)
     store = await make_store(ecs)
@@ -124,55 +114,26 @@ async def test_result_replay_survives_unified_history_cleanup(ecs):
         replay = await receive_ecs_result(session, raw, ecs.service)
         assert replay.status_code == original.status_code == 200
         assert replay.body == original.body
-        from app.integrations.runtime_authority import enabled
 
-        if enabled():
-            evidence = await session.scalar(
-                select(EcsResultEvidence).where(
-                    EcsResultEvidence.command_code == command.command_code
-                )
-            )
-            assert evidence is not None and evidence.effective_payload["data"] == {"qty": 1}
-        else:
-            evidence = await session.scalar(
-                select(IntegrationRecord)
-                .join(IntegrationExchange, IntegrationExchange.id == IntegrationRecord.exchange_id)
-                .where(
-                    IntegrationExchange.command_code == command.command_code,
-                    IntegrationRecord.record_kind == "RESULT_EVIDENCE",
-                )
-            )
-            assert evidence is not None
-            assert evidence.effective_payload["data"] == {"qty": 1}
+        evidence = await session.scalar(
+            select(EcsResultEvidence).where(EcsResultEvidence.command_code == command.command_code)
+        )
+        assert evidence is not None and evidence.effective_payload["data"] == {"qty": 1}
 
 
 async def test_frozen_request_reference_keeps_independent_integrity(ecs):
 
     from app.models import EcsCommand
-    from app.models.integration_history import IntegrationExchange, IntegrationRecord
 
     command = await prepare(ecs)
     async with ecs.factory.begin() as session:
-        from app.integrations.runtime_authority import enabled
-
-        command_table = EcsCommand if enabled() else IntegrationExchange
+        command_table = EcsCommand
         root = await session.scalar(
-            select(command_table).where(
-                command_table.command_code == command.command_code
-                if enabled()
-                else (command_table.role == "ECS_COMMAND")
-                & (command_table.command_code == command.command_code)
-            )
+            select(command_table).where(command_table.command_code == command.command_code)
         )
         assert root is not None
-        if enabled():
-            root.request_wire = b"changed but internally consistent"
-            root.request_sha256 = sha256(root.request_wire).hexdigest()
-        else:
-            body = await session.get(IntegrationRecord, root.request_record_id)
-            body.raw_body = b"changed but internally consistent"
-            body.stored_bytes = len(body.raw_body)
-            body.body_sha256 = sha256(body.raw_body).hexdigest()
+        root.request_wire = b"changed but internally consistent"
+        root.request_sha256 = sha256(root.request_wire).hexdigest()
     store = await make_store(ecs)
     (claim,) = await store.claim(1, ecs.targets)
     assert await store.before_send(claim, ecs.targets["ecs"]) is None
@@ -318,18 +279,12 @@ async def test_config_revocation_stops_sending_but_accepts_original_attempt_resu
                 session, result_body(command.command_code), ecs.service
             )
             assert reply.status_code == 200
-            from app.integrations.runtime_authority import enabled
             from app.models import EcsCommand
 
-            command_table = EcsCommand if enabled() else IntegrationExchange
+            command_table = EcsCommand
             assert (
                 await session.scalar(
-                    select(command_table).where(
-                        command_table.command_code == command.command_code
-                        if enabled()
-                        else (command_table.role == "ECS_COMMAND")
-                        & (command_table.command_code == command.command_code)
-                    )
+                    select(command_table).where(command_table.command_code == command.command_code)
                 )
             ).status == "SUCCEEDED"
     finally:
@@ -532,20 +487,14 @@ async def test_result_and_late_rejection_keep_result_and_evidence(ecs):
             session, owner=ecs.owner, command_code=command.command_code
         )
         assert view.status == "SUCCEEDED" and view.needs_reconciliation
-        from app.integrations.runtime_authority import enabled
 
-        if enabled():
-            from app.models import EcsSendEvidence
+        from app.models import EcsSendEvidence
 
-            assert await session.scalar(
-                select(EcsSendEvidence.command_code).where(
-                    EcsSendEvidence.command_code == command.command_code
-                )
+        assert await session.scalar(
+            select(EcsSendEvidence.command_code).where(
+                EcsSendEvidence.command_code == command.command_code
             )
-        else:
-            from tests.helpers import ecs_attempt_evidence
-
-            assert (await ecs_attempt_evidence(session, command.command_code))[0].response_raw
+        )
 
 
 async def test_result_survives_receipt_and_delivery_cleanup(ecs):
@@ -710,10 +659,9 @@ async def test_bare_snapshot_settle_does_not_invent_command_acceptance(ecs):
             await ecs.outbox.settle(session, "ecs", "ecs.command", command.command_code)
     async with ecs.factory() as session:
         assert (await session.scalar(select(ReliableMessage))).status == "PENDING"
-        from app.integrations.runtime_authority import enabled
         from app.models import EcsCommand
 
-        command_table = EcsCommand if enabled() else IntegrationExchange
+        command_table = EcsCommand
         assert (await session.scalar(select(command_table))).status == "QUEUED"
 
 
@@ -728,10 +676,9 @@ async def test_snapshot_mutation_without_lifecycle_is_rejected(ecs):
             )
     async with ecs.factory() as session:
         assert (await session.scalar(select(ReliableMessage))).status == "PENDING"
-        from app.integrations.runtime_authority import enabled
         from app.models import EcsCommand
 
-        command_table = EcsCommand if enabled() else IntegrationExchange
+        command_table = EcsCommand
         assert (await session.scalar(select(command_table))).status == "QUEUED"
 
 
@@ -862,10 +809,9 @@ async def test_http_commit_failure_rolls_back_result_receipt_and_settlement(ecs)
 
     import httpx
     from fastapi import FastAPI
-    from sqlalchemy import event, func
+    from sqlalchemy import event
 
     from app.controllers.ecs_result import router
-    from app.models.integration_history import IntegrationRecord
 
     command = await prepare(ecs)
     store = await make_store(ecs)
@@ -895,17 +841,9 @@ async def test_http_commit_failure_rolls_back_result_receipt_and_settlement(ecs)
         )
         assert result.status_code == 503
     async with ecs.factory() as session:
-        from app.integrations.runtime_authority import enabled
         from app.models import EcsCommand
 
-        command_table = EcsCommand if enabled() else IntegrationExchange
-        for model in (IntegrationRecord, IntegrationExchange):
-            statement = select(func.count()).select_from(model)
-            if model is IntegrationRecord:
-                statement = statement.where(IntegrationRecord.record_kind == "RESULT_EVIDENCE")
-            elif model is IntegrationExchange:
-                statement = statement.where(IntegrationExchange.role == "RECEIPT")
-            assert await session.scalar(statement) == 0
+        command_table = EcsCommand
         assert (await session.scalar(select(ReliableMessage))).status == "SENDING"
         assert (await session.scalar(select(command_table))).status == "DISPATCHING"
 
@@ -981,10 +919,8 @@ async def test_failed_device_result_is_applied_and_queryable_without_ack(ecs):
 async def test_missing_original_annex_returns_retryable_503_without_result_evidence(ecs):
     import httpx
     from fastapi import FastAPI
-    from sqlalchemy import func
 
     from app.controllers.ecs_result import router
-    from app.models.integration_history import IntegrationRecord
 
     command = await prepare(ecs)
     store = await make_store(ecs)
@@ -1004,17 +940,9 @@ async def test_missing_original_annex_returns_retryable_503_without_result_evide
         assert response.status_code == 503
         assert response.json() == {"code": 503, "message": "TEMPORARILY_UNAVAILABLE"}
         async with ecs.factory() as session:
-            from app.integrations.runtime_authority import enabled
             from app.models import EcsCommand
 
-            command_table = EcsCommand if enabled() else IntegrationExchange
-            for model in (IntegrationRecord, IntegrationExchange):
-                statement = select(func.count()).select_from(model)
-                if model is IntegrationRecord:
-                    statement = statement.where(IntegrationRecord.record_kind == "RESULT_EVIDENCE")
-                elif model is IntegrationExchange:
-                    statement = statement.where(IntegrationExchange.role == "RECEIPT")
-                assert await session.scalar(statement) == 0
+            command_table = EcsCommand
             assert (await session.scalar(select(ReliableMessage))).status == "SENDING"
             assert (await session.scalar(select(command_table))).status == "DISPATCHING"
         ecs.service.annexes["test", "1"] = annex
@@ -1043,7 +971,6 @@ async def test_loopback_command_result_and_reference_consumption(
     from app.integrations.ecs_command.clients import DynamicClients
     from app.integrations.ecs_command.lifecycle import EcsLifecycle
     from app.integrations.ecs_command.protocol import PROTOCOL
-    from app.models.integration_history import IntegrationRecord
     from app.reliable.sender import Sender
     from app.reliable.store import MessageStore
 
@@ -1125,15 +1052,10 @@ async def test_loopback_command_result_and_reference_consumption(
                             )
                             == 1
                         )
-                        from app.integrations.runtime_authority import enabled
                         from app.models import EcsResultEvidence
 
-                        evidence_table = EcsResultEvidence if enabled() else IntegrationRecord
-                        evidence_filter = (
-                            EcsResultEvidence.command_code.is_not(None)
-                            if enabled()
-                            else IntegrationRecord.record_kind == "RESULT_EVIDENCE"
-                        )
+                        evidence_table = EcsResultEvidence
+                        evidence_filter = EcsResultEvidence.command_code.is_not(None)
                         assert (
                             await session.scalar(
                                 select(func.count())
@@ -1144,13 +1066,9 @@ async def test_loopback_command_result_and_reference_consumption(
                         )
                         from app.models import EcsCommand
 
-                        command_table = EcsCommand if enabled() else IntegrationExchange
+                        command_table = EcsCommand
                         row = await session.scalar(select(command_table))
-                        assert requests == [
-                            row.request_wire
-                            if enabled()
-                            else await read_history_body(session, row.request_record_id)
-                        ]
+                        assert requests == [(row.request_wire)]
                         assert row.route["origin"] == origin
                     assert received_results and all(
                         r == {"code": 200, "message": "ACK"} for r in received_results
@@ -1162,35 +1080,13 @@ async def test_loopback_command_result_and_reference_consumption(
 async def test_original_gate_finish_and_result_cost_with_retained_history(ecs):
     from time import perf_counter
 
-    from app.core.identifiers import uuid7
     from app.integrations.ecs_command.result import receive_ecs_result
-    from app.integrations.runtime_authority import enabled
-    from app.models.integration_history import IntegrationRecord
     from app.reliable.store import AttemptOutcome
     from app.reliable.types import MessageStatus, Verdict, VerdictKind
 
     command = await prepare(ecs)
     async with ecs.factory.begin() as session:
-        if not enabled():
-            root = await session.scalar(
-                select(IntegrationExchange).where(
-                    IntegrationExchange.command_code == command.command_code
-                )
-            )
-            await session.execute(
-                IntegrationRecord.__table__.insert(),
-                [
-                    dict(
-                        id=uuid7(),
-                        exchange_id=root.id,
-                        record_kind="CALLBACK_RECEIVED",
-                        evidence_class="DIAGNOSTIC",
-                        event_key=f"cost:{n}",
-                        direction="INBOUND",
-                    )
-                    for n in range(5000)
-                ],
-            )
+        pass
     store = await make_store(ecs)
     (claim,) = await store.claim(1, ecs.targets)
     durations = {}

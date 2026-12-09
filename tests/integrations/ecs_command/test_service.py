@@ -2,8 +2,8 @@ import pytest
 from sqlalchemy import func, select, update
 
 from app.integrations import history as history_records
-from app.models import ReliableMessage
-from tests.helpers import EcsMove, EcsOther, read_history_body
+from app.models import EcsCommand, ReliableMessage
+from tests.helpers import EcsMove, EcsOther
 
 
 async def create(ecs, session, key="call", qty=1):
@@ -67,21 +67,15 @@ async def test_timeout_must_match_frozen_annex(ecs):
 
 
 async def test_command_and_message_share_exact_sending_deadline(ecs):
-    from app.integrations.runtime_authority import enabled
     from app.models import EcsCommand
-    from app.models.integration_history import IntegrationExchange
 
-    command_table = EcsCommand if enabled() else IntegrationExchange
+    command_table = EcsCommand
 
     async with ecs.factory.begin() as session:
         await create(ecs, session)
     async with ecs.factory() as session:
         command = await session.scalar(
-            select(command_table).where(
-                command_table.command_code.is_not(None)
-                if enabled()
-                else command_table.role == "ECS_COMMAND"
-            )
+            select(command_table).where(command_table.command_code.is_not(None))
         )
         message = await session.scalar(select(ReliableMessage))
         assert command.expires_at == message.expires_at
@@ -93,13 +87,11 @@ async def test_pending_route_keeps_active_route_and_revocation_only_fences_old_c
 ):
     from app.integrations.ecs_command.lifecycle import EcsLifecycle
     from app.integrations.ecs_command.protocol import PROTOCOL
-    from app.integrations.runtime_authority import enabled
     from app.models import EcsCommand
-    from app.models.integration_history import IntegrationExchange
     from app.reliable.store import MessageStore
 
     ecs = reference.ecs
-    command_table = EcsCommand if enabled() else IntegrationExchange
+    command_table = EcsCommand
     async with ecs.factory.begin() as session:
         first = await reference.register(session, action_id=1)
     async with ecs.factory.begin() as session:
@@ -108,12 +100,7 @@ async def test_pending_route_keeps_active_route_and_revocation_only_fences_old_c
         pending = await reference.register(session, action_id=2)
         assert (
             await session.scalar(
-                select(command_table).where(
-                    command_table.command_code == pending.command_code
-                    if enabled()
-                    else (command_table.role == "ECS_COMMAND")
-                    & (command_table.command_code == pending.command_code)
-                )
+                select(command_table).where(command_table.command_code == pending.command_code)
             )
         ).route["route_id"] == "A"
     async with ecs.factory.begin() as session:
@@ -126,27 +113,13 @@ async def test_pending_route_keeps_active_route_and_revocation_only_fences_old_c
         second = await reference.register(session, action_id=3)
         assert again.command_code == first.command_code
         old = await session.scalar(
-            select(command_table).where(
-                command_table.command_code == first.command_code
-                if enabled()
-                else (command_table.role == "ECS_COMMAND")
-                & (command_table.command_code == first.command_code)
-            )
+            select(command_table).where(command_table.command_code == first.command_code)
         )
         new = await session.scalar(
-            select(command_table).where(
-                command_table.command_code == second.command_code
-                if enabled()
-                else (command_table.role == "ECS_COMMAND")
-                & (command_table.command_code == second.command_code)
-            )
+            select(command_table).where(command_table.command_code == second.command_code)
         )
         assert old.route["route_id"] == "A" and new.route["route_id"] == "B"
-        frozen = (
-            old.request_wire
-            if enabled()
-            else await read_history_body(session, old.request_record_id)
-        )
+        frozen = old.request_wire
     store = MessageStore(
         ecs.factory, lifecycles={PROTOCOL: EcsLifecycle(ecs.service)}, records=history_records
     )
@@ -162,18 +135,9 @@ async def test_pending_route_keeps_active_route_and_revocation_only_fences_old_c
     async with ecs.factory.begin() as session:
         assert (await reference.register(session, action_id=1)).command_code == first.command_code
         current = await session.scalar(
-            select(command_table).where(
-                command_table.command_code == first.command_code
-                if enabled()
-                else (command_table.role == "ECS_COMMAND")
-                & (command_table.command_code == first.command_code)
-            )
+            select(command_table).where(command_table.command_code == first.command_code)
         )
-        assert (
-            current.request_wire
-            if enabled()
-            else await read_history_body(session, current.request_record_id)
-        ) == frozen
+        assert (current.request_wire) == frozen
 
 
 @pytest.mark.parametrize("failure", ["reference_write", "enqueue", "outer_rollback"])
@@ -181,12 +145,10 @@ async def test_reference_registration_and_outbox_rollback_together(reference, mo
     from sqlalchemy import update
     from sqlalchemy.exc import IntegrityError
 
-    from app.integrations.runtime_authority import enabled
     from app.models import EcsCommand
-    from app.models.integration_history import IntegrationExchange
 
     ecs = reference.ecs
-    command_table = EcsCommand if enabled() else IntegrationExchange
+    command_table = EcsCommand
     async with ecs.factory() as session:
         if failure == "enqueue":
 
@@ -202,20 +164,12 @@ async def test_reference_registration_and_outbox_rollback_together(reference, mo
                 await session.execute(update(reference.actions).values(state="INVALID"))
         await session.rollback()
     async with ecs.factory() as session:
-        for table in (IntegrationExchange, ReliableMessage):
+        for table in (EcsCommand, ReliableMessage):
             assert (
                 await session.scalar(
                     select(func.count())
                     .select_from(table)
-                    .where(
-                        (
-                            table.command_code.is_not(None)
-                            if enabled()
-                            else table.role == "ECS_COMMAND"
-                        )
-                        if table is command_table
-                        else True
-                    )
+                    .where((table.command_code.is_not(None)) if table is command_table else True)
                 )
                 == 0
             )
@@ -225,8 +179,6 @@ async def test_reference_registration_and_outbox_rollback_together(reference, mo
 @pytest.mark.parametrize("case", ["missing", "ambiguous", "action"])
 async def test_no_single_authorized_route_or_action_has_no_side_effects(reference, case):
     from sqlalchemy import delete
-
-    from app.models.integration_history import IntegrationExchange
 
     ecs = reference.ecs
     async with ecs.factory.begin() as session:
@@ -244,25 +196,12 @@ async def test_no_single_authorized_route_or_action_has_no_side_effects(referenc
                 timeout_ms=30000,
                 command=(EcsOther if case == "action" else EcsMove)(qty=1),
             )
-        for table in (IntegrationExchange, ReliableMessage):
-            assert (
-                await session.scalar(
-                    select(func.count())
-                    .select_from(table)
-                    .where(
-                        IntegrationExchange.role == "ECS_COMMAND"
-                        if table is IntegrationExchange
-                        else True
-                    )
-                )
-                == 0
-            )
+        for table in (EcsCommand, ReliableMessage):
+            assert await session.scalar(select(func.count()).select_from(table).where()) == 0
 
 
 async def test_concurrent_reference_registration_preserves_original_mapping(reference):
     import asyncio
-
-    from app.models.integration_history import IntegrationExchange
 
     ecs = reference.ecs
     if ecs.engine.dialect.name != "postgresql":
@@ -275,19 +214,8 @@ async def test_concurrent_reference_registration_preserves_original_mapping(refe
     codes = await asyncio.gather(register(), register())
     assert codes[0] == codes[1]
     async with ecs.factory() as session:
-        for table in (IntegrationExchange, ReliableMessage):
-            assert (
-                await session.scalar(
-                    select(func.count())
-                    .select_from(table)
-                    .where(
-                        IntegrationExchange.role == "ECS_COMMAND"
-                        if table is IntegrationExchange
-                        else True
-                    )
-                )
-                == 1
-            )
+        for table in (EcsCommand, ReliableMessage):
+            assert await session.scalar(select(func.count()).select_from(table).where()) == 1
         call = (await session.execute(select(reference.actions))).mappings().one()
         assert call["intent_device_code"] == "D1" and call["intent_version"] == 1
 
@@ -297,12 +225,10 @@ async def test_new_reference_intent_requires_current_permission_but_replay_keeps
     reference,
     change,
 ):
-    from app.integrations.runtime_authority import enabled
     from app.models import EcsCommand
-    from app.models.integration_history import IntegrationExchange
 
     ecs = reference.ecs
-    command_table = EcsCommand if enabled() else IntegrationExchange
+    command_table = EcsCommand
     async with ecs.factory.begin() as session:
         original = await reference.register(session, action_id=1)
     if change in ("SUCCESS", "FAILED"):
@@ -334,15 +260,7 @@ async def test_new_reference_intent_requires_current_permission_but_replay_keeps
                 await session.scalar(
                     select(func.count())
                     .select_from(table)
-                    .where(
-                        (
-                            table.command_code.is_not(None)
-                            if enabled()
-                            else table.role == "ECS_COMMAND"
-                        )
-                        if table is command_table
-                        else True
-                    )
+                    .where((table.command_code.is_not(None)) if table is command_table else True)
                 )
                 == 1
             )
@@ -369,7 +287,6 @@ async def test_new_authorized_reference_intent_uses_current_version(reference):
 
 @pytest.mark.parametrize("fact", [None, {"can_register": False, "device_code": "D1", "version": 7}])
 async def test_new_action_requires_current_business_fact(reference, fact):
-    from app.models.integration_history import IntegrationExchange
 
     async def current_business(session, *, business_key):
         assert business_key == "B1"
@@ -379,14 +296,7 @@ async def test_new_action_requires_current_business_fact(reference, fact):
     async with reference.ecs.factory.begin() as session:
         with pytest.raises(ValueError, match="current reference permission"):
             await reference.register(session, action_id=1, business_key="B1")
-        assert (
-            await session.scalar(
-                select(func.count())
-                .select_from(IntegrationExchange)
-                .where(IntegrationExchange.role == "ECS_COMMAND")
-            )
-            == 0
-        )
+        assert await session.scalar(select(func.count()).select_from(EcsCommand)) == 0
         assert await session.scalar(select(func.count()).select_from(ReliableMessage)) == 0
 
 
@@ -425,7 +335,6 @@ async def test_independent_authorized_business_is_not_blocked_by_device_history(
 
 
 async def test_cancelled_draft_does_not_create_a_command(reference):
-    from app.models.integration_history import IntegrationExchange
 
     async with reference.ecs.factory.begin() as session:
         assert await reference.change(session, action_id=1, kind="cancel")
@@ -433,14 +342,7 @@ async def test_cancelled_draft_does_not_create_a_command(reference):
         with pytest.raises(ValueError, match="current reference permission"):
             await reference.register(session, action_id=1)
         assert (await reference.state(session))["state"] == "CANCELLED"
-        assert (
-            await session.scalar(
-                select(func.count())
-                .select_from(IntegrationExchange)
-                .where(IntegrationExchange.role == "ECS_COMMAND")
-            )
-            == 0
-        )
+        assert await session.scalar(select(func.count()).select_from(EcsCommand)) == 0
 
 
 @pytest.mark.parametrize("seconds", [None, "300", True, 0, -1, 60, 600, 299.999, 300.001, 300])
@@ -449,9 +351,7 @@ async def test_new_commands_require_protocol_retry_window(ecs, monkeypatch, seco
     from datetime import timedelta
 
     from app.core.errors import AppError, ErrorCode
-    from app.integrations.runtime_authority import enabled
     from app.models import EcsCommand
-    from app.models.integration_history import IntegrationExchange
 
     resolve = ecs.routes.resolve_declared
 
@@ -460,7 +360,7 @@ async def test_new_commands_require_protocol_retry_window(ecs, monkeypatch, seco
         return replace(await resolve(*args), retry_window=window)
 
     monkeypatch.setattr(ecs.routes, "resolve_declared", route)
-    command_table = EcsCommand if enabled() else IntegrationExchange
+    command_table = EcsCommand
     async with ecs.factory.begin() as session:
         if seconds != 300:
             with pytest.raises(AppError) as error:
@@ -473,13 +373,7 @@ async def test_new_commands_require_protocol_retry_window(ecs, monkeypatch, seco
                         select(func.count())
                         .select_from(table)
                         .where(
-                            (
-                                table.command_code.is_not(None)
-                                if enabled()
-                                else table.role == "ECS_COMMAND"
-                            )
-                            if table is command_table
-                            else True
+                            (table.command_code.is_not(None)) if table is command_table else True
                         )
                     )
                     == 0
@@ -487,11 +381,7 @@ async def test_new_commands_require_protocol_retry_window(ecs, monkeypatch, seco
         else:
             await create(ecs, session)
             command = await session.scalar(
-                select(command_table).where(
-                    command_table.command_code.is_not(None)
-                    if enabled()
-                    else command_table.role == "ECS_COMMAND"
-                )
+                select(command_table).where(command_table.command_code.is_not(None))
             )
             message = await session.scalar(select(ReliableMessage))
             assert command.route["retry_window"] == 300
@@ -504,21 +394,14 @@ async def test_new_commands_require_protocol_retry_window(ecs, monkeypatch, seco
 async def test_existing_calls_preserve_frozen_retry_window(ecs, monkeypatch, seconds, policy):
     from datetime import timedelta
 
-    from app.integrations.runtime_authority import enabled
     from app.models import EcsCommand
-    from app.models.integration_history import IntegrationExchange
 
-    command_table = EcsCommand if enabled() else IntegrationExchange
+    command_table = EcsCommand
 
     async with ecs.factory.begin() as session:
         original = await create(ecs, session)
         row = await session.scalar(
-            select(command_table).where(
-                command_table.command_code == original.command_code
-                if enabled()
-                else (command_table.role == "ECS_COMMAND")
-                & (command_table.command_code == original.command_code)
-            )
+            select(command_table).where(command_table.command_code == original.command_code)
         )
         # Persisted pre-upgrade fixture, not a new command through an obsolete policy.
         row.route = {**row.route, "retry_window": seconds}
@@ -528,11 +411,7 @@ async def test_existing_calls_preserve_frozen_retry_window(ecs, monkeypatch, sec
         frozen = (
             dict(row.route),
             row.expires_at,
-            (
-                row.request_wire
-                if enabled()
-                else await read_history_body(session, row.request_record_id)
-            ),
+            (row.request_wire),
         )
 
     async def unavailable(*args):
@@ -555,21 +434,12 @@ async def test_existing_calls_preserve_frozen_retry_window(ecs, monkeypatch, sec
         with pytest.raises(ValueError, match="different input"):
             await create(ecs, session, qty=2)
         row = await session.scalar(
-            select(command_table).where(
-                command_table.command_code == original.command_code
-                if enabled()
-                else (command_table.role == "ECS_COMMAND")
-                & (command_table.command_code == original.command_code)
-            )
+            select(command_table).where(command_table.command_code == original.command_code)
         )
         assert (
             row.route,
             row.expires_at,
-            (
-                row.request_wire
-                if enabled()
-                else await read_history_body(session, row.request_record_id)
-            ),
+            (row.request_wire),
         ) == frozen
         assert (await session.scalar(select(ReliableMessage))).expires_at == frozen[1]
         assert ecs.routes.calls == calls
@@ -579,9 +449,7 @@ async def test_command_reader_keeps_unflushed_local_changes_and_reads_committed_
     ecs, monkeypatch
 ):
     from app.integrations.ecs_command.results import get_command
-    from app.integrations.runtime_authority import enabled
     from app.models import EcsCommand
-    from app.models.integration_history import IntegrationExchange
     from tests.helpers import EcsMove
 
     async with ecs.factory.begin() as session:
@@ -594,14 +462,9 @@ async def test_command_reader_keeps_unflushed_local_changes_and_reads_committed_
             command=EcsMove(qty=1),
         )
     async with ecs.factory() as session:
-        command_table = EcsCommand if enabled() else IntegrationExchange
+        command_table = EcsCommand
         root = await session.scalar(
-            select(command_table).where(
-                command_table.command_code == command.command_code
-                if enabled()
-                else (command_table.role == "ECS_COMMAND")
-                & (command_table.command_code == command.command_code)
-            )
+            select(command_table).where(command_table.command_code == command.command_code)
         )
         root.status = "SUCCEEDED"
 

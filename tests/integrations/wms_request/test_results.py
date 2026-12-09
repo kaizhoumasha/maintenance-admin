@@ -1,7 +1,6 @@
 import json
 from dataclasses import FrozenInstanceError, replace
 from datetime import UTC, datetime, timedelta
-from hashlib import sha256
 
 import pytest
 from sqlalchemy import MetaData, delete, select, update
@@ -15,7 +14,6 @@ from app.integrations import history
 from app.integrations.wms_request import WmsRequests
 from app.integrations.wms_request.operation import lookup
 from app.models import ReliableDeliveryAttempt, ReliableMessage
-from app.models.integration_history import IntegrationRecord
 from app.reliable import ScopeRef, VerdictKind
 from app.reliable.lifecycle import evidence_transaction
 from app.reliable.store import AttemptOutcome, MessageStore
@@ -470,18 +468,6 @@ async def test_cancelled_scope_can_read_only_its_original_attempt_reply(
                 assert observed.response_state == "NONE"
                 assert observed.late_response_record_id == str(original.response_record_id)
             return
-        if False:
-            async with sessions.begin() as session:
-                refused = await session.get(
-                    ReliableDeliveryAttempt, (ref.message_id, refused_claim.lease_id)
-                )
-                decline_id = refused.response_record_id
-                record = await session.get(IntegrationRecord, decline_id)
-                assert (
-                    record.protocol_verdict == "NOT_RECEIVED" and record.raw_body == declined.body
-                )
-                # Older writers kept the verdict only in the HTTP response record.
-                refused.response_verdict = None
     raw = json.dumps(
         dict(operation_id=oid, code="DECIDED", timestamp=10, data={"ok": True})
     ).encode()
@@ -510,28 +496,6 @@ async def test_cancelled_scope_can_read_only_its_original_attempt_reply(
         assert observed.late_response_record_id and observed.response_received_at_ms == unix_ms(
             clock()
         )
-    if False:
-        foreign_body = declined.body.replace(oid.encode(), str(uuid7()).encode())
-        async with sessions() as session:
-            for invalid in (
-                {"attempt_id": claim.lease_id},
-                {"raw_body": foreign_body},
-                {"raw_body": foreign_body, "body_sha256": sha256(foreign_body).hexdigest()},
-            ):
-                savepoint = await session.begin_nested()
-                await session.execute(
-                    update(IntegrationRecord)
-                    .where(IntegrationRecord.id == decline_id)
-                    .values(**invalid)
-                )
-                uncertain = await wms.get_result(
-                    session, **identity, stopped_reason="TASK_CANCELLED"
-                )
-                assert (
-                    uncertain.awaiting_stopped_response
-                    and uncertain.late_response_record_id is None
-                )
-                await savepoint.rollback()
     async with sessions.begin() as session:
         attempt = await session.get(ReliableDeliveryAttempt, attempt_key)
         attempt.protocol = "wms-facts"

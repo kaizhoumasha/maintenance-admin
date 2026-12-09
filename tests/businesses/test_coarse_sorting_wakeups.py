@@ -5,6 +5,8 @@ import asyncio
 import pytest
 from sqlalchemy import func, select
 
+from app.models import CallbackReceipt
+
 
 def instrument(flow, monkeypatch):
     from app import business_wakeups as notifications
@@ -86,7 +88,6 @@ async def test_committed_inputs_advance_without_waiting_for_beat(coarse_forward,
 
 
 async def test_scan_rollback_does_not_wake_or_leave_a_receipt(coarse_forward, monkeypatch):
-    from app.models.integration_history import IntegrationExchange
 
     flow = instrument(coarse_forward, monkeypatch)
 
@@ -101,10 +102,9 @@ async def test_scan_rollback_does_not_wake_or_leave_a_receipt(coarse_forward, mo
         assert (
             await reader.scalar(
                 select(func.count())
-                .select_from(IntegrationExchange)
+                .select_from(CallbackReceipt)
                 .where(
-                    IntegrationExchange.role == "RECEIPT",
-                    IntegrationExchange.device_code.in_(flow.codes),
+                    CallbackReceipt.device_code.in_(flow.codes),
                 )
             )
             == 0
