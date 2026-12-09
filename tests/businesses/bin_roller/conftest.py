@@ -537,7 +537,7 @@ async def roller_scans(roller_store, monkeypatch):
         Column("decision", String, nullable=False),
         Column("release_requested", Boolean, nullable=False),
     )
-    models = (IntegrationExchange, ReliableMessage, TransportTask, WorkLine)
+    models = (ReliableMessage, TransportTask, WorkLine)
     for model in models:
         model.__table__.to_metadata(metadata)
     copy_history_tables(metadata)
@@ -723,17 +723,9 @@ async def roller_scans(roller_store, monkeypatch):
         return [await message_history_view(session, row) for row in rows]
 
     async def command(session, command_code):
-        from app.integrations.runtime_authority import enabled
         from app.models import EcsCommand
 
-        if enabled():
-            return await session.get(EcsCommand, command_code)
-        return await session.scalar(
-            select(IntegrationExchange).where(
-                IntegrationExchange.role == "ECS_COMMAND",
-                IntegrationExchange.command_code == command_code,
-            )
-        )
+        return await session.get(EcsCommand, command_code)
 
     async def result(code, point, *, status="SUCCESS", finish_time=100):
         message_store = MessageStore(
@@ -855,7 +847,6 @@ async def roller_transport(roller_store):
         TransportService,
     )
     from app.models import ReliableMessage, TransportTask
-    from app.models.integration_history import IntegrationExchange
     from app.reliable import Outbox
     from app.reliable.config import TargetConfig
 
@@ -865,7 +856,6 @@ async def roller_transport(roller_store):
     for table in [
         ReliableMessage.__table__,
         TransportTask.__table__,
-        IntegrationExchange.__table__,
     ]:
         table.to_metadata(metadata)
     copy_history_tables(metadata)
