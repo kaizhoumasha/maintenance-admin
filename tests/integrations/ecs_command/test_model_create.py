@@ -21,8 +21,7 @@ from app.integrations.ecs_command import (
 from app.integrations.ecs_command.contracts import ErrorDetail
 from app.integrations.ecs_command.dev import DevEcsRoutes, LocalEcsRoutes, configure_local_ecs
 from app.integrations.ecs_command.result import receive_ecs_result
-from app.models import ReliableMessage
-from app.models.integration_history import IntegrationExchange
+from app.models import EcsCommand, ReliableMessage
 from tests.helpers import ecs_binding, read_history_body
 
 
@@ -99,19 +98,8 @@ def arguments(ecs, **changes):
 
 async def assert_empty(ecs, session):
     assert await ecs.service.get_by_call(session, owner=ecs.owner, call_key="model-call") is None
-    for model in (IntegrationExchange, ReliableMessage):
-        assert (
-            await session.scalar(
-                select(func.count())
-                .select_from(model)
-                .where(
-                    IntegrationExchange.role == "ECS_COMMAND"
-                    if model is IntegrationExchange
-                    else True
-                )
-            )
-            == 0
-        )
+    for model in (EcsCommand, ReliableMessage):
+        assert await session.scalar(select(func.count()).select_from(model)) == 0
 
 
 async def test_model_calls_preserve_original_bytes_and_deadline(ecs, declared):
@@ -122,7 +110,7 @@ async def test_model_calls_preserve_original_bytes_and_deadline(ecs, declared):
         from app.integrations.runtime_authority import enabled
         from app.models import EcsCommand
 
-        command_table = EcsCommand if enabled() else IntegrationExchange
+        command_table = EcsCommand
         first = await ecs.service.create(session, **model)
         row = await session.scalar(
             select(command_table).where(
@@ -226,7 +214,7 @@ async def test_model_creation_preserves_actual_values_with_reciprocal_aliases(ec
         from app.integrations.runtime_authority import enabled
         from app.models import EcsCommand
 
-        command_table = EcsCommand if enabled() else IntegrationExchange
+        command_table = EcsCommand
         first = await ecs.service.create(session, **model)
         row = await session.scalar(
             select(command_table).where(
@@ -431,7 +419,7 @@ async def test_local_model_and_debug_commands_use_one_sender(ecs, declared):
         from app.integrations.runtime_authority import enabled
         from app.models import EcsCommand
 
-        command_table = EcsCommand if enabled() else IntegrationExchange
+        command_table = EcsCommand
         formal = await service.create(session, **arguments(ecs))
 
         async def authorized():
@@ -513,7 +501,7 @@ async def test_restart_keeps_original_result_contract_after_current_route_change
     from app.models import EcsCommand
     from app.reliable.store import MessageStore
 
-    command_table = EcsCommand if enabled() else IntegrationExchange
+    command_table = EcsCommand
 
     async with ecs.factory.begin() as session:
         original = await ecs.service.create(session, **arguments(ecs))
@@ -729,7 +717,7 @@ async def test_model_creation_preserves_declared_json_output(ecs, declared, kind
         from app.integrations.runtime_authority import enabled
         from app.models import EcsCommand
 
-        command_table = EcsCommand if enabled() else IntegrationExchange
+        command_table = EcsCommand
         first = await ecs.service.create(session, **arguments(ecs, command=payload))
         row = await session.scalar(
             select(command_table).where(
@@ -790,7 +778,7 @@ async def test_new_authorization_is_enforced_but_original_replay_keeps_identity(
     from app.integrations.runtime_authority import enabled
     from app.models import EcsCommand
 
-    command_table = EcsCommand if enabled() else IntegrationExchange
+    command_table = EcsCommand
 
     calls = []
     permitted = True
