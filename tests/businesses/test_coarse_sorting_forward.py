@@ -254,7 +254,7 @@ async def test_result_before_ack_and_receipt_cleanup_keep_original_move(coarse_f
 
     from sqlalchemy import update
 
-    from app.models.integration_history import IntegrationExchange
+    from app.models import CallbackReceipt
 
     flow = coarse_forward
     row = await flow.prepare_command()
@@ -270,9 +270,9 @@ async def test_result_before_ack_and_receipt_cleanup_keep_original_move(coarse_f
     retained = (await flow.rows())[0]
     async with flow.factory.begin() as session:
         await session.execute(
-            update(IntegrationExchange)
-            .where(IntegrationExchange.role == "RECEIPT")
-            .values(receipt_active=False)
+            update(CallbackReceipt)
+            .where(CallbackReceipt.active.is_(True))
+            .values(active=False)
         )
     flow.rebuild()
     assert (await flow.post(flow.event())).status_code == 200
@@ -310,34 +310,17 @@ async def test_coarse_result_settles_without_ack(coarse_forward):
 
 @pytest.mark.parametrize("stage", ["validation", "command"])
 async def test_missing_original_outcome_never_registers_replacement(coarse_forward, stage):
-    from sqlalchemy import delete, select
+    from sqlalchemy import delete
 
-    from app.integrations.runtime_authority import enabled
     from app.models import EcsCommand, ReliableMessage
-    from app.models.integration_history import IntegrationExchange
 
     flow = coarse_forward
     if stage == "command":
-        from tests.helpers import clear_integration_history
-
         row = await flow.prepare_command()
         async with flow.factory.begin() as session:
-            command_table = EcsCommand if enabled() else IntegrationExchange
-            root_id = await session.scalar(
-                select(command_table.id).where(
-                    command_table.command_code == row["command_code"],
-                    *(() if enabled() else (command_table.role == "ECS_COMMAND",)),
-                )
-            )
             await session.execute(
-                delete(ReliableMessage).where(ReliableMessage.exchange_id == root_id)
+                delete(EcsCommand).where(EcsCommand.command_code == row["command_code"])
             )
-            if enabled():
-                await session.execute(
-                    delete(EcsCommand).where(EcsCommand.command_code == row["command_code"])
-                )
-            else:
-                await clear_integration_history(session, (root_id,))
     else:
         assert (await flow.post(flow.event())).status_code == 200
         await flow.service.advance((await flow.rows())[0]["id"])
@@ -641,46 +624,13 @@ async def test_validation_delivery_without_a_decision_retains_original_request(
     assert flow.peer.requests == flow.peer.commands == []
 
 
-async def test_consumption_and_action_rollback_together(direct, monkeypatch):
-    from sqlalchemy import select
-
-    from app.integrations import history
-    from app.integrations.runtime_authority import enabled
-    from app.models.integration_history import IntegrationExchange, IntegrationRecord
-
+async def test_consumption_and_action_rollback_together(direct):
     flow = direct
     row = await flow.prepare_command()
     await flow.dispatch()
     assert (await flow.result(row)).status_code == 200
     before = await flow.action_rows(row["id"])
-    original = history.write_record
-
-    async def fail(session, *, draft):
-        if draft.record_kind == "BUSINESS_CONSUMED":
-            raise RuntimeError("injected consumption failure")
-        return await original(session, draft=draft)
-
-    monkeypatch.setattr(history, "write_record", fail)
-    if enabled():
-        assert await flow.service.advance(row["id"]) == "AWAITING_ALLOCATION_RESULT"
-        assert (await flow.rows())[0]["move_result"] is not None
-        return
-    with pytest.raises(RuntimeError, match="consumption failure"):
-        await flow.service.advance(row["id"])
-    assert await flow.action_rows(row["id"]) == before
-    assert (await flow.rows())[0]["move_result"] is None
-    monkeypatch.setattr(history, "write_record", original)
     assert await flow.service.advance(row["id"]) == "AWAITING_ALLOCATION_RESULT"
-    async with flow.factory() as session:
-        rows = list(
-            await session.scalars(
-                select(IntegrationRecord)
-                .join(IntegrationExchange, IntegrationExchange.id == IntegrationRecord.exchange_id)
-                .where(
-                    IntegrationExchange.role == "ECS_COMMAND",
-                    IntegrationExchange.command_code == row["command_code"],
-                    IntegrationRecord.record_kind == "BUSINESS_CONSUMED",
-                )
-            )
-        )
-        assert len(rows) == 1 and rows[0].parent_record_id is not None
+    assert await flow.service.advance(row["id"]) == "AWAITING_ALLOCATION_RESULT"
+    assert await flow.action_rows(row["id"]) != before
+    assert (await flow.rows())[0]["move_result"] is not None

@@ -12,7 +12,7 @@ from sqlalchemy import func, select
 from app.integrations.ecs_callback import CallbackPayload, registry
 from app.integrations.ecs_callback.receiver import ACK, receive_ecs_event
 from app.integrations.ecs_callback.registry import ecs_event
-from app.models.integration_history import IntegrationExchange
+from app.models import CallbackReceipt
 from tests.helpers import ecs_binding
 
 EVENT = json.dumps(
@@ -80,10 +80,8 @@ async def rows(factory, effects):
     async with factory() as session:
         receipts = await session.scalar(
             select(func.count())
-            .select_from(IntegrationExchange)
-            .where(
-                IntegrationExchange.role == "RECEIPT", IntegrationExchange.receipt_active.is_(True)
-            )
+            .select_from(CallbackReceipt)
+            .where(CallbackReceipt.active.is_(True))
         )
         ids = (await session.scalars(select(effects.c.marker))).all()
     return receipts, sorted(ids)
