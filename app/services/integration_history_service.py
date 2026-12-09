@@ -2,15 +2,13 @@
 
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
-from hashlib import sha256
 from uuid import NAMESPACE_URL, uuid5
 
-from sqlalchemy import case, func, or_, select, tuple_
+from sqlalchemy import func, or_, select, tuple_
 
 from app.core.errors import AppError, ErrorCode
 from app.integrations.ecs_callback import EventApplicationRef
 from app.integrations.history import read_bodies
-from app.integrations.runtime_authority import enabled
 from app.models import (
     CallbackReceipt,
     EcsCommand,
@@ -19,11 +17,8 @@ from app.models import (
     RuntimeRetentionHold,
     TransportTask,
 )
-from app.models.integration_history import IntegrationExchange as Exchange
 from app.models.integration_history import IntegrationRecord as Record
-from app.models.integration_history import IntegrationReference as Reference
 from app.schemas.query import parse_filter
-from app.services.filtering import FieldSpec, apply_filter
 
 EXCHANGE_FIELDS = (
     "id",
@@ -150,10 +145,6 @@ async def _page(session, statement, *, params, at, identity, exact):
         since if default_window or explicit else None,
         until if default_window or explicit else None,
     )
-
-
-def _exchange_statement():
-    return select(*(getattr(Exchange, name) for name in EXCHANGE_FIELDS))
 
 
 def _runtime_row(*, identity, role, protocol, operation, operation_id, created_at, **values):
@@ -777,91 +768,9 @@ async def list_exchanges(session, params):
     if params.initiator is not None:
         raise _invalid()
     runtime_rows = await _runtime_reference_rows(session, params)
-    if runtime_rows is not None:
-        runtime_rows, total, from_at, until_at = await _runtime_page(session, params, runtime_rows)
-        return {
-            "items": await _summaries(session, runtime_rows),
-            "total": total,
-            "start": params.start,
-            "end": params.end,
-            "from_at": from_at,
-            "until_at": until_at,
-        }
-    statement = _exchange_statement()
-    for name in (
-        "peer_system",
-        "direction",
-        "operation",
-        "device_code",
-        "owner_domain",
-        "identity_kind",
-        "identity_value",
-    ):
-        value = getattr(params, name)
-        if value is not None:
-            statement = statement.where(getattr(Exchange, name) == value)
-    reference = (params.reference_kind, params.reference_namespace, params.reference_value)
-    if any(v is not None for v in reference):
-        if any(v is None for v in reference):
-            raise _invalid()
-        matched = (
-            select(Reference.exchange_id)
-            .where(
-                Reference.reference_kind == reference[0],
-                Reference.namespace == reference[1],
-                Reference.value_digest == sha256(reference[2].encode()).hexdigest(),
-                Reference.reference_value == reference[2],
-            )
-            .cte("matching_references")
-        )
-        original = select(matched.c.exchange_id)
-        edge = Reference.__table__.alias("history_edge")
-        neighbors = (
-            select(edge.c.exchange_id)
-            .where(edge.c.reference_kind == "EXCHANGE", edge.c.related_exchange_id.in_(original))
-            .union(
-                select(edge.c.related_exchange_id).where(
-                    edge.c.reference_kind == "EXCHANGE", edge.c.exchange_id.in_(original)
-                )
-            )
-        )
-        statement = statement.where(or_(Exchange.id.in_(original), Exchange.id.in_(neighbors)))
-    fields = {
-        name: FieldSpec(getattr(Exchange, name), str, ("eq", "in"))
-        for name in (
-            "peer_system",
-            "protocol",
-            "direction",
-            "operation",
-            "device_code",
-            "owner_domain",
-            "role",
-            "coverage",
-        )
-    }
-    statement = apply_filter(statement, parse_filter(params.filter), fields)
-    rows, total, from_at, until_at = await _page(
-        session,
-        statement,
-        params=params,
-        at=Exchange.created_at,
-        identity=Exchange.id,
-        exact=params.identity_value is not None
-        or (
-            params.reference_value is not None
-            and params.reference_kind
-            in {
-                "RELIABLE_MESSAGE",
-                "TRANSPORT_TASK",
-                "BUSINESS_TASK",
-                "BUSINESS_PREPARATION",
-                "BUSINESS_ACTION",
-                "EXCHANGE",
-            }
-        ),
-    )
+    runtime_rows, total, from_at, until_at = await _runtime_page(session, params, runtime_rows)
     return {
-        "items": await _summaries(session, rows),
+        "items": await _summaries(session, runtime_rows),
         "total": total,
         "start": params.start,
         "end": params.end,
@@ -871,124 +780,75 @@ async def list_exchanges(session, params):
 
 
 async def get_exchange(session, exchange_id):
-    if enabled():
-        row = await _runtime_row_by_id(session, exchange_id)
-        if row is not None:
-            (result,) = await _summaries(session, (row,))
-            subject_ids = {str(exchange_id)}
-            if row["role"] == "RECEIPT":
-                receipt_id = await session.scalar(
-                    select(CallbackReceipt.receipt_id).where(CallbackReceipt.id == exchange_id)
-                )
-                if receipt_id is not None:
-                    subject_ids.add(str(receipt_id))
-            elif row["role"] == "ECS_COMMAND":
-                subject_ids.add(str(row["operation_id"]))
-            else:
-                message_id = await session.scalar(
-                    select(ReliableMessage.id).where(ReliableMessage.exchange_id == exchange_id)
-                )
-                if message_id is not None:
-                    subject_ids.add(str(message_id))
-                task_id = await session.scalar(
-                    select(TransportTask.transport_task_id).where(
-                        TransportTask.submission_exchange_id == exchange_id
-                    )
-                )
-                if task_id is not None:
-                    subject_ids.add(task_id)
-            subject_kinds = {
-                "RECEIPT"
-                if row["role"] == "RECEIPT"
-                else "ECS_COMMAND"
-                if row["role"] == "ECS_COMMAND"
-                else "WMS_MESSAGE"
-            }
-            if row["protocol"] == "wms-transport":
-                subject_kinds = {"TRANSPORT_TASK"}
-            holds = list(
-                await session.scalars(
-                    select(RuntimeRetentionHold).where(
-                        RuntimeRetentionHold.subject_kind.in_(subject_kinds),
-                        RuntimeRetentionHold.subject_id.in_(subject_ids),
-                    )
+    row = await _runtime_row_by_id(session, exchange_id)
+    if row is not None:
+        (result,) = await _summaries(session, (row,))
+        subject_ids = {str(exchange_id)}
+        if row["role"] == "RECEIPT":
+            receipt_id = await session.scalar(
+                select(CallbackReceipt.receipt_id).where(CallbackReceipt.id == exchange_id)
+            )
+            if receipt_id is not None:
+                subject_ids.add(str(receipt_id))
+        elif row["role"] == "ECS_COMMAND":
+            subject_ids.add(str(row["operation_id"]))
+        else:
+            message_id = await session.scalar(
+                select(ReliableMessage.id).where(ReliableMessage.exchange_id == exchange_id)
+            )
+            if message_id is not None:
+                subject_ids.add(str(message_id))
+            task_id = await session.scalar(
+                select(TransportTask.transport_task_id).where(
+                    TransportTask.submission_exchange_id == exchange_id
                 )
             )
-            references = [
-                {
-                    "reference_kind": hold.owner_kind,
-                    "namespace": hold.owner_domain,
-                    "reference_value": hold.owner_id,
-                    "relation_role": "OWNER",
-                    "source_record_id": None,
-                    "related_exchange_id": None,
-                }
-                for hold in holds[:100]
-            ]
-            result.update(
-                command_code=row["command_code"],
-                receipt_id=row["receipt_id"],
-                receipt_active=row["receipt_active"],
-                request_record_id=row["request_record_id"],
-                ack_record_id=row["ack_record_id"],
-                current_response_record_id=row["current_response_record_id"],
-                references=references,
-                references_truncated=len(holds) > 100,
-            )
-            return result
-    with session.no_autoflush:
-        row = (
-            (await session.execute(_exchange_statement().where(Exchange.id == exchange_id)))
-            .mappings()
-            .one_or_none()
-        )
-    if row is None:
-        raise AppError(ErrorCode.NOT_FOUND, "交互记录不存在")
-    (result,) = await _summaries(session, (row,))
-    result.update(
-        {
-            key: row[key]
-            for key in (
-                "command_code",
-                "receipt_id",
-                "receipt_active",
-                "request_record_id",
-                "ack_record_id",
-                "current_response_record_id",
-            )
+            if task_id is not None:
+                subject_ids.add(task_id)
+        subject_kinds = {
+            "RECEIPT"
+            if row["role"] == "RECEIPT"
+            else "ECS_COMMAND"
+            if row["role"] == "ECS_COMMAND"
+            else "WMS_MESSAGE"
         }
-    )
-    with session.no_autoflush:
-        refs = list(
-            (
-                await session.execute(
-                    select(
-                        Reference.exchange_id,
-                        Reference.reference_kind,
-                        Reference.namespace,
-                        Reference.reference_value,
-                        Reference.relation_role,
-                        Reference.source_record_id,
-                        Reference.related_exchange_id,
-                    )
-                    .where(
-                        or_(
-                            Reference.exchange_id == exchange_id,
-                            Reference.related_exchange_id == exchange_id,
-                        )
-                    )
-                    .order_by(Reference.created_at, Reference.id)
-                    .limit(101)
+        if row["protocol"] == "wms-transport":
+            subject_kinds = {"TRANSPORT_TASK"}
+        holds = list(
+            await session.scalars(
+                select(RuntimeRetentionHold).where(
+                    RuntimeRetentionHold.subject_kind.in_(subject_kinds),
+                    RuntimeRetentionHold.subject_id.in_(subject_ids),
                 )
-            ).mappings()
+            )
         )
-    result["references"] = [dict(ref) for ref in refs[:100]]
-    result["references_truncated"] = len(refs) > 100
-    return result
+        references = [
+            {
+                "reference_kind": hold.owner_kind,
+                "namespace": hold.owner_domain,
+                "reference_value": hold.owner_id,
+                "relation_role": "OWNER",
+                "source_record_id": None,
+                "related_exchange_id": None,
+            }
+            for hold in holds[:100]
+        ]
+        result.update(
+            command_code=row["command_code"],
+            receipt_id=row["receipt_id"],
+            receipt_active=row["receipt_active"],
+            request_record_id=row["request_record_id"],
+            ack_record_id=row["ack_record_id"],
+            current_response_record_id=row["current_response_record_id"],
+            references=references,
+            references_truncated=len(holds) > 100,
+        )
+        return result
+    raise AppError(ErrorCode.NOT_FOUND, "交互记录不存在")
 
 
 async def list_records(session, exchange_id, params):
-    runtime_row = await _runtime_row_by_id(session, exchange_id) if enabled() else None
+    runtime_row = await _runtime_row_by_id(session, exchange_id)
     if runtime_row is not None:
         records = []
         message = await session.scalar(
@@ -1251,62 +1111,7 @@ async def list_records(session, exchange_id, params):
             "from_at": params.from_at,
             "until_at": params.until_at,
         }
-    with session.no_autoflush:
-        if await session.scalar(select(Exchange.id).where(Exchange.id == exchange_id)) is None:
-            raise AppError(ErrorCode.NOT_FOUND, "交互记录不存在")
-    body = Record.__table__.alias("canonical_body")
-    statement = (
-        select(
-            *(getattr(Record, name) for name in RECORD_FIELDS),
-            Record.details.label("metadata"),
-            *(
-                case(
-                    (Record.body_record_id.is_not(None), body.c[name]), else_=getattr(Record, name)
-                ).label(name)
-                for name in ("body_state", "body_sha256", "stored_bytes")
-            ),
-        )
-        .outerjoin(body, body.c.id == Record.body_record_id)
-        .where(Record.exchange_id == exchange_id)
-    )
-    if params.record_kind:
-        statement = statement.where(Record.record_kind == params.record_kind)
-    if params.evidence_class:
-        statement = statement.where(Record.evidence_class == params.evidence_class)
-    fields = {
-        name: FieldSpec(getattr(Record, name), str, ("eq", "in"))
-        for name in ("record_kind", "evidence_class", "direction", "capture_origin")
-    }
-    statement = apply_filter(statement, parse_filter(params.filter), fields)
-    rows, total, from_at, until_at = await _page(
-        session,
-        statement,
-        params=params,
-        at=Record.recorded_at,
-        identity=Record.id,
-        exact=True,
-    )
-    items = []
-    for row in rows:
-        item = dict(row)
-        for name in ("occurred_at", "recorded_at"):
-            if item[name] is not None:
-                item[name] = _utc(item[name])
-        item["body_state"] = item["body_state"] or "UNAVAILABLE"
-        item["metadata"] = {
-            key: value for key, value in (item["metadata"] or {}).items() if key in SAFE_METADATA
-        } or None
-        if item["record_kind"] == "RESPONSE_PREPARED":
-            item["metadata"] = {"response_scope": "PROTOCOL_PREPARED", **(item["metadata"] or {})}
-        items.append(item)
-    return {
-        "items": items,
-        "total": total,
-        "start": params.start,
-        "end": params.end,
-        "from_at": from_at,
-        "until_at": until_at,
-    }
+    raise AppError(ErrorCode.NOT_FOUND, "交互记录不存在")
 
 
 async def get_body(session, record_id):
