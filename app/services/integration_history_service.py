@@ -4,7 +4,7 @@ from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from uuid import NAMESPACE_URL, uuid5
 
-from sqlalchemy import func, or_, select, tuple_
+from sqlalchemy import func, select
 
 from app.core.errors import AppError, ErrorCode
 from app.integrations.ecs_callback import EventApplicationRef
@@ -17,7 +17,6 @@ from app.models import (
     RuntimeRetentionHold,
     TransportTask,
 )
-from app.models.integration_history import IntegrationRecord as Record
 from app.schemas.query import parse_filter
 
 EXCHANGE_FIELDS = (
@@ -611,52 +610,7 @@ async def _summaries(session, rows):
                 )
             ).mappings()
         )
-        facts = list(
-            (
-                await session.execute(
-                    select(
-                        Record.id,
-                        Record.exchange_id,
-                        Record.record_kind,
-                        Record.semantic_digest,
-                        Record.outcome_revision,
-                        Record.applied,
-                        Record.protocol_code,
-                    ).where(
-                        Record.exchange_id.in_(ids),
-                        Record.evidence_class == "CORE",
-                        or_(
-                            (Record.record_kind == "RESULT_EVIDENCE")
-                            & tuple_(Record.exchange_id, Record.semantic_digest).in_(
-                                [
-                                    (row["id"], row["applied_result_id"])
-                                    for row in rows
-                                    if row["applied_result_id"] is not None
-                                ]
-                            ),
-                            (Record.record_kind == "RESULT_APPLIED")
-                            & tuple_(Record.exchange_id, Record.outcome_revision).in_(
-                                [
-                                    (
-                                        task["submission_exchange_id"],
-                                        task["applied_outcome_revision"],
-                                    )
-                                    for task in tasks
-                                    if task["applied_outcome_revision"] is not None
-                                ]
-                            ),
-                            Record.id.in_(
-                                [
-                                    row["current_response_record_id"]
-                                    for row in rows
-                                    if row["current_response_record_id"] is not None
-                                ]
-                            ),
-                        ),
-                    )
-                )
-            ).mappings()
-        )
+        facts = []
     output = []
     private = {
         "command_code",

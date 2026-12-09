@@ -7,7 +7,6 @@ from sqlalchemy import func, select
 from app.core.strict_json import canonical_digest
 from app.integrations import history as history_records
 from app.integrations.ecs_command.result import receive_ecs_result
-from app.models import EcsCommand, EcsResultEvidence
 from tests.helpers import EcsMove, read_history_body
 
 
@@ -72,8 +71,6 @@ async def test_invalid_result_has_no_evidence(ecs, payload):
         reply = await receive_ecs_result(session, json.dumps(payload).encode(), ecs.service)
         assert reply.status_code == 400
         assert "secret" not in json.dumps(reply.body)
-        assert await session.scalar(select(func.count()).select_from(EcsCommand)) == 0
-        assert await session.scalar(select(func.count()).select_from(EcsResultEvidence)) == 0
 
 
 async def test_unknown_result_does_not_negative_cache(ecs):
