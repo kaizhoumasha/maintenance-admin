@@ -480,8 +480,7 @@ async def roller_scans(roller_store, monkeypatch):
     from app.integrations.ecs_command.service import CommandOwner, EcsCommands
     from app.integrations.wms_callback import registry as callbacks
     from app.integrations.wms_request import operation as requests
-    from app.models import ReliableMessage, TransportTask, WorkLine
-    from app.models.integration_history import IntegrationExchange
+    from app.models import CallbackReceipt, ReliableMessage, TransportTask, WorkLine
     from app.reliable import Outbox
     from app.reliable.config import TargetConfig
     from app.reliable.store import MessageStore
@@ -776,22 +775,13 @@ async def roller_scans(roller_store, monkeypatch):
         yield flow
     finally:
         async with store.factory.begin() as session:
-            from sqlalchemy import or_
-
-            from tests.helpers import clear_integration_history
-
-            roots = list(
-                await session.scalars(
-                    select(IntegrationExchange.id).where(
-                        or_(
-                            IntegrationExchange.target == prefix,
-                            IntegrationExchange.device_code.in_(devices.values()),
-                        )
-                    )
+            await session.execute(delete(ReliableMessage).where(ReliableMessage.target == prefix))
+            await session.execute(
+                delete(CallbackReceipt).where(
+                    CallbackReceipt.active.is_(True),
+                    CallbackReceipt.device_code.in_(devices.values()),
                 )
             )
-            await session.execute(delete(ReliableMessage).where(ReliableMessage.target == prefix))
-            await clear_integration_history(session, roots)
         async with engine.begin() as connection:
             if engine.dialect.name == "sqlite":
                 await connection.run_sync(metadata.drop_all)

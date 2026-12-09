@@ -2764,6 +2764,8 @@ async def message_history_view(session, message):
 async def set_message_bodies(session, message, **values):
     from hashlib import sha256
 
+    from app.core.identifiers import uuid7
+
     for name, raw in values.items():
         field = {
             "request_raw": "frozen_request_wire",
@@ -2771,6 +2773,10 @@ async def set_message_bodies(session, message, **values):
             "last_response_raw": "last_response_wire",
         }[name]
         setattr(message, field, raw)
+        if name == "response_raw":
+            message.terminal_response_record_id = uuid7() if raw is not None else None
+        elif name == "last_response_raw":
+            message.last_response_record_id = uuid7() if raw is not None else None
         if name == "request_raw" and raw is not None:
             message.frozen_request_sha256 = sha256(raw).hexdigest()
 

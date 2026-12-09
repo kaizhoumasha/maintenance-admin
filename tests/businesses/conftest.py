@@ -31,7 +31,6 @@ from app.integrations.wms_callback import Accepted, Conflict, Duplicate, Rejecte
 from app.integrations.wms_request import Endpoint, RequestPayload, WmsRequests, request_operation
 from app.main import app
 from app.models import Device, WorkLine
-from app.models.integration_history import IntegrationExchange
 from app.reliable.config import TargetConfig
 from app.reliable.sender import Sender
 from app.reliable.store import MessageStore
@@ -481,7 +480,6 @@ async def coarse_scan(callback_store, monkeypatch):
     async def outbound_counts():
         from sqlalchemy import func
 
-        from app.integrations.runtime_authority import enabled
         from app.models import EcsCommand
 
         async with callback_store() as session:
@@ -489,12 +487,8 @@ async def coarse_scan(callback_store, monkeypatch):
                 await session.scalar(select(func.count()).select_from(ReliableMessage)),
                 await session.scalar(
                     select(func.count())
-                    .select_from(EcsCommand if enabled() else IntegrationExchange)
-                    .where(
-                        EcsCommand.command_code.is_not(None)
-                        if enabled()
-                        else IntegrationExchange.role == "ECS_COMMAND"
-                    )
+                    .select_from(EcsCommand)
+                    .where(EcsCommand.command_code.is_not(None))
                 ),
             )
 
