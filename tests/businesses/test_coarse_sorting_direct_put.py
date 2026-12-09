@@ -13,7 +13,6 @@ from app.businesses.coarse_sorting.service import read_scan
 from app.core.identifiers import uuid7
 from app.integrations.ecs_command import CommandOwner
 from app.models import Device, WorkLine
-from app.models.integration_history import IntegrationExchange
 from app.tasks.callback_tasks import run_history_cleanup
 from app.tasks.reliable_tasks import run_cleanup
 from tests.helpers import allocated, reach_allocate, reach_move
@@ -282,7 +281,6 @@ async def test_wrong_station_preserves_original_put_for_reconciliation(direct):
 async def test_retained_target_must_match_frozen_put_before_reporting(
     direct, monkeypatch, index, proof
 ):
-    from app.integrations.runtime_authority import enabled
     from app.models import EcsCommand, ReliableMessage
 
     direct.peer.allocate = allocated(direct)
@@ -331,28 +329,18 @@ async def test_retained_target_must_match_frozen_put_before_reporting(
     assert actions[-1]["command_code"] == put["command_code"]
     assert actions[-1]["evidence_history"][-1]["data"]["result"] == outcome
 
-    from tests.helpers import clear_integration_history
-
     async with direct.factory.begin() as session:
         if proof in ("saved", "wrong-digest"):
             root_id = await session.scalar(
                 select(EcsCommand.id).where(EcsCommand.command_code == put["command_code"])
-                if enabled()
-                else select(IntegrationExchange.id).where(
-                    IntegrationExchange.role == "ECS_COMMAND",
-                    IntegrationExchange.command_code == put["command_code"],
-                )
             )
             assert root_id is not None
             await session.execute(
                 delete(ReliableMessage).where(ReliableMessage.exchange_id == root_id)
             )
-            if enabled():
-                await session.execute(
-                    delete(EcsCommand).where(EcsCommand.command_code == put["command_code"])
-                )
-            else:
-                await clear_integration_history(session, (root_id,))
+            await session.execute(
+                delete(EcsCommand).where(EcsCommand.command_code == put["command_code"])
+            )
         if proof == "wrong-digest":
             saved = actions[-1]["evidence_history"][-1]
             await session.execute(
@@ -849,7 +837,6 @@ async def test_legacy_failed_report_requires_original_active_put_proof(direct, m
 
 @pytest.mark.parametrize("scenario", ["complete", "missing_proof", "source_changed"])
 async def test_default_stop_and_retained_original_move_after_migration(direct, scenario):
-    from app.integrations.runtime_authority import enabled
     from app.models import EcsCommand, ReliableMessage
     from app.schemas.workline import WorkLineUpdate
     from app.services.asset_audit import AssetActor
@@ -858,6 +845,8 @@ async def test_default_stop_and_retained_original_move_after_migration(direct, s
     flow = direct
     flow.rebuild(enabled=False)
     async with flow.factory.begin() as session:
+        from app.models import EcsCommand
+
         line = await session.get(WorkLine, flow.line_ids[0])
         line.device_bindings = {
             key: value for key, value in line.device_bindings.items() if key != "OUTPUT_ARM"
@@ -871,23 +860,14 @@ async def test_default_stop_and_retained_original_move_after_migration(direct, s
     if engine.dialect.name == "postgresql":
         await replay_coarse_sorting_history(engine)
 
-    from tests.helpers import clear_integration_history
-
     async with flow.factory.begin() as session:
-        command_table = EcsCommand if enabled() else IntegrationExchange
         root_id = await session.scalar(
-            select(command_table.id).where(
-                command_table.command_code == row["command_code"],
-                *(() if enabled() else (command_table.role == "ECS_COMMAND",)),
-            )
+            select(EcsCommand.id).where(EcsCommand.command_code == row["command_code"])
         )
         await session.execute(delete(ReliableMessage).where(ReliableMessage.exchange_id == root_id))
-        if enabled():
-            await session.execute(
-                delete(EcsCommand).where(EcsCommand.command_code == row["command_code"])
-            )
-        else:
-            await clear_integration_history(session, (root_id,))
+        await session.execute(
+            delete(EcsCommand).where(EcsCommand.command_code == row["command_code"])
+        )
         await session.execute(
             delete(ReliableMessage).where(ReliableMessage.id == row["validation_message_id"])
         )
@@ -1166,7 +1146,7 @@ async def test_missing_historical_references_hold_when_original_already_started(
 
 
 async def test_missing_move_reference_does_not_repeat_a_physically_possible_move(direct):
-    from app.models import ReliableMessage
+    from app.models import EcsCommand, ReliableMessage
 
     flow = direct
     row = await reach_move(flow)
@@ -1187,15 +1167,9 @@ async def test_missing_move_reference_does_not_repeat_a_physically_possible_move
         await session.execute(
             delete(ReliableMessage).where(ReliableMessage.operation_id == row["command_code"])
         )
-        from tests.helpers import clear_integration_history
-
-        root_id = await session.scalar(
-            select(IntegrationExchange.id).where(
-                IntegrationExchange.role == "ECS_COMMAND",
-                IntegrationExchange.command_code == row["command_code"],
-            )
+        await session.execute(
+            delete(EcsCommand).where(EcsCommand.command_code == row["command_code"])
         )
-        await clear_integration_history(session, (root_id,))
     for _ in range(2):
         assert await flow.service.advance(row["id"]) == "MOVE_RECONCILIATION_REQUIRED"
     assert await flow.dispatch() == 0
