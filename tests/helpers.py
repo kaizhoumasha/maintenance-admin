@@ -2947,17 +2947,9 @@ def copy_history_tables(metadata):
         ReliableDeliveryAttempt,
         RuntimeRetentionHold,
     )
-    from app.models.integration_history import (
-        IntegrationExchange,
-        IntegrationRecord,
-        IntegrationReference,
-    )
     from app.models.integration_runtime import RECEIPT_SEQUENCE
 
     for model in (
-        IntegrationExchange,
-        IntegrationRecord,
-        IntegrationReference,
         ReliableDeliveryAttempt,
         CallbackReceipt,
         EcsCommand,
@@ -2971,32 +2963,14 @@ def copy_history_tables(metadata):
 
 
 async def get_receipt_by_id(session, receipt_id):
-    from sqlalchemy import select
-
     from app.integrations.callback_receipts import find_receipt
-    from app.integrations.runtime_authority import enabled
     from app.models import CallbackReceipt
-    from app.models.integration_history import IntegrationExchange
 
-    if enabled():
-        original = await session.get(CallbackReceipt, receipt_id)
-        return (
-            await find_receipt(session, original.operation, original.operation_id)
-            if original and original.active
-            else None
-        )
-
-    original = (
-        await session.execute(
-            select(IntegrationExchange.operation, IntegrationExchange.operation_id).where(
-                IntegrationExchange.role == "RECEIPT",
-                IntegrationExchange.receipt_active.is_(True),
-                IntegrationExchange.receipt_id == receipt_id,
-            )
-        )
-    ).one_or_none()
+    original = await session.get(CallbackReceipt, receipt_id)
     return (
-        await find_receipt(session, original.operation, original.operation_id) if original else None
+        await find_receipt(session, original.operation, original.operation_id)
+        if original and original.active
+        else None
     )
 
 
