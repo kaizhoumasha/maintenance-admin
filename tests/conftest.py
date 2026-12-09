@@ -792,52 +792,6 @@ def pytest_ignore_collect(collection_path, config):
 
 @pytest.hookimpl(trylast=True)
 def pytest_collection_modifyitems(config, items):
-    legacy_files = set()
-    legacy_dirs = {
-        str(path.parent.resolve())
-        for path in Path(__file__).parent.rglob("conftest.py")
-        if any(
-            name in path.read_text()
-            for name in (
-                "IntegrationExchange",
-                "IntegrationRecord",
-                "IntegrationReference",
-                "integration_exchange",
-                "integration_record",
-                "integration_reference",
-                "legacy_",
-                "app.integrations.history",
-                "history_records",
-                "clear_integration_history",
-            )
-        )
-    }
-    for item in items:
-        path = Path(str(item.fspath))
-        if "tests/migrations/" in str(path):
-            continue
-        if str(path.parent.resolve()) in legacy_dirs:
-            legacy_files.add(str(path))
-            continue
-        source = path.read_text()
-        if any(
-            name in source
-            for name in (
-                "IntegrationExchange",
-                "IntegrationRecord",
-                "IntegrationReference",
-                "integration_exchange",
-                "integration_record",
-                "integration_reference",
-                "legacy_",
-                "app.integrations.history",
-                "history_records",
-                "clear_integration_history",
-            )
-        ):
-            legacy_files.add(str(path))
-    items[:] = [item for item in items if str(item.fspath) not in legacy_files]
-
     selected = config.getoption("test_lane")
     if selected is None:
         return
