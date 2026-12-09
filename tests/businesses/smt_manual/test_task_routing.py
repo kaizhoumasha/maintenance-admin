@@ -4,8 +4,7 @@ import json
 import pytest
 from sqlalchemy import select, update
 
-from app.models import ReliableMessage, WorkLine
-from app.models.integration_history import IntegrationExchange
+from app.models import CallbackReceipt, ReliableMessage, WorkLine
 from tests.helpers import get_receipt_by_id, read_history_body
 
 
@@ -127,11 +126,11 @@ async def test_concurrent_first_issue_keeps_one_task_and_stable_conflict(
     loser_id = json.loads(originals[loser])["operation_id"]
     async with flow.factory() as session:
         receipt = await session.scalar(
-            select(IntegrationExchange)
+            select(CallbackReceipt)
             .where(
-                IntegrationExchange.role == "RECEIPT", IntegrationExchange.receipt_active.is_(True)
+                CallbackReceipt.active.is_(True)
             )
-            .where(IntegrationExchange.operation_id == loser_id)
+            .where(CallbackReceipt.operation_id == loser_id)
         )
         assert (
             receipt.status_code == 409
@@ -148,11 +147,11 @@ async def test_concurrent_first_issue_keeps_one_task_and_stable_conflict(
     assert await flow.prepare(winner_line) is None
     async with flow.factory() as session:
         receipt = await session.scalar(
-            select(IntegrationExchange)
+            select(CallbackReceipt)
             .where(
-                IntegrationExchange.role == "RECEIPT", IntegrationExchange.receipt_active.is_(True)
+                CallbackReceipt.active.is_(True)
             )
-            .where(IntegrationExchange.operation_id == loser_id)
+            .where(CallbackReceipt.operation_id == loser_id)
         )
         assert (
             receipt.created_at == created_at

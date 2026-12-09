@@ -3,8 +3,7 @@
 import pytest
 from sqlalchemy import select, update
 
-from app.models import WorkLine
-from app.models.integration_history import IntegrationExchange
+from app.models import CallbackReceipt, WorkLine
 from tests.helpers import get_receipt_by_id
 
 
@@ -64,9 +63,8 @@ async def test_invalid_scan_is_rejected_without_business_acceptance(coarse_scan,
     async with scan.factory() as session:
         assert (
             await session.scalar(
-                select(IntegrationExchange.receipt_id).where(
-                    IntegrationExchange.role == "RECEIPT",
-                    IntegrationExchange.receipt_active.is_(True),
+                select(CallbackReceipt.receipt_id).where(
+                    CallbackReceipt.active.is_(True),
                 )
             )
             is None
@@ -113,9 +111,8 @@ async def test_storage_failure_rolls_back_receipt_scan_and_pending(coarse_scan):
     async with scan.factory() as session:
         assert (
             await session.scalar(
-                select(IntegrationExchange.receipt_id).where(
-                    IntegrationExchange.role == "RECEIPT",
-                    IntegrationExchange.receipt_active.is_(True),
+                select(CallbackReceipt.receipt_id).where(
+                    CallbackReceipt.active.is_(True),
                 )
             )
             is None
@@ -206,13 +203,12 @@ async def test_scan_survives_public_receipt_cleanup_and_service_rebuild(coarse_s
             )
         else:
             await session.execute(
-                update(IntegrationExchange)
+                update(CallbackReceipt)
                 .where(
-                    IntegrationExchange.role == "RECEIPT",
-                    IntegrationExchange.receipt_active.is_(True),
+                    CallbackReceipt.active.is_(True),
                 )
-                .values(receipt_active=False)
-                .where(IntegrationExchange.receipt_id == original["receipt_id"])
+                .values(active=False)
+                .where(CallbackReceipt.receipt_id == original["receipt_id"])
             )
     retained = (await scan.rows())[0]
     scan.install()
@@ -230,9 +226,9 @@ async def test_scan_survives_public_receipt_cleanup_and_service_rebuild(coarse_s
         else:
             assert (
                 await session.scalar(
-                    select(IntegrationExchange.receipt_id).where(
-                        IntegrationExchange.role == "RECEIPT",
-                        IntegrationExchange.receipt_active.is_(True),
+                    select(CallbackReceipt.receipt_id).where(
+                        CallbackReceipt.active.is_(True),
+                        CallbackReceipt.active.is_(True),
                     )
                 )
                 is not None
@@ -261,12 +257,12 @@ async def test_old_scan_does_not_follow_reassigned_device_after_receipt_cleanup(
     original = (await scan.rows())[0]
     async with scan.factory.begin() as session:
         await session.execute(
-            update(IntegrationExchange)
+            update(CallbackReceipt)
             .where(
-                IntegrationExchange.role == "RECEIPT", IntegrationExchange.receipt_active.is_(True)
+                CallbackReceipt.active.is_(True), CallbackReceipt.active.is_(True)
             )
-            .values(receipt_active=False)
-            .where(IntegrationExchange.receipt_id == original["receipt_id"])
+            .values(active=False)
+            .where(CallbackReceipt.receipt_id == original["receipt_id"])
         )
         old = await session.get(WorkLine, scan.line_ids[0])
         new = await session.get(WorkLine, scan.line_ids[1])
@@ -326,9 +322,8 @@ async def test_unmatched_scan_acks_without_creating_business_work(coarse_scan, b
             )
         else:
             receipt = await session.scalar(
-                select(IntegrationExchange).where(
-                    IntegrationExchange.role == "RECEIPT",
-                    IntegrationExchange.receipt_active.is_(True),
+                select(CallbackReceipt).where(
+                    CallbackReceipt.active.is_(True),
                 )
             )
         assert receipt.diagnostic[0]["reason_code"] == "UNREGISTERED_EVENT_TYPE"
