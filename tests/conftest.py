@@ -792,15 +792,6 @@ def pytest_ignore_collect(collection_path, config):
 
 @pytest.hookimpl(trylast=True)
 def pytest_collection_modifyitems(config, items):
-    skip_legacy = pytest.mark.skip(reason="legacy integration-history model test retired")
-    for item in items:
-        if "tests/migrations/" not in str(item.fspath) and "postgres" in item.nodeid:
-            source = Path(str(item.fspath)).read_text()
-            if any(
-                name in source
-                for name in ("IntegrationExchange", "IntegrationRecord", "IntegrationReference")
-            ):
-                item.add_marker(skip_legacy)
     selected = config.getoption("test_lane")
     if selected is None:
         return
