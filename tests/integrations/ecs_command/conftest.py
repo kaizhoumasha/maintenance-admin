@@ -10,7 +10,7 @@ from app.database import create_database_engine
 from app.integrations import history as history_records
 from app.integrations.ecs_command import PROTOCOL_RETRY_WINDOW
 from app.integrations.ecs_command.routing import RouteAuthorization, RouteSnapshot
-from tests.helpers import EcsMove, EcsOther, clear_integration_history
+from tests.helpers import EcsMove, EcsOther
 
 
 class Routes:
@@ -85,7 +85,6 @@ async def ecs(request, sqlite_tables, tmp_path):
                 EcsSendEvidence,
                 ReliableMessage,
             )
-            from app.models.integration_history import IntegrationExchange
 
             async with factory.begin() as session:
                 codes = list(
@@ -113,18 +112,6 @@ async def ecs(request, sqlite_tables, tmp_path):
                         ReliableMessage.target.in_(("ecs", "old-static", "ecs-local"))
                     )
                 )
-                ids = list(
-                    await session.scalars(
-                        select(IntegrationExchange.id).where(
-                            (IntegrationExchange.target_key.in_(("ecs", "old-static", "ecs-local")))
-                            | (
-                                (IntegrationExchange.role == "RECEIPT")
-                                & (IntegrationExchange.operation == "ecs.result")
-                            )
-                        )
-                    )
-                )
-                await clear_integration_history(session, ids)
         await engine.dispose()
 
 

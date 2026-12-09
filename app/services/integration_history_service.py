@@ -324,24 +324,68 @@ async def _runtime_page(session, params, rows):
 
 
 async def _runtime_reference_rows(session, params):
-    if not enabled():
-        return None
     reference = (params.reference_kind, params.reference_namespace, params.reference_value)
-    if any(value is None for value in reference):
-        return None
-    holds = list(
-        await session.scalars(
-            select(RuntimeRetentionHold).where(
-                RuntimeRetentionHold.owner_kind == reference[0],
-                RuntimeRetentionHold.owner_domain == reference[1],
-                RuntimeRetentionHold.owner_id == reference[2],
+    all_rows = any(value is None for value in reference)
+    if all_rows:
+        holds = []
+    else:
+        holds = list(
+            await session.scalars(
+                select(RuntimeRetentionHold).where(
+                    RuntimeRetentionHold.owner_kind == reference[0],
+                    RuntimeRetentionHold.owner_domain == reference[1],
+                    RuntimeRetentionHold.owner_id == reference[2],
+                )
             )
         )
-    )
-    if not holds:
-        return None
     rows = {}
     source_messages = []
+    if all_rows:
+        receipts = list(
+            await session.scalars(select(CallbackReceipt).where(CallbackReceipt.active))
+        )
+        for receipt in receipts:
+            rows[receipt.id] = _runtime_row(
+                identity=receipt.id,
+                role="RECEIPT",
+                protocol=receipt.protocol,
+                operation=receipt.operation,
+                operation_id=receipt.operation_id,
+                created_at=receipt.created_at,
+                device_code=receipt.device_code,
+                owner_domain=receipt.owner_domain,
+                status_code=receipt.status_code,
+                application_ref=receipt.application_ref,
+                receipt_id=receipt.receipt_id,
+            )
+        messages = list(await session.scalars(select(ReliableMessage)))
+        for message in messages:
+            rows[message.exchange_id] = _runtime_row(
+                identity=message.exchange_id,
+                role="OUTGOING",
+                protocol=message.protocol or "wms-decisions",
+                operation=message.operation,
+                operation_id=message.operation_id,
+                created_at=message.created_at,
+                owner_domain=(message.business_key or "").removeprefix("business:") or None,
+                delivery_status=message.status,
+            )
+        tasks = list(await session.scalars(select(TransportTask)))
+        for task in tasks:
+            rows[task.submission_exchange_id] = _runtime_row(
+                identity=task.submission_exchange_id,
+                role="OUTGOING",
+                protocol="wms-transport",
+                operation="transport.task.submit@v1",
+                operation_id=task.operation_id,
+                created_at=task.created_at,
+                owner_domain=task.owner_domain,
+                device_code=task.station_id,
+                status=task.outcome_status or "UNKNOWN",
+                delivery_status="UNKNOWN",
+            )
+    elif not holds:
+        return []
     command_codes = {hold.subject_id for hold in holds if hold.subject_kind == "ECS_COMMAND"}
     for hold in holds:
         if hold.subject_kind == "RECEIPT":
