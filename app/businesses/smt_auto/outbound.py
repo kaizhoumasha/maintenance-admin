@@ -1922,4 +1922,6 @@ class Outbound:
                     return "CONTINUE"
         if any([await self._result(session, plate, "put") is None for plate in plates]):
             return "CONTINUE"
+        if task.status not in ("COMPLETED", "CANCELLED"):
+            return "CONTINUE"
         return "NONE"
