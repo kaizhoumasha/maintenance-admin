@@ -1097,7 +1097,6 @@ async def business_flow_fixture(factory, monkeypatch):
     from app.integrations.wms_request import operation as requests
     from app.main import app
     from app.models import Device, DeviceRoute, ReliableMessage, WorkLine
-    from app.models.integration_history import IntegrationExchange
     from app.reliable import Outbox
     from app.reliable.config import TargetConfig
     from app.services.device_bindings import resolve_binding
@@ -1321,19 +1320,9 @@ async def business_flow_fixture(factory, monkeypatch):
             yield state
         finally:
             async with factory.begin() as session:
-                roots = set(
-                    await session.scalars(
-                        select(IntegrationExchange.id).where(
-                            (IntegrationExchange.owner_domain == state.owner.domain)
-                            | IntegrationExchange.target_key.in_(targets)
-                            | IntegrationExchange.receipt_id.in_(receipt_ids)
-                        )
-                    )
-                )
                 await session.execute(
                     delete(ReliableMessage).where(ReliableMessage.target.in_(targets))
                 )
-                await clear_integration_history(session, roots)
                 await session.execute(delete(Device).where(Device.device_code.in_(state.codes)))
                 await session.execute(
                     delete(WorkLine).where(
@@ -1419,17 +1408,14 @@ async def cleanup_flow_results(factory, tasks, operation_ids):
     """Remove only identities explicitly created by one public-seam fixture."""
     from sqlalchemy import delete
 
-    from app.models import ReliableMessage, TransportTask
-    from app.models.integration_history import IntegrationExchange
+    from app.models import CallbackReceipt, ReliableMessage, TransportTask
 
     async with factory.begin() as session:
         await session.execute(
-            update(IntegrationExchange)
-            .where(
-                IntegrationExchange.role == "RECEIPT", IntegrationExchange.receipt_active.is_(True)
-            )
-            .values(receipt_active=False)
-            .where(IntegrationExchange.operation_id.in_(operation_ids))
+            update(CallbackReceipt)
+            .where(CallbackReceipt.active.is_(True))
+            .where(CallbackReceipt.operation_id.in_(operation_ids))
+            .values(active=False)
         )
         await session.execute(
             delete(ReliableMessage).where(ReliableMessage.target.in_(t.target for t in tasks))
@@ -1817,11 +1803,11 @@ async def formal_manual_fixture(
                 return [dict(row) for row in (await session.execute(query)).mappings()]
 
         async def result(code, *, status="SUCCESS", rollback=False, before_commit=None):
+            from app.models import EcsCommand
+
             async with factory() as session:
                 command = await session.scalar(
-                    select(IntegrationExchange)
-                    .where(IntegrationExchange.role == "ECS_COMMAND")
-                    .where(IntegrationExchange.command_code == code)
+                    select(EcsCommand).where(EcsCommand.command_code == code)
                 )
                 raw = json.dumps(
                     dict(

@@ -378,13 +378,10 @@ async def test_concurrent_replays_wait_for_original_transaction(
     rows = await scan.rows()
     assert len(rows) == 1 and rows[0]["pending"] is True
     async with scan.factory() as session:
+        from app.models import CallbackReceipt
+
         receipts = list(
-            await session.scalars(
-                select(IntegrationExchange).where(
-                    IntegrationExchange.role == "RECEIPT",
-                    IntegrationExchange.receipt_active.is_(True),
-                )
-            )
+            await session.scalars(select(CallbackReceipt).where(CallbackReceipt.active.is_(True)))
         )
         assert len(receipts) == 1
         assert rows[0]["receipt_id"] == receipts[0].receipt_id
