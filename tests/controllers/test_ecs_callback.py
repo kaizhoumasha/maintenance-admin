@@ -83,7 +83,6 @@ async def test_unregistered_event_keeps_ack_and_original_bytes_with_safe_type_pr
 ):
     import json
 
-
     raw = json.dumps(body(event_type=event_type)).encode()
     first = await callback_client.post(PATH, content=raw)
     replay = await callback_client.post(PATH, content=raw)
@@ -91,9 +90,7 @@ async def test_unregistered_event_keeps_ack_and_original_bytes_with_safe_type_pr
     assert first.json() == ACK and replay.content == first.content
     async with callback_store() as session:
         receipts = list(
-            await session.scalars(
-                select(CallbackReceipt).where(CallbackReceipt.active.is_(True))
-            )
+            await session.scalars(select(CallbackReceipt).where(CallbackReceipt.active.is_(True)))
         )
         assert len(receipts) == 1
         receipt = receipts[0]

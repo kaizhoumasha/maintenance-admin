@@ -418,10 +418,7 @@ async def test_wait_due_work_required_completion_original_release(
         )
         assert command.device_code == flow.devices[line]["SCAN2"]
         assert command.applied_result_id is None
-        assert (
-            json.loads(command.request_wire)["timeout"]
-            == 30000
-        )
+        assert json.loads(command.request_wire)["timeout"] == 30000
 
 
 @pytest.mark.parametrize("line", [0, 1], ids=["KT16", "KT18"])

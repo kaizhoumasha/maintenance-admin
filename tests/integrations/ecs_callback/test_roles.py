@@ -77,7 +77,9 @@ async def test_shared_event_dispatches_by_role_and_replays_before_binding_lookup
         assert replay.outcome == "duplicate"
         assert (
             await session.scalar(
-                select(func.count()).select_from(CallbackReceipt).where(CallbackReceipt.active.is_(True))
+                select(func.count())
+                .select_from(CallbackReceipt)
+                .where(CallbackReceipt.active.is_(True))
             )
             == 2
         )
