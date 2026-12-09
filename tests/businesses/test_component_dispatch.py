@@ -271,9 +271,7 @@ async def test_original_receipt_precedes_dispatch_and_business_dedupe_survives_c
     async with flow.factory() as session, session.begin():
         await session.execute(
             update(CallbackReceipt)
-            .where(
-                CallbackReceipt.active.is_(True), CallbackReceipt.active.is_(True)
-            )
+            .where(CallbackReceipt.active.is_(True), CallbackReceipt.active.is_(True))
             .values(active=False)
             .where(CallbackReceipt.device_code == "COMP-0")
         )

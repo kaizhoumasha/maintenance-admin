@@ -127,9 +127,7 @@ async def test_concurrent_first_issue_keeps_one_task_and_stable_conflict(
     async with flow.factory() as session:
         receipt = await session.scalar(
             select(CallbackReceipt)
-            .where(
-                CallbackReceipt.active.is_(True)
-            )
+            .where(CallbackReceipt.active.is_(True))
             .where(CallbackReceipt.operation_id == loser_id)
         )
         assert (
@@ -148,9 +146,7 @@ async def test_concurrent_first_issue_keeps_one_task_and_stable_conflict(
     async with flow.factory() as session:
         receipt = await session.scalar(
             select(CallbackReceipt)
-            .where(
-                CallbackReceipt.active.is_(True)
-            )
+            .where(CallbackReceipt.active.is_(True))
             .where(CallbackReceipt.operation_id == loser_id)
         )
         assert (

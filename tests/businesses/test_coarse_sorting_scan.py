@@ -258,9 +258,7 @@ async def test_old_scan_does_not_follow_reassigned_device_after_receipt_cleanup(
     async with scan.factory.begin() as session:
         await session.execute(
             update(CallbackReceipt)
-            .where(
-                CallbackReceipt.active.is_(True), CallbackReceipt.active.is_(True)
-            )
+            .where(CallbackReceipt.active.is_(True), CallbackReceipt.active.is_(True))
             .values(active=False)
             .where(CallbackReceipt.receipt_id == original["receipt_id"])
         )
