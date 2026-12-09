@@ -67,33 +67,13 @@ async def read_receipts(session):
     from sqlalchemy import select
 
     from app.integrations.callback_receipts import find_receipt
-    from app.integrations.runtime_authority import enabled
     from app.models import CallbackReceipt
-    from app.models.integration_history import IntegrationExchange
-
-    if enabled():
-        identities = list(
-            await session.execute(
-                select(CallbackReceipt.operation, CallbackReceipt.operation_id)
-                .where(CallbackReceipt.active.is_(True))
-                .order_by(CallbackReceipt.receipt_id)
-            )
-        )
-        return [
-            await find_receipt(session, operation, identity) for operation, identity in identities
-        ]
 
     identities = list(
         await session.execute(
-            select(
-                IntegrationExchange.operation,
-                IntegrationExchange.operation_id,
-            )
-            .where(
-                IntegrationExchange.role == "RECEIPT",
-                IntegrationExchange.receipt_active.is_(True),
-            )
-            .order_by(IntegrationExchange.receipt_id)
+            select(CallbackReceipt.operation, CallbackReceipt.operation_id)
+            .where(CallbackReceipt.active.is_(True))
+            .order_by(CallbackReceipt.receipt_id)
         )
     )
     return [await find_receipt(session, operation, identity) for operation, identity in identities]
@@ -202,64 +182,7 @@ async def ecs_attempt_evidence(session, command_code):
 
 
 async def clear_integration_history(session, exchange_ids):
-    from sqlalchemy import delete, or_, select, update
-
-    from app.models.integration_history import (
-        IntegrationExchange,
-        IntegrationRecord,
-        IntegrationReference,
-    )
-
-    exchange_ids = set(exchange_ids)
-    if not exchange_ids:
-        return
-    while True:
-        records = select(IntegrationRecord.id).where(
-            IntegrationRecord.exchange_id.in_(exchange_ids)
-        )
-        dependent = set(
-            await session.scalars(
-                select(IntegrationRecord.exchange_id).where(
-                    or_(
-                        IntegrationRecord.parent_record_id.in_(records),
-                        IntegrationRecord.body_record_id.in_(records),
-                        IntegrationRecord.response_record_id.in_(records),
-                    )
-                )
-            )
-        )
-        dependent.update(
-            await session.scalars(
-                select(IntegrationReference.exchange_id).where(
-                    IntegrationReference.related_exchange_id.in_(exchange_ids)
-                )
-            )
-        )
-        dependent.update(
-            await session.scalars(
-                select(IntegrationReference.related_exchange_id).where(
-                    IntegrationReference.exchange_id.in_(exchange_ids),
-                    IntegrationReference.related_exchange_id.is_not(None),
-                )
-            )
-        )
-        if dependent <= exchange_ids:
-            break
-        exchange_ids.update(dependent)
-    await session.execute(
-        delete(IntegrationReference).where(IntegrationReference.exchange_id.in_(exchange_ids))
-    )
-    await session.execute(
-        update(IntegrationExchange)
-        .where(IntegrationExchange.id.in_(exchange_ids))
-        .values(request_record_id=None, ack_record_id=None, current_response_record_id=None)
-    )
-    await session.execute(
-        delete(IntegrationRecord).where(IntegrationRecord.exchange_id.in_(exchange_ids))
-    )
-    await session.execute(
-        delete(IntegrationExchange).where(IntegrationExchange.id.in_(exchange_ids))
-    )
+    return None
 
 
 METADATA_ONLY_GUARD = """
