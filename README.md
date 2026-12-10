@@ -51,7 +51,7 @@ PostgreSQL 与 Redis 集成测试需显式设置 `TEST_DATABASE_URL`、`TEST_RED
 
 CI 将完整套件分为十道，每道拥有独立 PostgreSQL 和 Redis；十道全部通过才算完整验证。可选 `--test-lane=N/T` 的用法、隔离要求及本机实测见[并行测试分道](docs/testing/test-lanes.md)；默认 `uv run pytest` 保持完整运行。
 
-项目 PostgreSQL 表和 Alembic 版本表固定放在 `enterprise_backend` schema，API、可靠发送器与 Celery 连接均使用该 schema，不回退到 `public`。当前 migration history 是单一基线，开发和联调环境可重建数据库后直接执行 `alembic upgrade head`。SQLite 测试将 schema 映射为空。稳定平台配置使用 `scripts.seed_base` 幂等写入，管理员账号仍由 `scripts.seed_admin` 单独创建。
+项目 PostgreSQL 表和 Alembic 版本表固定放在 `enterprise_backend` schema，API、可靠发送器与 Celery 连接均使用该 schema，不回退到 `public`。当前 migration history 是单一基线，开发和联调环境可重建数据库后直接执行 `alembic upgrade head`。SQLite 测试将 schema 映射为空。稳定平台配置、联调工作线、设备和路由使用 `scripts.seed_base` 幂等写入，站点参数可用 `--write-site-env` 生成无密钥环境片段；管理员账号仍由 `scripts.seed_admin` 单独创建。
 
 ```bash
 TEST_DATABASE_URL=postgresql+asyncpg://admin:admin123@localhost:25432/enterprise_backend_test \
@@ -98,6 +98,7 @@ docker compose --profile app run --rm -e ADMIN_PASSWORD='<密码>' api python -m
 
 ```bash
 uv run python -m scripts.seed_base
+uv run python -m scripts.seed_base --write-site-env /path/to/site-seed.env  # 生成无密钥站点参数片段
 uv run python -m scripts.seed_admin <username> <email>   # 密码走 ADMIN_PASSWORD 环境变量或交互输入
 ```
 

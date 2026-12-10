@@ -659,7 +659,7 @@ curl --noproxy '*' --fail --head http://100.96.0.2:18081/
 
 PostgreSQL 固定使用 `enterprise_backend` schema；数据库名称与 schema 是两个独立概念，`DATABASE_URL` 仍连接原数据库。`app.database.create_database_engine` 统一给 API、可靠发送器及各 Celery 数据库连接设置会话 `search_path=enterprise_backend`，ORM 元数据也显式限定 schema。没有新增环境变量，不要对共享数据库执行全局 `ALTER DATABASE/ROLE ... SET search_path`。SQLite 测试通过 schema 映射继续使用无 schema 表。
 
-当前 Alembic 使用单一 schema 基线。开发和联调环境重建数据库后执行 `alembic upgrade head`，再执行 `python -m scripts.seed_base` 恢复稳定平台配置。该流程不迁移历史运行数据，不执行旧 revision 验证。
+当前 Alembic 使用单一 schema 基线。开发和联调环境重建数据库后执行 `alembic upgrade head`，再执行 `python -m scripts.seed_base` 恢复工作线、设备、路由和稳定平台配置。需要恢复站点环境参数时，执行 `python -m scripts.seed_base --write-site-env /tmp/site-seed.env`，审阅后合并到包外 `shared/.env`。该文件不包含数据库密码、Redis 密码、JWT 密钥或其他凭据。该流程不迁移历史运行数据，不执行旧 revision 验证。
 
 - 当前开发和联调环境允许重建数据库。联调环境重建前应单独导出并恢复基础配置，密钥和运行数据不写入 seed。
 - 新库直接在独立 schema 建表。未知 revision 的 public 版本表视为其他系统所有，不读取为项目迁移进度、不移动；只读 `current`/`check` 不触发搬迁。已有项目 schema 版本表后不再扫描 public 同名表。
