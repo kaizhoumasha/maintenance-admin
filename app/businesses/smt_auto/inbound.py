@@ -262,7 +262,6 @@ class Inbound:
             or view.device_code != command.get("device_code")
             or view.task_type != "PICK_AND_PUT"
             or view.hold_reason
-            or view.needs_reconciliation
             or view.result is None
         ):
             return None
@@ -767,7 +766,6 @@ class Inbound:
             or view.task_type != "PICK_AND_PUT"
             or view.status != "FAILED"
             or view.hold_reason
-            or view.needs_reconciliation
             or view.result is None
         ):
             return None

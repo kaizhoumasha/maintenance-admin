@@ -44,7 +44,6 @@ def applied_result(
         view is None
         or view.result is None
         or view.hold_reason
-        or view.needs_reconciliation
         or view.status not in {"SUCCEEDED", "FAILED"}
     ):
         return None
