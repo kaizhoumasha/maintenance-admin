@@ -13,7 +13,7 @@
 | API/worker 使用相同正式 catalog；真实 API 与独立进程 worker 通过原 Sender 验证正常、NG 和失败报告闭环，重启保留原身份 | [application](../../tests/businesses/test_coarse_sorting_application.py)、[integration](../../tests/businesses/test_coarse_sorting_integration.py) |
 | 普通 Result 同内容重放原响应，不同内容冲突；消费不越过 owner/权限/原附录边界，不回退已提交副作用 | [ECS result](../../tests/integrations/ecs_command/test_result.py)、[query](../../tests/integrations/ecs_command/test_query.py)、[concurrency](../../tests/integrations/ecs_command/test_concurrency.py)、[restart](../../tests/integrations/ecs_command/test_restart.py) |
 | 实际清理后原验证、分配、报告及架责任仍可读取；runtime authority 的过期租约回复保留可审计原文，但不覆盖当前采用结果；无保留责任的正常终态仍可清理 | direct_put、rack_preparation 及 [HTTP recovery](../../tests/reliable/test_http_exchange_recovery.py)、[reliable tasks](../../tests/tasks/test_reliable_tasks.py)、[callback tasks](../../tests/tasks/test_callback_tasks.py)、[history retention](../../tests/tasks/test_integration_history_retention.py) |
-| 历史七字段成功报告按原身份和正文闭环；目标不符或原 PUT 失败不能按该格式闭环；旧历史库种子使用对应旧表结构 | direct_put 及 [backfill](../../tests/scripts/test_backfill_integration_history.py) |
+| 历史七字段成功报告按原身份和正文闭环；目标不符或原 PUT 失败不能按该格式闭环 | direct_put |
 | 已记录原放料事实但尚未建报告时，运行记录清理后仍能用严格保存凭证恢复报告；仅缺一个原身份或凭证摘要不符继续核对；新架准备不重纳入已闭环失败历史，已冻结前序仍核验 | direct_put、rack_preparation |
 | 两状态字段升级、可确认的旧成功回填、旧任务/动作身份保留；失败不写放料时间，报告收妥与原执行分别校验，已有失败事实时拒绝丢失该事实的降级 | [coarse migration](../../tests/businesses/test_coarse_sorting_migration.py) |
 
@@ -35,7 +35,7 @@
 - T4a 历史定向门禁：152 passed、10 skipped、0 failed，涵盖八个 runtime WMS 原始回复保留场景及 PostgreSQL 投影锁竞争；最新失败终态适配后又纳入下述最终覆盖。
 - 分离前历史实现按同一 20 文件/选择器范围分成两个通道完成：651 passed、36 skipped、0 failed/error，687 个唯一用例无遗漏/额外/重复。它覆盖实际 `0 / PUT_FAILED / 1005`、后续物料、货架、历史前序及保留规则；本次两个状态字段和约束已变化，不能把旧结果当作新模型的通过证明。最新分离验证见下项。
 - 此前分离模型及兼容修复：独立两道共 **697 个唯一用例，661 passed、36 skipped、0 failed/error**，无遗漏/额外/重复；跳过仅为 SQLite 不适用的 PostgreSQL 专属场景。50 项冻结哈希及迁移 CLI 7 项哈希一致，20 个修改 Python 文件 Ruff/格式通过，三项 Important 全部关闭。原始证据为 `separate-fix1-final-manifest.json`、`separate-fix1-reconciliation.json`、`separate-fix1-review.md` 及分道 log/xml。
-- 两个会提交历史迁移的旧测试共用 `tests.migration_helpers.replay_coarse_sorting_history`，恢复入场时的检查约束和缺失索引，原业务断言保留；直接放料 3 项 → NG 5 项 → 实际报文及此前 4 项失败在同进程按序复验，13 passed。
+- 两个迁移回归测试共用隔离 schema 恢复辅助逻辑，原业务断言保留；直接放料 3 项 → NG 5 项 → 实际报文及此前 4 项失败在同进程按序复验，13 passed。
 - 一道首次在临时库创建期间被原历史维护门禁拒绝；单独复验通过，监测观察到后台遥测事务但未捕获原始拒绝瞬间。该专用实例按仓库 CI 配置关闭遥测后完整重跑通过，生产门禁和测试断言未改。旧失败日志保留，未计入通过。
 - 发版复核复用了与 `dc6d1ed` 运行输入一致的本地证据。四道全仓测试合计 8083 个唯一用例，5168 通过、2915 跳过，未配置存储的用例仍计为跳过。另有配置一次性存储的定向 PostgreSQL 137 项、SQLite 43 项通过，隔离库的 `alembic upgrade head`、`alembic current` 和 `alembic check` 通过。恢复后的三项 QA 探针通过，涵盖实际 API/独立 worker 的原失败报告闭环和闭环后不同 Result 返回 409。
 - 历史定向结果见[恢复计划实施记录](../superpowers/plans/2026-11-24-coarse-sorting-ecs-recovery.md)。工作区未提交时，原始日志、哈希和审查记录保留于该计划的 `.superpowers/sdd/2026-11-24-coarse-sorting-ecs-recovery/`，新分离模型的用例核对文件为 `separate-fix1-reconciliation.json`（原 `failure-final-reconciliation.json` 仅为分离前历史证据）；该结果是本地定向证据，不是全仓 CI 或现场验收。
