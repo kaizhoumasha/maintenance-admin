@@ -5,12 +5,8 @@ import pytest
 from fastapi import FastAPI, Request
 from sqlalchemy import delete, select
 
-from app.integrations import history as history_records
 from app.integrations.ecs_command import compile_commands
-from app.integrations.ecs_command.lifecycle import EcsLifecycle
-from app.integrations.ecs_command.protocol import PROTOCOL
 from app.models import Device, DeviceRoute, EcsCommand, WorkLine
-from app.reliable.store import MessageStore
 from app.services.device_routes import DeviceRoutes
 from tests.helpers import EcsMove, add_bound_device, loopback_app, simulator_sender
 
@@ -52,7 +48,6 @@ async def create(device, key):
 
 
 async def test_loopback_only_receives_commands_from_current_configuration(role_device):
-    from app.models import EcsCommand
 
     ecs = role_device.ecs
     peer = FastAPI()
