@@ -46,7 +46,7 @@ async def test_invalid_scan_or_missing_context_keeps_arrival(manual_bins, raw, r
     assert (await flow.scan(raw)).status_code == 200
     assert len(await flow.rows("scan_fact", component=True)) == 1
     assert len(await flow.rows("manual_bin")) == 1
-    assert await flow.rows("admission")
+    assert not await flow.rows("admission")
     assert not await flow.rows("scan2_release", component=True)
 
 
@@ -65,5 +65,5 @@ async def test_future_scan_keeps_original_fact_and_requests_admission(manual_bin
     assert (await flow.scan(timestamp=2**63 - 1)).status_code == 200
     work = (await flow.rows("manual_bin"))[0]
     assert work["scanned_at"] == 2**63 - 1 and work["state"] == "ADMISSION_PENDING"
-    assert not await flow.rows("admission")
+    assert await flow.rows("admission")
     assert not await flow.rows("scan2_release", component=True)
