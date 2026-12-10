@@ -47,7 +47,7 @@ python -m scripts.retire_http_exchange_legacy \
 使用固定发布包执行迁移和应用启动检查。
 
 ```bash
-dc run --rm --no-deps migrate alembic -x fence_legacy_writes=true upgrade head
+dc run --rm --no-deps migrate alembic upgrade head
 dc run --rm --no-deps migrate alembic check
 dc exec -T api python -c "import urllib.request as u; print(u.urlopen('http://localhost:8000/ready').read().decode())"
 ```

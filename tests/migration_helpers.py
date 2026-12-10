@@ -114,7 +114,7 @@ def upgrade_postgres_to_head(url):
     finally:
         Path(retirement_path).unlink(missing_ok=True)
     subprocess.run(
-        [sys.executable, "-m", "alembic", "-x", "fence_legacy_writes=true", "upgrade", "head"],
+        [sys.executable, "-m", "alembic", "upgrade", "head"],
         cwd=Path(__file__).parents[1],
         env={**os.environ, "DATABASE_URL": url},
         check=True,

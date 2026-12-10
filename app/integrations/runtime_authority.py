@@ -42,15 +42,6 @@ def check_reconciled(connection, *, use_runtime, query_revision=QUERY_REVISION):
               AND c.relname IN ('integration_exchange','integration_record','integration_reference')
         """)
         )
-        fences = connection.scalar(
-            text("""
-            SELECT count(*) FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid
-            JOIN pg_namespace n ON n.oid=c.relnamespace
-            WHERE n.nspname='enterprise_backend'
-              AND c.relname IN ('integration_exchange','integration_record','integration_reference')
-              AND t.tgname=c.relname||'_runtime_fence'
-        """)
-        )
     else:
         present = connection.scalar(
             text("""
@@ -58,16 +49,8 @@ def check_reconciled(connection, *, use_runtime, query_revision=QUERY_REVISION):
               AND name IN ('integration_exchange','integration_record','integration_reference')
         """)
         )
-        fences = connection.scalar(
-            text("""
-            SELECT count(*) FROM sqlite_master WHERE type='trigger'
-              AND tbl_name IN ('integration_exchange','integration_record','integration_reference')
-              AND name IN (tbl_name||'_runtime_fence_insert', tbl_name||'_runtime_fence_update',
-                           tbl_name||'_runtime_fence_delete')
-        """)
-        )
     if not use_runtime:
-        if retired or fences or (has_runtime_tables or present) and present != len(LEGACY_TABLES):
+        if retired or (has_runtime_tables or present) and present != len(LEGACY_TABLES):
             raise RuntimeError("database is not in the pre-runtime migration state")
         # HTTP capture also runs in legacy authority mode.
         if query_revision == QUERY_REVISION and _has_http_direction(connection):
@@ -97,19 +80,8 @@ def check_reconciled(connection, *, use_runtime, query_revision=QUERY_REVISION):
         if present or not proof:
             raise RuntimeError("integration history retirement state is inconsistent")
         return
-    if postgres:
-        fences = connection.scalar(
-            text("""
-            SELECT count(*) FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid
-            JOIN pg_namespace n ON n.oid=c.relnamespace
-            WHERE n.nspname='enterprise_backend' AND t.tgenabled IN ('O','A')
-              AND c.relname IN ('integration_exchange','integration_record','integration_reference')
-              AND t.tgname=c.relname||'_runtime_fence' AND t.tgtype=62
-              AND t.tgfoid=to_regprocedure('enterprise_backend.block_retired_integration_write()')
-        """)
-        )
-    if present != len(LEGACY_TABLES) or fences != (3 if postgres else 9):
-        raise RuntimeError("integration runtime authority requires fencing all legacy writers")
+    if present != len(LEGACY_TABLES):
+        raise RuntimeError("integration runtime authority requires all legacy tables")
 
 
 def _has_http_direction(connection):
