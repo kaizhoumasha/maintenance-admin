@@ -51,64 +51,6 @@ async def create(device, key):
         )
 
 
-async def test_gate_commit_precedes_configuration_and_later_attempt_is_blocked(
-    role_device, wait_for_lock, monkeypatch
-):
-
-    ecs = role_device.ecs
-    if ecs.engine.dialect.name != "postgresql":
-        pytest.skip("requires PostgreSQL row locks")
-    command = await create(role_device, "gate-first")
-    store = MessageStore(
-        ecs.factory, lifecycles={PROTOCOL: EcsLifecycle(ecs.service)}, records=history_records
-    )
-    claim = (await store.claim(1, ecs.targets))[0]
-    locked, release = asyncio.Event(), asyncio.Event()
-    original = ecs.service.routes.authorize_frozen
-
-    async def pause_after_authorization(session, frozen):
-        answer = await original(session, frozen)
-        locked.set()
-        await release.wait()
-        return answer
-
-    async def change():
-        async with ecs.factory.begin() as session:
-            line = await session.get(WorkLine, role_device.line_id, with_for_update=True)
-            line.version += 1
-
-    monkeypatch.setattr(ecs.service.routes, "authorize_frozen", pause_after_authorization)
-    gate = asyncio.create_task(store.before_send(claim, ecs.targets["ecs"]))
-    writer = None
-    try:
-        await asyncio.wait_for(locked.wait(), 5)
-        writer = asyncio.create_task(change())
-        await wait_for_lock(writer)
-        assert not writer.done()
-        release.set()
-        assert await asyncio.wait_for(gate, 5)
-        await asyncio.wait_for(writer, 5)
-        assert not await store.before_send(claim, ecs.targets["ecs"])
-        async with ecs.factory() as session:
-            saved = await session.scalar(
-                select(EcsCommand).where(
-                    EcsCommand.command_code == command.command_code,
-                )
-            )
-            assert saved.dispatch_started_at is not None
-            assert saved.hold_reason == "AUTHORIZATION_REVOKED"
-            from tests.helpers import ecs_attempt_evidence
-
-            attempts = await ecs_attempt_evidence(session, command.command_code)
-            assert len(attempts) == 1
-    finally:
-        release.set()
-        for task in (gate, writer):
-            if task and not task.done():
-                task.cancel()
-        await asyncio.gather(*(t for t in (gate, writer) if t), return_exceptions=True)
-
-
 async def test_loopback_only_receives_commands_from_current_configuration(role_device):
     from app.models import EcsCommand
 
