@@ -4,6 +4,7 @@ import pytest
 from pydantic import Field
 from sqlalchemy import func, select
 
+from app.core.strict_json import canonical_digest
 from app.integrations.ecs_callback import CallbackPayload, registry
 from app.integrations.ecs_callback.binding import DeviceBinding
 from app.integrations.ecs_callback.receiver import receive_ecs_event
@@ -79,7 +80,15 @@ async def test_shared_event_dispatches_by_role_and_replays_before_binding_lookup
             await session.scalar(
                 select(func.count())
                 .select_from(CallbackReceipt)
-                .where(CallbackReceipt.active.is_(True))
+                .where(
+                    CallbackReceipt.active.is_(True),
+                    CallbackReceipt.operation_id.in_(
+                        (
+                            canonical_digest(json.loads(raw)),
+                            canonical_digest(json.loads(raw_exit)),
+                        )
+                    ),
+                )
             )
             == 2
         )
