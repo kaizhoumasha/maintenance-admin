@@ -19,6 +19,7 @@ def upgrade() -> None:
     if bind.dialect.name != "postgresql":
         return
 
+    names = ", ".join(f"{SCHEMA}.{name}" for name in TABLES)
     bind.exec_driver_sql(f"DROP TABLE {names}")
 
 
