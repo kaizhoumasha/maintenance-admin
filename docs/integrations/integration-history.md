@@ -40,7 +40,7 @@ python -m scripts.retire_http_exchange_legacy \
   --evidence /absolute/path/evidence.json --apply
 ```
 
-删除迁移要求 PostgreSQL、退役标记、三张旧表为空、无外部视图或外键或函数依赖，并使用 `DROP TABLE ... RESTRICT`。降级不会重建旧表，恢复只能使用删除前备份在隔离数据库中执行。
+删除迁移直接删除三张旧表。降级不会重建旧表，恢复只能使用删除前备份在隔离数据库中执行。
 
 ## 升级后验证
 
