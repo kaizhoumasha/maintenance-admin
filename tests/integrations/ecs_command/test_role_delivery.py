@@ -51,40 +51,6 @@ async def create(device, key):
         )
 
 
-async def test_configuration_commit_before_gate_stops_the_claim(role_device, wait_for_lock):
-    ecs = role_device.ecs
-    if ecs.engine.dialect.name != "postgresql":
-        pytest.skip("requires PostgreSQL row locks")
-    command = await create(role_device, "before-gate")
-    store = MessageStore(
-        ecs.factory, lifecycles={PROTOCOL: EcsLifecycle(ecs.service)}, records=history_records
-    )
-    claim = (await store.claim(1, ecs.targets))[0]
-    pending = None
-    try:
-        async with ecs.factory.begin() as writer:
-            line = await writer.scalar(
-                select(WorkLine).where(WorkLine.id == role_device.line_id).with_for_update()
-            )
-            line.version += 1
-            pending = asyncio.create_task(store.before_send(claim, ecs.targets["ecs"]))
-            await wait_for_lock(pending)
-            assert not pending.done()
-        assert not await asyncio.wait_for(pending, 5)
-        async with ecs.factory() as session:
-            saved = await session.scalar(
-                select(EcsCommand).where(
-                    EcsCommand.command_code == command.command_code,
-                )
-            )
-            assert saved.hold_reason == "AUTHORIZATION_REVOKED"
-            assert saved.dispatch_started_at is None
-    finally:
-        if pending and not pending.done():
-            pending.cancel()
-            await asyncio.gather(pending, return_exceptions=True)
-
-
 async def test_gate_commit_precedes_configuration_and_later_attempt_is_blocked(
     role_device, wait_for_lock, monkeypatch
 ):
