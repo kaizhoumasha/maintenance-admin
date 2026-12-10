@@ -14,7 +14,9 @@ class PendingSnapshot:
     def append(self, kind, ids):
         if not ids:
             return
-        file = self._files.setdefault(kind, TemporaryFile(mode="w+b"))
+        file = self._files.get(kind)
+        if file is None:
+            file = self._files[kind] = TemporaryFile(mode="w+b")
         for identity in ids:
             file.write(json.dumps(identity).encode("utf-8") + b"\n")
 

@@ -5,7 +5,7 @@ from alembic import op
 from alembic.util import CommandError
 
 revision = "smt_auto_inbound_work_plan_v1"
-down_revision = "coarse_rack_face_optional_v1"
+down_revision = "retire_legacy_history_v1"
 branch_labels = None
 depends_on = None
 
