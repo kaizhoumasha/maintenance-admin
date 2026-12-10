@@ -603,7 +603,7 @@ class WorkPlans:
                 - (
                     {"result", "source_rack_exhausted"}
                     if round_.purpose == "EMPTY_DECIDE"
-                    else {"result", "target", "source_rack_exhausted", "next_source_action"}
+                    else {"result", "target", "source_rack_exhausted"}
                 )
                 or (round_.response_snapshot or {}).get("data") != data
             ):
@@ -668,6 +668,18 @@ class WorkPlans:
             proof = await self._source(
                 session, task, member, inbound=True, current_bindings=current_bindings
             )
+            if (
+                proof is not None
+                and original is None
+                and self.inbound is not None
+                and await self.inbound.work_plans.inbound_source_exhausted(
+                    session,
+                    task_id=task.task_id,
+                    job_id=proof["rack_job_id"],
+                    preparation_action_id=proof["preparation_action_id"],
+                )
+            ):
+                continue
             if proof is not None and proof["rack_id"] not in bindings:
                 sources.append({key: proof[key] for key in ("rack_id", "location_code")})
                 bindings[proof["rack_id"]] = proof

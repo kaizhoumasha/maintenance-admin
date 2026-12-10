@@ -19,6 +19,14 @@ from app.xray_dispatch_trace import SOURCE, TRIGGER, DispatchTrace
 
 logger = logging.getLogger(__name__)
 
+SMT_AUTO_EXACT_WAKE_OPERATIONS = frozenset(
+    {
+        "putaway.material.decide@v1",
+        "putaway.source.empty_decide@v1",
+        "putaway.material.movement_report@v1",
+    }
+)
+
 
 def enqueue_business(
     business: str, operation: str | None = None, operation_id: str | None = None
@@ -91,7 +99,13 @@ def wms_result_committed(
             "WMS result business association cannot be routed: operation=%s", registered.name
         )
         return
-    if business == "xray" and operation_id is not None:
+    if (
+        operation_id is not None
+        and business == "smt_auto"
+        and operation in SMT_AUTO_EXACT_WAKE_OPERATIONS
+    ):
+        enqueue_business(business, operation=operation, operation_id=operation_id)
+    elif business == "xray" and operation_id is not None:
         enqueue_business(business, operation_id=operation_id)
     else:
         notify_business_committed(business)

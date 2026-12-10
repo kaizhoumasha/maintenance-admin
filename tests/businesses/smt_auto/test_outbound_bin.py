@@ -145,7 +145,7 @@ async def test_original_bin_pick_put_report_survives_wait_and_disable(
         assert plate.report_data["occurred_at"] == 99
         ports = AutoRackPorts(host.dispatch, outbound=host.outbound)
         demand, handoff = await ports.facts(session, job_id=plate.target_rack_job_id)
-        assert demand.state == "NONE"
+        assert demand.state == ("NONE" if cancel else "CONTINUE")
         assert handoff.state == "CLEAR"
         assert plate.report_data["source_locator"] == dict(
             type="BIN_CELL", bin_code="A000000001", cell_id="C1"

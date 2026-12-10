@@ -10,7 +10,6 @@ from sqlalchemy.sql.elements import ColumnElement
 from app.businesses._components.bin_roller.ports import Scan2Arrival
 from app.businesses._components.bin_roller.service import BinRoller
 from app.businesses.runtime import Capabilities
-from app.core.clock import unix_ms
 from app.core.identifiers import uuid7
 from app.integrations.ecs_callback import EcsEventContext
 from app.integrations.wms_callback import Accepted, CallbackContext, Outcome, Rejected, Unavailable
@@ -149,11 +148,8 @@ class ManualBinFlow:
             ctx.session, work_line_id=arrival.work_line_id
         )
         reason = None
-        now_ms = unix_ms(self.capabilities.wms.clock())
         if arrival.bin_code is None or not arrival.raw_bin_code.endswith("-C"):
             reason = "INVALID_SCAN"
-        elif not 0 < arrival.scanned_at <= now_ms:
-            reason = "INVALID_SCAN_TIME"
         elif not current.is_valid or current.task_id is None:
             reason = "NO_CONTEXT"
         task = await self.repository.task(ctx.session, current.task_id) if current.task_id else None

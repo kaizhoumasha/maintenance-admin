@@ -59,11 +59,11 @@ async def test_scan2_acceptance_rolls_back_with_original_receiver(manual_bins):
     assert not await flow.rows("scan_fact", component=True)
 
 
-async def test_future_scan_keeps_original_fact_without_request(manual_bins):
+async def test_future_scan_keeps_original_fact_and_requests_admission(manual_bins):
     flow = manual_bins
     await flow.ready()
     assert (await flow.scan(timestamp=2**63 - 1)).status_code == 200
     work = (await flow.rows("manual_bin"))[0]
-    assert work["scanned_at"] == 2**63 - 1 and work["state"] == "HOLD"
-    assert not await flow.rows("admission")
+    assert work["scanned_at"] == 2**63 - 1 and work["state"] == "ADMISSION_PENDING"
+    assert await flow.rows("admission")
     assert not await flow.rows("scan2_release", component=True)

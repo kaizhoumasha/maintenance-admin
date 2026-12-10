@@ -36,7 +36,7 @@ class OutboundRacks:
             task.workline_code,
             point,
             face,
-            TransportCaller(task.workline_code),
+            TransportCaller(str(task.work_line_id)),
             str(uuid7()),
             asdict(binding),
         )

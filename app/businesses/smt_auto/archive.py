@@ -148,10 +148,7 @@ async def _physical_deletion_order(session, task_id):
     for plate in plates:
         dependencies[AutoInboundPlate, plate.id] = {
             node
-            for node in (
-                (AutoInboundPlate, plate.grant_parent_plate_id),
-                (AutoInboundDecisionRound, plate.grant_round_id),
-            )
+            for node in ((AutoInboundDecisionRound, plate.grant_round_id),)
             if node[1] is not None
         }
     for round_ in rounds:

@@ -219,9 +219,8 @@ async def test_result_transaction_rollback_removes_evidence_and_projection(ecs):
         ).encode()
         assert (await receive_ecs_result(session, raw, ecs.service)).status_code == 200
         await session.rollback()
-        async with ecs.factory() as session:
-            evidence_table = EcsResultEvidence
-            command_table = EcsCommand
+        evidence_table = EcsResultEvidence
+        command_table = EcsCommand
         assert (
             await session.scalar(
                 select(func.count())

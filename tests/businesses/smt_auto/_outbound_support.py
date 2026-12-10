@@ -398,7 +398,7 @@ async def return_face(host, *, ready=True, consume=True):
         await racks.advance(session, task_id="t", now_ms=20)
         assert member.rack_job_id
         progress = await host.dispatch.progress(session, job_id=member.rack_job_id)
-        assert progress.origin.caller.workline_id == "LINE"
+        assert progress.origin.caller.workline_id == "1"
         assert progress.origin.caller.station_id is None
         await apply_outcome(
             session,
