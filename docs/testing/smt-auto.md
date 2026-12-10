@@ -8,7 +8,7 @@ SMT AUTO 的入库与出库共用宿主、待办入口和原身份恢复。API�
 | 入库 | [入库回归](../../tests/businesses/smt_auto/test_inbound.py)覆盖两组机械臂的正常链、NG、PICK_EMPTY、WAIT/RETRY、来源取尽与原离场；[归档回归](../../tests/businesses/smt_auto/test_archive.py)覆盖本地关闭后七天、晚到 PREPARE、清理外键及原收据 | 供应商原命令内恢复及实际工位动作待对端验收 |
 | 出库 | [出库回归](../../tests/businesses/smt_auto/test_outbound.py)覆盖 BIN、RackSlot、WAIT、原报告、退料架换面和目标架交接；[合同回归](../../tests/businesses/smt_auto/test_outbound_contracts.py)覆盖已确认的 WMS 空取请求和决定结构 | 按原取盘 FAILED/0/PICK_FAILED 及 finish_time 处理空取。KT11 ARM01、KT14 ARM03 按原 NG Result 成功后报告，再续问。真实报文、设备执行与 NG 区域待对端验收 |
 | 装配与重启 | [真实 worker/Beat 回归](../../tests/tasks/test_smt_auto_worker.py)使用隔离 PostgreSQL 和 Redis，通过真实 WMS 接收入口在提交后唤醒 worker，并在重启后恢复同一条原 PREPARE；还通过真实 SCAN2 接收入口验证并发首问去重、NO_WORK、任务取消后原释放命令和 ECS SUCCESS 恢复。测试进程使用正式运行目录 | WMS 响应由测试写入原交付记录，物理设备联调待验收 |
-| 迁移 | [来源约束升降级回归](../../tests/migrations/test_smt_auto_rack_sources.py)覆盖 SQLite/PostgreSQL、原公共 RackJob/RackAction 保留、有 AUTO 原证据时拒绝有损降级 | 仅应用于隔离测试数据库 |
+| 迁移 | [当前基线建库](../../tests/test_baseline_schema.py)覆盖空库 SQLite/PostgreSQL 建库和平台 seed | 仅应用于开发/联调重建数据库 |
 
 出库 NG 人工核对后的软件验收按原盘证据判断。系统核对原 WMS `REJECT`、对应的原 NG 放盘成功结果，以及与原判定条码和 NG 去向一致的原移动报告。人工结清依据须引用同一决定和放盘指令，原报告须已停止（`ABANDONED`）。原决定要求关闭来源（`CLOSE`）时，还须有同一轮的来源关闭依据。已登记人工结清的报告退出待办扫描，料盘经上述核对后继续按原决定推进。隔离回归以预置证据验证这些条件，现场仍须核对实际放置及 WMS 处置。
 

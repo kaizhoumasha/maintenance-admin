@@ -76,7 +76,7 @@ local 通过 `configure_local_ecs(routes=DeviceRoutes(...))` 装配，集成层 
 
 ## 本地验证与交付边界
 
-用本地 loopback Mock 验证完整 HTTP 发现、登记、迁移、删除重登记；用独立 PostgreSQL/Redis 验证同编码竞争、预览重放、事务审计回滚、协调租约和限流。核心用例位于 `tests/services/test_device_*.py`、`tests/controllers/test_device*.py`、`tests/integrations/ecs_command/test_device_directory.py`、`tests/migrations/test_device_workline.py`。
+用本地 loopback Mock 验证完整 HTTP 发现、登记、迁移、删除重登记；用独立 PostgreSQL/Redis 验证同编码竞争、预览重放、事务审计回滚、协调租约和限流。核心用例位于 `tests/services/test_device_*.py`、`tests/controllers/test_device*.py`、`tests/integrations/ecs_command/test_device_directory.py`、`tests/test_baseline_schema.py`。
 
 本地开发验证与供应商/现场验收分开。真实 ECS/WMS、供应商字段/时间语义、现场规模和预算、Redis 持久化、生产严格附录及前端页面均未在本阶段验收；不将只读状态成功解释成设备或业务完成。
 

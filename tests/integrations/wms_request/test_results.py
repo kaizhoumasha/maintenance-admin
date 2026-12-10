@@ -18,7 +18,6 @@ from app.reliable import ScopeRef, VerdictKind
 from app.reliable.lifecycle import evidence_transaction
 from app.reliable.store import AttemptOutcome, MessageStore
 from tests.helpers import update_message_bodies
-from tests.migration_helpers import sqlite_migration_start, state_migration  # noqa: F401
 
 OP = "example.decision.ask@v1"
 
@@ -504,14 +503,6 @@ async def test_cancelled_scope_can_read_only_its_original_attempt_reply(
         assert mismatched.awaiting_stopped_response and mismatched.late_response_record_id is None
 
 
-settlement_schema = pytest.mark.parametrize(
-    "state_migration",
-    [
-        ("TEST_HISTORY_MIGRATION_DATABASE_URL", "sqlite", "reliable_retry_budget_v1"),
-        ("TEST_HISTORY_MIGRATION_DATABASE_URL", "postgresql", "reliable_retry_budget_v1"),
-    ],
-    indirect=True,
-)
 
 
 class LegacyMessageStore(MessageStore):

@@ -49,9 +49,9 @@ scripts/lint.sh      # ruff check --fix + format
 
 PostgreSQL 与 Redis 集成测试需显式设置 `TEST_DATABASE_URL`、`TEST_REDIS_URL`，均须指向独立测试库/实例，不能复用业务数据。PostgreSQL 测试会执行迁移；显式配置后连接失败会报错，不会静默跳过。
 
-CI 将完整套件分为十道，每道拥有独立 PostgreSQL、三个专项迁移库和 Redis；十道全部通过才算完整验证。可选 `--test-lane=N/T` 的用法、隔离要求及本机实测见[并行测试分道](docs/testing/test-lanes.md)；默认 `uv run pytest` 保持完整运行。
+CI 将完整套件分为十道，每道拥有独立 PostgreSQL 和 Redis；十道全部通过才算完整验证。可选 `--test-lane=N/T` 的用法、隔离要求及本机实测见[并行测试分道](docs/testing/test-lanes.md)；默认 `uv run pytest` 保持完整运行。
 
-项目 PostgreSQL 表和 Alembic 版本表固定放在 `enterprise_backend` schema，API、可靠发送器与 Celery 连接均使用该 schema，不回退到 `public`。schema 搬迁仅接受完整 `a023a20261024` 旧基线，原地移动其 12 张项目表及版本表，其他系统表不动；更早的旧库先用旧代码升级到该基线。后续历史统一仍须按上面的 A / B 维护窗口分别交付。SQLite 测试将 schema 映射为空。迁移边界、停机步骤与验证见 [Schema 隔离](docs/deploy.md#schema-隔离)。
+项目 PostgreSQL 表和 Alembic 版本表固定放在 `enterprise_backend` schema，API、可靠发送器与 Celery 连接均使用该 schema，不回退到 `public`。当前 migration history 是单一基线，开发和联调环境可重建数据库后直接执行 `alembic upgrade head`。SQLite 测试将 schema 映射为空。稳定平台配置使用 `scripts.seed_base` 幂等写入，管理员账号仍由 `scripts.seed_admin` 单独创建。
 
 ```bash
 TEST_DATABASE_URL=postgresql+asyncpg://admin:admin123@localhost:25432/enterprise_backend_test \
@@ -69,6 +69,7 @@ TEST_REDIS_URL=redis://localhost:26379/15 uv run pytest
 docker compose --profile app up -d --build
 docker compose --profile app ps -a    # migrate 应为 Exited (0)，api 为 healthy
 # 全新库没有管理员，先创建一个（无输出即成功；省略 ADMIN_PASSWORD 则交互输入密码）
+docker compose --profile app run --rm api python -m scripts.seed_base
 docker compose --profile app run --rm -e ADMIN_PASSWORD='<密码>' api python -m scripts.seed_admin <用户名> <邮箱>
 ```
 
@@ -96,12 +97,13 @@ docker compose --profile app run --rm -e ADMIN_PASSWORD='<密码>' api python -m
 用户接口需要权限,首个管理员无法通过 API 创建,用脚本引导(可重复执行;admin 角色会被授予表里的全部权限):
 
 ```bash
+uv run python -m scripts.seed_base
 uv run python -m scripts.seed_admin <username> <email>   # 密码走 ADMIN_PASSWORD 环境变量或交互输入
 ```
 
 初始化参数复用用户创建接口的用户名、邮箱和密码校验,非法输入在任何种子写入前拒绝,不会回显密码。重复执行也须提供合法参数;已有用户的邮箱和密码仍保持原值。
 
-权限存在 `permission` 表里(`GET/POST /permissions` 管理);权限码统一三段式 `<module>:<resource>:<action>`(如 `admin:user:create`,小写字母/数字/下划线),同一合法权限码可由多个路由独立声明。路由加 `dependencies=[Depends(require_permission("admin:user:read"))]` 即可鉴权,无权限返回 403 `FORBIDDEN`。格式错误会在导入时抛 `ValueError`;但码没写进 seed 或库里时只会让所有人 403,`tests/core/test_permission_code.py` 会检查路由用到的码与 `INITIAL_PERMISSIONS` 完全一致。新增权限码后重跑一次 `scripts.seed_admin` 即可挂给 admin 角色。
+权限存在 `permission` 表里(`GET/POST /permissions` 管理);权限码统一三段式 `<module>:<resource>:<action>`(如 `admin:user:create`,小写字母/数字/下划线),同一合法权限码可由多个路由独立声明。路由加 `dependencies=[Depends(require_permission("admin:user:read"))]` 即可鉴权,无权限返回 403 `FORBIDDEN`。格式错误会在导入时抛 `ValueError`;但码没写进 seed 或库里时只会让所有人 403,`tests/core/test_permission_code.py` 会检查路由用到的码与 `INITIAL_PERMISSIONS` 完全一致。新增权限码后重跑一次 `scripts.seed_base` 即可挂给 admin 角色。
 模型关系:User ↔ user_role ↔ Role ↔ role_permission ↔ Permission。
 
 用户管理（改资料、启停、改密码、重置密码）：停用用户和改/重置密码都会撤销该用户全部 refresh 会话。**保留管理员**：停用用户、改用户角色、改角色权限这三种操作，如果会让系统里没有任何活跃用户拥有 `admin:role:set_permissions`，返回 409 并回滚。角色仍绑定用户时不能删除（409）。并发保护、会话索引寿命及权限复用的稳定边界见[后台加固合同](docs/superpowers/specs/2026-10-26-repository-review-hardening-design.md)。
@@ -123,7 +125,7 @@ uv run python -m scripts.seed_admin <username> <email>   # 密码走 ADMIN_PASSW
 - 菜单可见**不等于**有权访问，接口鉴权仍由路由上的 `require_permission` 负责。
 - `hidden` 菜单（详情页等）有权限时照常返回，前端据 `meta.hidden` 决定是否进侧边栏；目录下没有可见子项时整体不返回。
 - 顶级菜单 `path` 以 `/` 开头，子级是相对路径；`name` 全局唯一；管理接口 `/api/v1/menus`（`admin:menu:*`）。
-- 初始菜单在 `scripts/seed_admin.py` 的 `INITIAL_MENUS`，按 `name` 幂等写入、不覆盖已有；升级后重跑一次 seed 即可补上新菜单和新权限码。
+- 初始菜单在 `scripts/seed_data.py` 的 `INITIAL_MENUS`，按 `name` 幂等写入、不覆盖已有；升级后重跑一次 seed 即可补上新菜单和新权限码。
 
 ### 8. 目录结构（Controller / Service / Model 三层）
 
@@ -145,7 +147,7 @@ enterprise-backend/
     tasks/               # Celery，可单独部署 worker
   migrations/            # Alembic（文件名 YYYY-MM-DD_slug）
   tests/                 # 镜像 app/ 结构；architecture/ 放分层约束
-  scripts/               # lint.sh、seed_admin.py（管理员 / 权限 / 菜单种子）、rename_project.sh
+  scripts/               # lint.sh、seed_base.py（平台配置种子）、seed_admin.py（管理员账号）、rename_project.sh
   Dockerfile  docker-compose.yml  .github/workflows/ci.yml
 ```
 

@@ -659,9 +659,9 @@ curl --noproxy '*' --fail --head http://100.96.0.2:18081/
 
 PostgreSQL 固定使用 `enterprise_backend` schema；数据库名称与 schema 是两个独立概念，`DATABASE_URL` 仍连接原数据库。`app.database.create_database_engine` 统一给 API、可靠发送器及各 Celery 数据库连接设置会话 `search_path=enterprise_backend`，ORM 元数据也显式限定 schema。没有新增环境变量，不要对共享数据库执行全局 `ALTER DATABASE/ROLE ... SET search_path`。SQLite 测试通过 schema 映射继续使用无 schema 表。
 
-在线 Alembic 入口在同一事务中校验旧库归属、创建 schema、移动现有表，再运行所选制品的迁移，版本表同时移入新 schema。历史 revision 不重写，schema 隔离的搬迁基线仍为 `a023a20261024`；2026-10-27 部署记录的 head 为 `a6d464b20ab7`，当前此前统一历史收尾版本为 `integrationhistorycontract`，制品 A 则必须停在 `integrationhistoryauthority`。搬迁旧基线的白名单仍为 `user`、`role`、`permission`、`user_role`、`role_permission`、`menu`、`audit_logs`、`audit_logs_archive`、`reliable_message`、`transport_task`、`callback_receipt`、`callback_snapshot`，另含 `alembic_version`，不代表最终运行模型仍包含旧收据/快照表。`ALTER TABLE SET SCHEMA` 原地保留数据及对象身份，所属索引和序列随表移动。
+当前 Alembic 使用单一 schema 基线。开发和联调环境重建数据库后执行 `alembic upgrade head`，再执行 `python -m scripts.seed_base` 恢复稳定平台配置。该流程不迁移历史运行数据，不执行旧 revision 验证。
 
-- 仅自动搬迁版本为 `a023a20261024` 且白名单完整的旧 public 库。更早的旧库须先使用旧代码升级到该基线；不按完整白名单猜测历史版本的表归属。缺表、目标同名表冲突或等待锁超过 5 秒时整笔回滚，不覆盖、不合并、不清空。
+- 当前开发和联调环境允许重建数据库。联调环境重建前应单独导出并恢复基础配置，密钥和运行数据不写入 seed。
 - 新库直接在独立 schema 建表。未知 revision 的 public 版本表视为其他系统所有，不读取为项目迁移进度、不移动；只读 `current`/`check` 不触发搬迁。已有项目 schema 版本表后不再扫描 public 同名表。
 - `public` 中的其他表（包括未纳入当前 ORM 的历史 `inbound_receipt`、`inbound_snapshot`）不移动、不删除。项目白名单不能替代人工确认旧库确属本项目；混合来源或手工改过 ledger 的库先人工核对。
 - PostgreSQL 通过 Alembic CLI 在线执行，不支持 `--sql` 或没有 CLI 命令上下文的 Python API 调用：无法确定操作及在线检查归属和冲突时明确失败。`downgrade` 仅回退业务 revision，不把 schema 迁回 public；旧版应用不能直接连接迁移后的表。回退应用前须单独制定并批准反向迁移，禁止用 `stamp` 伪造完成。

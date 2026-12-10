@@ -111,7 +111,7 @@ def pg_url():
         pytest.skip("设置 TEST_DATABASE_URL 指向独立测试库后运行 PostgreSQL 测试")
     from tests.migration_helpers import upgrade_postgres_to_head
 
-    upgrade_postgres_to_head(url)
+    asyncio.run(upgrade_postgres_to_head(url))
     return url
 
 

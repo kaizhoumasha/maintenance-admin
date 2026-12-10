@@ -55,7 +55,6 @@ uv run pytest --collect-only -q --test-lane=1/10
 CI 的每个矩阵任务有自己的 PostgreSQL 和 Redis 服务，因此任务之间可以使用相同库名和 Redis DB 号。
 在该任务服务内为这些迁移回归分别创建空库：
 
-- `TEST_HISTORY_MIGRATION_DATABASE_URL`：执行本次历史改造的 PostgreSQL 补录与迁移证明。
 - `TRANSPORT_OWNER_MIGRATION_DATABASE_URL`：执行相关 Transport 原归属与位置证据迁移回归。
 - `SMT_AUTO_MIGRATION_DATABASE_URL`：执行 SMT AUTO 出库切换与迁移回归。
 
