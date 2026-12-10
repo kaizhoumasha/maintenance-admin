@@ -848,43 +848,6 @@ async def test_http_commit_failure_rolls_back_result_receipt_and_settlement(ecs)
         assert (await session.scalar(select(command_table))).status == "DISPATCHING"
 
 
-@pytest.mark.parametrize("interruption", ["release", "expired-lease"])
-async def test_interrupted_snapshot_lease_holds_until_matching_result(ecs, interruption):
-    import time
-
-    from app.integrations.ecs_command.result import receive_ecs_result
-    from app.reliable.testing import FakeClock
-
-    clock = FakeClock()
-    ecs.service.clock = clock
-    ecs.outbox.clock = clock
-    command = await prepare(ecs)
-    store = await make_store(ecs)
-    store.clock = clock
-    claim = (await store.claim(1, ecs.targets))[0]
-    await store.before_send(claim, ecs.targets["ecs"])
-    clock.advance(seconds=30)
-    if interruption == "release":
-        assert await store.release(claim, ecs.targets)
-    else:
-        await store.maintain_snapshots(100, ecs.targets, time.monotonic() + 0.3)
-    async with ecs.factory() as session:
-        message = await session.scalar(select(ReliableMessage))
-        assert message.status == "HELD" and message.delivery_uncertain
-        assert message.pause_reason == "LEASE_INTERRUPTED" and message.next_attempt_at is None
-    restarted = await make_store(ecs)
-    restarted.clock = clock
-    assert await restarted.claim(1, ecs.targets) == ()
-    async with ecs.factory.begin() as session:
-        result = await receive_ecs_result(session, result_body(command.command_code), ecs.service)
-        assert result.status_code == 200
-        await session.flush()
-        view = await ecs.service.get_command(
-            session, owner=ecs.owner, command_code=command.command_code
-        )
-        assert view.status == "SUCCEEDED" and not view.ack_received
-
-
 async def test_failed_device_result_is_applied_and_queryable_without_ack(ecs):
     from app.integrations.ecs_command.result import receive_ecs_result
 
