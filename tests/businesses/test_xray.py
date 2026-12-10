@@ -1972,10 +1972,9 @@ async def test_departure_wait_reuses_original_and_implicit_entry_requires_vacanc
 
 
 @pytest.mark.parametrize("xray", ["CTU03"], indirect=True)
-@pytest.mark.parametrize("runtime_authority", [False, True])
 @pytest.mark.parametrize("after_gate", [False, True])
 async def test_ctu03_late_result_fences_queued_explicit_replace(
-    xray, callback_store, monkeypatch, runtime_authority, after_gate
+    xray, callback_store, monkeypatch, after_gate
 ):
     from datetime import UTC, datetime, timedelta
 
@@ -1983,7 +1982,6 @@ async def test_ctu03_late_result_fences_queued_explicit_replace(
     from app.models import ReliableMessage, TransportTask
     from app.reliable.store import cleanup_terminal
 
-    monkeypatch.setattr(get_settings(), "INTEGRATION_RUNTIME_AUTHORITY", runtime_authority)
     x = xray
     inbound = await ready_rack_put(x)
     await placed(x, inbound)
@@ -2106,7 +2104,6 @@ async def test_ctu03_gate_locks_original_after_point_reassignment(
     x = xray
     if x.dialect != "postgresql":
         pytest.skip("requires PostgreSQL transaction locks")
-    monkeypatch.setattr(get_settings(), "INTEGRATION_RUNTIME_AUTHORITY", True)
     inbound = await ready_rack_put(x)
     await placed(x, inbound)
     await x.drain()

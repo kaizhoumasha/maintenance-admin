@@ -50,7 +50,7 @@ async def test_membership_change_during_resolution_rolls_back_without_a_receipt(
     from app.core.errors import AppError
     from app.integrations.ecs_callback.envelope import EcsEventEnvelope
     from app.integrations.ecs_callback.receiver import event_identity, receive_ecs_event
-    from app.models import Device, IntegrationExchange
+    from app.models import CallbackReceipt, Device
 
     factory, code = asset_pg
     async with factory.begin() as session:
@@ -101,14 +101,11 @@ async def test_membership_change_during_resolution_rolls_back_without_a_receipt(
             )
             assert (
                 await session.scalar(
-                    select(IntegrationExchange.receipt_id)
+                    select(CallbackReceipt.receipt_id)
+                    .where(CallbackReceipt.active.is_(True))
                     .where(
-                        IntegrationExchange.role == "RECEIPT",
-                        IntegrationExchange.receipt_active.is_(True),
-                    )
-                    .where(
-                        IntegrationExchange.operation == "ecs.event",
-                        IntegrationExchange.operation_id == identity,
+                        CallbackReceipt.operation == "ecs.event",
+                        CallbackReceipt.operation_id == identity,
                     )
                 )
                 is None

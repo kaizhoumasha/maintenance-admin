@@ -4,8 +4,6 @@ from pathlib import Path
 from alembic.script import ScriptDirectory
 from sqlalchemy import inspect, text
 
-from app.core.config import get_settings
-
 PREVIOUS_QUERY_REVISION = "http_exchange_query_views"
 QUERY_REVISION = "http_exchange_initiator"
 LEGACY_TABLES = ("integration_exchange", "integration_record", "integration_reference")
@@ -23,7 +21,7 @@ def query_revisions() -> tuple[str, ...]:
 
 
 def enabled() -> bool:
-    return get_settings().INTEGRATION_RUNTIME_AUTHORITY
+    return True
 
 
 def check_reconciled(connection, *, use_runtime, query_revision=QUERY_REVISION):
@@ -70,7 +68,7 @@ def check_reconciled(connection, *, use_runtime, query_revision=QUERY_REVISION):
         )
     if not use_runtime:
         if retired or fences or (has_runtime_tables or present) and present != len(LEGACY_TABLES):
-            raise RuntimeError("database requires INTEGRATION_RUNTIME_AUTHORITY=true")
+            raise RuntimeError("database is not in the pre-runtime migration state")
         # HTTP capture also runs in legacy authority mode.
         if query_revision == QUERY_REVISION and _has_http_direction(connection):
             raise RuntimeError("HTTP exchanges require the initiator migration")
@@ -157,5 +155,10 @@ def _require_current_schema(connection):
 async def require_reconciled(factory):
     async with factory() as session:
         connection = await session.connection()
-        await connection.run_sync(check_reconciled, use_runtime=enabled())
+        has_ledger = await connection.run_sync(
+            lambda sync: inspect(sync).has_table("alembic_version")
+        )
+        if connection.dialect.name == "sqlite" and not has_ledger:
+            return
+        await connection.run_sync(check_reconciled, use_runtime=True)
         await connection.run_sync(_require_current_schema)

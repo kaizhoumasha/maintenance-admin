@@ -38,13 +38,10 @@ async def test_applied_pick_reconciliation_remains_readable_for_material_flow():
     )
 
 
-@pytest.mark.parametrize("runtime_authority", [False, True])
 @pytest.mark.parametrize("correction", ["recorded", "missing", "different_slot", "valid_old"])
 async def test_return_face_pick_requires_recorded_correction_of_invalid_ready(
-    outbound_host, monkeypatch, runtime_authority, correction
+    outbound_host, monkeypatch, correction
 ):
-    from app.core.config import get_settings
-
     host = outbound_host
     operation = "outbound.return_rack.work_plan@v1"
     ready = dict(
@@ -66,15 +63,6 @@ async def test_return_face_pick_requires_recorded_correction_of_invalid_ready(
         else {**ready, "reel_thickness": None, "reel_diameter": None}
     )
     racks, member_id, _ = await return_face(host, ready=original_reply, consume=False)
-    if runtime_authority:
-        from app.models import EcsCommand, EcsResultEvidence, IntegrationReference
-
-        async with host.factory.kw["bind"].begin() as connection:
-            for model in (IntegrationReference, IntegrationRecord, IntegrationExchange):
-                await connection.run_sync(model.__table__.drop)
-            for model in (EcsCommand, EcsResultEvidence):
-                await connection.run_sync(model.__table__.create)
-    monkeypatch.setattr(get_settings(), "INTEGRATION_RUNTIME_AUTHORITY", runtime_authority)
     from sqlalchemy.ext.asyncio import async_sessionmaker
 
     from app.businesses.smt_auto.service import SmtAutoService
@@ -143,6 +131,8 @@ async def test_return_face_pick_requires_recorded_correction_of_invalid_ready(
 
 @pytest.mark.parametrize("event_first", [False, True])
 async def test_return_rack_pick_uses_independent_platform_scan(outbound_host, event_first):
+    from app.models import EcsCommand
+
     host = outbound_host
     _, _, plate_id = await return_face(host)
     async with host.factory.begin() as session:
@@ -189,14 +179,7 @@ async def test_return_rack_pick_uses_independent_platform_scan(outbound_host, ev
         assert decision.request_data["slot_id"] == "S1"
         assert decision.request_data["barcode"] == "原始料盘," * 60
         assert decision.request_data["scanned_at"] == 88
-        assert (
-            await session.scalar(
-                select(func.count())
-                .select_from(IntegrationExchange)
-                .where(IntegrationExchange.role == "ECS_COMMAND")
-            )
-            == 1
-        )
+        assert await session.scalar(select(func.count()).select_from(EcsCommand)) == 1
 
 
 @pytest.mark.parametrize("event_first", [False, True])
@@ -240,19 +223,16 @@ async def test_return_rack_scan_conflict_waits_for_linked_correction(outbound_ho
 
 @pytest.mark.parametrize("next_mode", ["NO_WORK", "valid", "wrong_face", "repeat_slot", "ng"])
 async def test_return_face_original_pick_and_final_target(outbound_host, next_mode):
+    from app.models import EcsCommand
+
     host = outbound_host
     racks, member_id, plate_id = await return_face(host)
     async with host.factory.begin() as session:
         plate = await host.outbound.advance(session, work_line_id=1, plate_id=plate_id, now_ms=50)
         assert plate.pick_command_code
         pick_code = plate.pick_command_code
-        command = await session.scalar(
-            select(IntegrationExchange).where(
-                IntegrationExchange.role == "ECS_COMMAND",
-                IntegrationExchange.command_code == pick_code,
-            )
-        )
-        raw = json.loads(await read_history_body(session, (command).request_record_id))
+        command = await session.get(EcsCommand, pick_code)
+        raw = json.loads(command.request_wire)
         assert raw["params"]["source"]["location_id"] == "STATION_B"
         assert raw["params"]["source"]["rack_layer"] == "2"
         assert raw["params"]["source"]["reel_diameter"] == 13
@@ -276,17 +256,10 @@ async def test_return_face_original_pick_and_final_target(outbound_host, next_mo
             )
             put_code = plate.put_command_code
             assert put_code
-            command = await session.scalar(
-                select(IntegrationExchange).where(
-                    IntegrationExchange.role == "ECS_COMMAND",
-                    IntegrationExchange.command_code == put_code,
-                )
-            )
+            command = await session.get(EcsCommand, put_code)
             line = await session.get(WorkLine, 1)
             assert command.device_code == line.device_bindings["BIN_ARM"]
-            assert json.loads(await read_history_body(session, (command).request_record_id))[
-                "params"
-            ] == dict(
+            assert json.loads(command.request_wire)["params"] == dict(
                 source=dict(location_id="STATION_SCAN", location_type="SCAN_PLATFORM"),
                 target=dict(location_id="STATION_NG", location_type="SCAN_NG"),
             )
@@ -328,15 +301,10 @@ async def test_return_face_original_pick_and_final_target(outbound_host, next_mo
         plate = await host.outbound.advance(session, work_line_id=1, plate_id=plate_id, now_ms=70)
         assert plate.put_command_code
         put_code = plate.put_command_code
-        command = await session.scalar(
-            select(IntegrationExchange).where(
-                IntegrationExchange.role == "ECS_COMMAND",
-                IntegrationExchange.command_code == put_code,
-            )
-        )
-        target = json.loads(await read_history_body(session, (command).request_record_id))[
-            "params"
-        ]["target"]
+        from app.models import EcsCommand
+
+        command = await session.get(EcsCommand, put_code)
+        target = json.loads(command.request_wire)["params"]["target"]
         assert target["reel_thickness"] == 15.3
         assert target["reel_diameter"] == 13
         assert target["rack_layer"] == "4"

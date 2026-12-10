@@ -114,12 +114,6 @@ async def store(url, *, owner="owner"):
             await conn.execute(RackJob.__table__.delete())
             await conn.execute(ReliableMessage.__table__.delete())
             await conn.execute(TransportTask.__table__.delete())
-            from app.models import IntegrationExchange
-            from tests.helpers import clear_integration_history
-
-            await clear_integration_history(
-                conn, list(await conn.scalars(select(IntegrationExchange.id)))
-            )
             await conn.run_sync(metadata.drop_all)
             if pg:
                 await conn.execute(DropSchema(schema))

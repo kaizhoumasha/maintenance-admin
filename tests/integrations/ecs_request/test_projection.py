@@ -2,15 +2,13 @@ import json
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
-import pytest
 from sqlalchemy import CheckConstraint, select
 
 from app.core.identifiers import uuid7
-from app.integrations import callback_receipts
 from app.integrations.callback_receipts import insert_receipt
 from app.integrations.ecs_request.receiver import EcsRequestResponse
 from app.integrations.http_exchanges import capture_callback
-from app.models import EcsHttpExchange, IntegrationExchange
+from app.models import CallbackReceipt, EcsHttpExchange
 
 
 def test_ecs_http_exchange_allows_request_interaction_kind():
@@ -18,11 +16,9 @@ def test_ecs_http_exchange_allows_request_interaction_kind():
     assert any("REQUEST" in str(check.sqltext) for check in checks)
 
 
-@pytest.mark.parametrize("runtime", [False, True])
 async def test_ecs_request_receipt_uses_event_digest_identity_kind(
-    callback_store, monkeypatch, runtime
+    callback_store,
 ):
-    monkeypatch.setattr(callback_receipts, "enabled", lambda: runtime)
     operation_id = str(uuid7())
     async with callback_store.begin() as session:
         await insert_receipt(
@@ -43,13 +39,11 @@ async def test_ecs_request_receipt_uses_event_digest_identity_kind(
             interaction_kind="REQUEST",
             defer_response=True,
         )
-    if runtime:
-        pytest.skip("runtime authority stores identity_kind outside IntegrationExchange")
     async with callback_store() as session:
         row = await session.scalar(
-            select(IntegrationExchange).where(IntegrationExchange.operation_id == operation_id)
+            select(CallbackReceipt).where(CallbackReceipt.operation_id == operation_id)
         )
-        assert row.identity_kind == "EVENT_DIGEST"
+        assert row is not None and row.protocol == "ecs-request"
 
 
 async def test_ecs_request_callback_projects_request_type(monkeypatch):

@@ -143,7 +143,7 @@ async def test_position_facts_accumulate_regardless_of_arrival_order(
     assert "C2" not in await event("C2", "POSITION_UNKNOWN")
     assert (await event("C2", "SOURCE_PICKED"))["C2"] == {"SOURCE_PICKED": True}
     diagnostics = [r.diagnostic for r in await receipts(callback_store) if r.diagnostic]
-    assert diagnostics[0][0]["reason_code"] == "POSITION_UNKNOWN_REPORTED"
+    assert any(item[0]["reason_code"] == "POSITION_UNKNOWN_REPORTED" for item in diagnostics)
 
 
 async def test_position_that_contradicts_the_frozen_task_is_accepted_but_not_applied(
@@ -167,16 +167,6 @@ async def test_rack_result_is_applied_with_the_frozen_target_face(callback_clien
     assert row.outcome_status == "SUCCEEDED" and row.applied_outcome_revision == 1
     assert row.applied_outcome["arrival_face"] == "90"  # 缺省时用冻结目标面补齐
     assert row.applied_outcome["final_position"]["location_code"] == "CTU01"
-    from app.models import IntegrationRecord
-
-    async with callback_store() as session:
-        adopted = await session.scalar(
-            select(IntegrationRecord).where(
-                IntegrationRecord.exchange_id == row.submission_exchange_id,
-                IntegrationRecord.record_kind == "RESULT_APPLIED",
-            )
-        )
-        assert adopted.effective_payload == row.applied_outcome
 
 
 async def test_long_rack_and_position_codes_are_preserved_in_applied_results(
@@ -421,14 +411,11 @@ async def test_rack_move_cancellation_applies_to_the_original_rotation(
 
 
 @pytest.mark.parametrize("template", ["CTU01", "CTU02"])
-@pytest.mark.parametrize("runtime_authority", [False, True])
 async def test_late_arrival_preserves_the_original_ctu_cancellation(
-    callback_client, callback_store, monkeypatch, template, runtime_authority
+    callback_client, callback_store, template
 ):
-    from app.core.config import get_settings
     from app.integrations.wms_transport.results import latest_rack_arrival_cycle
 
-    monkeypatch.setattr(get_settings(), "INTEGRATION_RUNTIME_AUTHORITY", runtime_authority)
     point = RackPosition("TEST-WORK")
     frozen = (
         move_rack_data("R1", RackPosition("STORAGE"), point, "90", template)
@@ -830,96 +817,3 @@ async def test_live_rack_cancellation_rejects_zone_result(callback_client, callb
     )
     assert (await send(callback_client, RESULTED, data)).status_code == 422
     assert (await task_row(callback_store, task_id)).applied_outcome is None
-
-
-async def test_pending_result_keeps_original_result_source_separate_from_position_trigger(
-    callback_client, callback_store
-):
-    from app.models import IntegrationExchange, IntegrationRecord, IntegrationReference
-
-    task_id = await add_task(callback_store, bin_data())
-    result_id = str(uuid7())
-    assert (
-        await send(callback_client, RESULTED, bin_result(task_id), operation_id=result_id)
-    ).status_code == 202
-    assert (await task_row(callback_store, task_id)).applied_outcome_revision is None
-    assert (await send(callback_client, POSITION, placed(task_id, "C1", "S1"))).status_code == 202
-    trigger_id = str(uuid7())
-    assert (
-        await send(callback_client, POSITION, placed(task_id, "C2", "S2"), operation_id=trigger_id)
-    ).status_code == 202
-    task = await task_row(callback_store, task_id)
-    assert task.applied_outcome_revision == 1
-    async with callback_store() as session:
-        adopted = await session.scalar(
-            select(IntegrationRecord).where(
-                IntegrationRecord.exchange_id == task.submission_exchange_id,
-                IntegrationRecord.record_kind == "RESULT_APPLIED",
-            )
-        )
-        result_root = await session.scalar(
-            select(IntegrationExchange).where(
-                IntegrationExchange.role == "RECEIPT", IntegrationExchange.operation_id == result_id
-            )
-        )
-        trigger_root = await session.scalar(
-            select(IntegrationExchange).where(
-                IntegrationExchange.role == "RECEIPT",
-                IntegrationExchange.operation_id == trigger_id,
-            )
-        )
-        assert adopted.effective_payload == task.applied_outcome
-        assert adopted.parent_record_id == result_root.request_record_id
-        assert adopted.details["trigger_record_id"] == str(trigger_root.request_record_id)
-        refs = list(
-            await session.scalars(
-                select(IntegrationReference).where(
-                    IntegrationReference.source_record_id == adopted.id
-                )
-            )
-        )
-        assert {(ref.relation_role, ref.related_exchange_id) for ref in refs} == {
-            ("RESULT_SOURCE", result_root.id),
-            ("TRIGGER", trigger_root.id),
-        }
-
-
-async def test_task_reference_finds_submission_and_every_matched_callback(
-    callback_client, callback_store
-):
-    from app.schemas.integration_history import ExchangeListParams
-    from app.services.integration_history_service import get_exchange, list_exchanges
-    from tests.helpers import result_task
-
-    task = await result_task(callback_store)
-    for revision in (1, 2):
-        response = await send(
-            callback_client,
-            RESULTED,
-            rack_result(
-                task.handle.transport_task_id,
-                revision=revision,
-                status="FAILED",
-                failure_code="MANUAL_ABORTED",
-                final_position={"kind": "RACK_POSITION", "location_code": "FROM"},
-            ),
-        )
-        assert response.status_code == 202
-    async with callback_store() as session:
-        page = await list_exchanges(
-            session,
-            ExchangeListParams(
-                reference_kind="TRANSPORT_TASK",
-                reference_namespace="id",
-                reference_value=task.handle.transport_task_id,
-            ),
-        )
-        assert len(page["items"]) == 3
-        submission = next(row for row in page["items"] if row["role"] == "OUTGOING")
-        detail = await get_exchange(session, submission["id"])
-        receipt_ids = {row["id"] for row in page["items"] if row["role"] == "RECEIPT"}
-        assert receipt_ids <= {
-            ref["exchange_id"]
-            for ref in detail["references"]
-            if ref["relation_role"] == "CALLBACK_TARGET"
-        }

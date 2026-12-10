@@ -273,10 +273,6 @@ class MessageStore:
                 return
         total, unsent, declined = await self.records.dispatch_attempt_summary(session, claim=claim)
         gate_count = row.dispatch_attempt_count
-        if gate_count is None or total > gate_count:
-            gate_count = await self.records.legacy_dispatch_gate_count(
-                session, claim=claim, row=row
-            )
         if total == gate_count:
             row.dispatch_attempt_count = gate_count
             if declined and total == unsent + declined:

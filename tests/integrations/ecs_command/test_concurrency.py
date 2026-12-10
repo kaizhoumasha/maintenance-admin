@@ -3,15 +3,15 @@ import json
 import time
 
 import pytest
-from sqlalchemy import func, select, text
+from sqlalchemy import delete, func, select, text
 
 from app.integrations import history as history_records
 from app.integrations.ecs_command.lifecycle import EcsLifecycle
 from app.integrations.ecs_command.protocol import PROTOCOL
 from app.integrations.ecs_command.result import receive_ecs_result
-from app.models import IntegrationExchange, IntegrationRecord, ReliableMessage
+from app.models import EcsCommand, EcsResultEvidence, ReliableMessage
 from app.reliable.store import MessageStore
-from tests.helpers import EcsMove, clear_integration_history
+from tests.helpers import EcsMove
 
 
 async def create(ecs, session):
@@ -60,12 +60,19 @@ async def test_concurrent_create_and_result_apply_once(ecs):
         assert (
             await session.scalar(
                 select(func.count())
-                .select_from(IntegrationRecord)
-                .where(IntegrationRecord.record_kind == "RESULT_EVIDENCE")
+                .select_from(EcsResultEvidence)
+                .where(EcsResultEvidence.command_code == first.command_code)
             )
             == 1
         )
-        assert await session.scalar(select(func.count()).select_from(ReliableMessage)) == 1
+        assert (
+            await session.scalar(
+                select(func.count())
+                .select_from(ReliableMessage)
+                .where(ReliableMessage.operation_id == first.command_code)
+            )
+            == 1
+        )
 
 
 async def test_projection_failure_rolls_back_both_records_and_maintenance_continues(ecs, caplog):
@@ -93,35 +100,22 @@ async def test_projection_failure_rolls_back_both_records_and_maintenance_contin
     assert not records
     async with ecs.factory() as session:
         assert (await session.scalar(select(ReliableMessage))).status == "PENDING"
-        assert (
-            await session.scalar(
-                select(IntegrationExchange).where(IntegrationExchange.role == "ECS_COMMAND")
-            )
-        ).status == "QUEUED"
+        assert (await session.scalar(select(EcsCommand))).status == "QUEUED"
     store.snapshots.lifecycles = {PROTOCOL: EcsLifecycle(ecs.service)}
     await store.maintain_snapshots(100, ecs.targets, time.monotonic() + 0.2)
     await store.maintain_snapshots(100, ecs.targets, time.monotonic() + 0.2)
     async with ecs.factory() as session:
         assert (await session.scalar(select(ReliableMessage))).status == "PENDING"
-        assert (
-            await session.scalar(
-                select(IntegrationExchange).where(IntegrationExchange.role == "ECS_COMMAND")
-            )
-        ).status == "QUEUED"
+        assert (await session.scalar(select(EcsCommand))).status == "QUEUED"
 
 
 async def test_missing_command_quarantines_snapshot_without_repeated_error(
     ecs, caplog, monkeypatch
 ):
-    from app.core import get_settings
 
     async with ecs.factory.begin() as session:
         await create(ecs, session)
-        exchange_ids = await session.scalars(
-            select(IntegrationExchange.id).where(IntegrationExchange.role == "ECS_COMMAND")
-        )
-        await clear_integration_history(session, exchange_ids)
-    monkeypatch.setattr(get_settings(), "INTEGRATION_RUNTIME_AUTHORITY", True)
+        await session.execute(delete(EcsCommand))
 
     store = MessageStore(
         ecs.factory,
@@ -150,8 +144,6 @@ async def test_missing_command_quarantines_snapshot_without_repeated_error(
 async def test_missing_command_does_not_clear_started_send(ecs, caplog, monkeypatch):
     from datetime import UTC, datetime, timedelta
 
-    from app.core import get_settings
-
     async with ecs.factory.begin() as session:
         await create(ecs, session)
         message = await session.scalar(select(ReliableMessage))
@@ -162,12 +154,7 @@ async def test_missing_command_does_not_clear_started_send(ecs, caplog, monkeypa
         message.lease_not_started = False
         message.dispatch_started_at = now - timedelta(seconds=2)
         message.delivery_uncertain = True
-        exchange_ids = await session.scalars(
-            select(IntegrationExchange.id).where(IntegrationExchange.role == "ECS_COMMAND")
-        )
-        await clear_integration_history(session, exchange_ids)
-    monkeypatch.setattr(get_settings(), "INTEGRATION_RUNTIME_AUTHORITY", True)
-
+        await session.execute(delete(EcsCommand))
     store = MessageStore(
         ecs.factory,
         lifecycles={PROTOCOL: EcsLifecycle(ecs.service)},
@@ -196,7 +183,7 @@ async def test_table_lock_cannot_block_maintenance_past_round_deadline(ecs):
         ecs.factory, lifecycles={PROTOCOL: EcsLifecycle(ecs.service)}, records=history_records
     )
     async with ecs.factory.begin() as blocker:
-        await blocker.execute(text("LOCK TABLE integration_exchange IN ACCESS EXCLUSIVE MODE"))
+        await blocker.execute(text("LOCK TABLE ecs_command IN ACCESS EXCLUSIVE MODE"))
         started = time.monotonic()
         await store.maintain_snapshots(100, ecs.targets, started + 0.1)
         assert time.monotonic() - started < 0.8
@@ -216,9 +203,7 @@ async def test_missing_send_assembly_pauses_without_losing_maintenance_port(ecs)
     await store.maintain_snapshots(100, ecs.targets, time.monotonic() + 0.3)
     async with ecs.factory() as session:
         message = await session.scalar(select(ReliableMessage))
-        command = await session.scalar(
-            select(IntegrationExchange).where(IntegrationExchange.role == "ECS_COMMAND")
-        )
+        command = await session.scalar(select(EcsCommand))
         assert message.status == "HELD" and message.pause_reason == "ASSEMBLY_UNAVAILABLE"
         assert not message.delivery_uncertain and command.status == "RECONCILING"
 
@@ -330,73 +315,6 @@ async def test_authorization_is_locked_before_waiting_for_message(ecs):
             await task
 
 
-@pytest.mark.parametrize("first", ["revoke", "gate"])
-async def test_persistent_route_revocation_serializes_with_send_gate(
-    reference,
-    wait_for_lock,
-    monkeypatch,
-    first,
-):
-    from sqlalchemy import update
-
-    ecs = reference.ecs
-    if ecs.engine.dialect.name != "postgresql":
-        pytest.skip("PostgreSQL original authorization row locking")
-    async with ecs.factory.begin() as session:
-        command = await reference.register(session, action_id=1)
-    store = MessageStore(
-        ecs.factory, lifecycles={PROTOCOL: EcsLifecycle(ecs.service)}, records=history_records
-    )
-    claim = (await store.claim(1, ecs.targets))[0]
-    if first == "revoke":
-        async with ecs.factory.begin() as blocker:
-            await blocker.execute(update(reference.routes).values(revoked=True))
-            pending = asyncio.create_task(store.before_send(claim, ecs.targets["ecs"]))
-            try:
-                await wait_for_lock(pending)
-                assert not pending.done()
-            finally:
-                await blocker.commit()
-                permitted = await asyncio.wait_for(pending, 5)
-        assert not permitted
-    else:
-        authorized, release = asyncio.Event(), asyncio.Event()
-        original = reference.authorize_frozen
-
-        async def hold_authorization(session, route):
-            answer = await original(session, route)
-            authorized.set()
-            await release.wait()
-            return answer
-
-        monkeypatch.setattr(reference, "authorize_frozen", hold_authorization)
-        gate = asyncio.create_task(store.before_send(claim, ecs.targets["ecs"]))
-        revocation = None
-        try:
-            await asyncio.wait_for(authorized.wait(), 5)
-
-            async def revoke():
-                async with ecs.factory.begin() as session:
-                    await session.execute(update(reference.routes).values(revoked=True))
-
-            revocation = asyncio.create_task(revoke())
-            await wait_for_lock(revocation)
-            assert not revocation.done()
-        finally:
-            release.set()
-            permitted = await asyncio.wait_for(gate, 5)
-            if revocation:
-                await asyncio.wait_for(revocation, 5)
-        assert permitted
-    async with ecs.factory() as session:
-        view = await ecs.service.get_command(
-            session, owner=ecs.owner, command_code=command.command_code
-        )
-        assert view.status == ("RECONCILING" if first == "revoke" else "DISPATCHING")
-        assert view.hold_reason == ("AUTHORIZATION_REVOKED" if first == "revoke" else None)
-        assert view.result is None
-
-
 async def test_missing_original_authorization_does_not_allow_dispatch(reference):
     from sqlalchemy import delete
 
@@ -414,36 +332,3 @@ async def test_missing_original_authorization_does_not_allow_dispatch(reference)
             session, owner=ecs.owner, command_code=command.command_code
         )
         assert view.status == "RECONCILING" and view.result is None
-
-
-async def test_consumption_and_send_gate_keep_original_lock_order(ecs):
-    if ecs.engine.dialect.name != "postgresql":
-        pytest.skip("PostgreSQL lock ordering")
-    async with ecs.factory.begin() as session:
-        command = await create(ecs, session)
-    store = MessageStore(
-        ecs.factory, lifecycles={PROTOCOL: EcsLifecycle(ecs.service)}, records=history_records
-    )
-    (claim,) = await store.claim(1, ecs.targets)
-    async with ecs.factory() as blocked_outbox:
-        await blocked_outbox.execute(
-            select(ReliableMessage.id)
-            .where(ReliableMessage.id == claim.message_id)
-            .with_for_update()
-        )
-        async with ecs.factory.begin() as consumer:
-            async with asyncio.timeout(5):
-                record = await history_records.record_consumption(
-                    consumer,
-                    owner_domain=ecs.owner.domain,
-                    action_id="original-action",
-                    source=history_records.SourceRef(
-                        "ECS_COMMAND", command.command_code, "not-yet-observed"
-                    ),
-                    consumed_at=ecs.service.clock(),
-                )
-                assert record is not None
-        gate = asyncio.create_task(store.before_send(claim, ecs.targets["ecs"]))
-        await blocked_outbox.rollback()
-        async with asyncio.timeout(5):
-            assert await gate

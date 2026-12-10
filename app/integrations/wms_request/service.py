@@ -11,10 +11,8 @@ from app.core import get_settings
 from app.core.clock import unix_ms
 from app.core.identifiers import validate_uuid7
 from app.core.strict_json import canonical_digest, json_object
-from app.integrations import history as history_records
 from app.integrations.model_payload import validated_model_payload
-from app.integrations.runtime_authority import enabled
-from app.models import IntegrationRecord, ReliableDeliveryAttempt, ReliableMessage
+from app.models import ReliableDeliveryAttempt, ReliableMessage
 from app.reliable import EnqueueResult, MessageDraft, MessageStatus, Outbox
 from app.reliable.config import parse_reliable_config, target_config_hint, targets_for_protocol
 from app.reliable.types import REPLACEMENT_PENDING
@@ -47,6 +45,8 @@ class WmsRequests:
     def outbox(self) -> Outbox:
         if self._outbox is None:
             targets = parse_reliable_config(get_settings()).targets
+            from app.integrations import history as history_records
+
             self._outbox = Outbox(targets, ADAPTERS, clock=self.clock, records=history_records)
         return self._outbox
 
@@ -204,18 +204,7 @@ class WmsRequests:
                 and not old.delivery_uncertain
                 and old.attempts == old.not_received_count
             ):
-                if enabled():
-                    opened = await session.get(ReliableDeliveryAttempt, (old.id, old.lease_id))
-                else:
-                    opened = await session.scalar(
-                        select(IntegrationRecord.id)
-                        .where(
-                            IntegrationRecord.exchange_id == old.exchange_id,
-                            IntegrationRecord.record_kind == "SEND_ATTEMPT_OPENED",
-                            IntegrationRecord.attempt_id == old.lease_id,
-                        )
-                        .limit(1)
-                    )
+                opened = await session.get(ReliableDeliveryAttempt, (old.id, old.lease_id))
                 if opened is None:
                     # The sender and recovery both use the same message lock.
                     old.status = MessageStatus.PENDING
@@ -248,21 +237,20 @@ class WmsRequests:
             or old.attempts != old.not_received_count
         ):
             return None
-        unexpected = old.replacement_blocked
-        if not enabled():
-            unexpected = await session.scalar(
-                select(IntegrationRecord.id)
-                .where(
-                    IntegrationRecord.exchange_id == old.exchange_id,
-                    IntegrationRecord.record_kind == "HTTP_RESPONSE_OBSERVED",
-                    or_(
-                        IntegrationRecord.protocol_verdict.is_(None),
-                        IntegrationRecord.protocol_verdict != "NOT_RECEIVED",
-                    ),
-                )
-                .limit(1)
+        unexpected = old.replacement_blocked or await session.scalar(
+            select(ReliableDeliveryAttempt.id)
+            .where(
+                ReliableDeliveryAttempt.message_id == old.id,
+                ReliableDeliveryAttempt.exchange_id == old.exchange_id,
+                ReliableDeliveryAttempt.response_state == "RESPONSE_OBSERVED",
+                or_(
+                    ReliableDeliveryAttempt.response_verdict.is_(None),
+                    ReliableDeliveryAttempt.response_verdict != "NOT_RECEIVED",
+                ),
             )
-        if unexpected:
+            .limit(1)
+        )
+        if unexpected is not None:
             return None
         ref = await self.send(session, payload, operation_id=replacement_operation_id)
         new = await session.get(ReliableMessage, ref.message_id)
@@ -273,32 +261,7 @@ class WmsRequests:
         old.pause_reason = "SUPERSEDED_BY_SCAN_CORRECTION"
         old.next_attempt_at = None
         old.updated_at = now
-        if enabled():
-            old.superseded_by_message_id = new.id
-            return ref
-        record = await history_records.write_record(
-            session,
-            draft=history_records.RecordDraft(
-                exchange_id=old.exchange_id,
-                record_kind="DELIVERY_TRANSITION",
-                event_key=f"SCAN_CORRECTION:{replacement_operation_id}",
-                direction="INTERNAL",
-                occurred_at=now,
-                application_state="ABANDONED",
-                details={"pause_reason": old.pause_reason, "request_id": replacement_operation_id},
-            ),
-        )
-        await history_records.write_reference(
-            session,
-            exchange_id=old.exchange_id,
-            reference_kind="EXCHANGE",
-            namespace="integration",
-            value=str(new.exchange_id),
-            relation_role="SUPERSEDED_BY",
-            created_at=now,
-            source_record_id=record,
-            related_exchange_id=new.exchange_id,
-        )
+        old.superseded_by_message_id = new.id
         return ref
 
     async def send(

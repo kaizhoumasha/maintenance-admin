@@ -3,7 +3,7 @@
 import pytest
 from sqlalchemy import select, update
 
-from app.models import IntegrationExchange, WorkLine
+from app.models import CallbackReceipt, WorkLine
 from tests.helpers import get_receipt_by_id
 
 
@@ -63,9 +63,8 @@ async def test_invalid_scan_is_rejected_without_business_acceptance(coarse_scan,
     async with scan.factory() as session:
         assert (
             await session.scalar(
-                select(IntegrationExchange.receipt_id).where(
-                    IntegrationExchange.role == "RECEIPT",
-                    IntegrationExchange.receipt_active.is_(True),
+                select(CallbackReceipt.receipt_id).where(
+                    CallbackReceipt.active.is_(True),
                 )
             )
             is None
@@ -112,9 +111,8 @@ async def test_storage_failure_rolls_back_receipt_scan_and_pending(coarse_scan):
     async with scan.factory() as session:
         assert (
             await session.scalar(
-                select(IntegrationExchange.receipt_id).where(
-                    IntegrationExchange.role == "RECEIPT",
-                    IntegrationExchange.receipt_active.is_(True),
+                select(CallbackReceipt.receipt_id).where(
+                    CallbackReceipt.active.is_(True),
                 )
             )
             is None
@@ -140,10 +138,10 @@ async def test_business_configuration_rejection_is_diagnostic_only(coarse_scan, 
     assert response.status_code == 200
     assert await scan.rows() == []
     async with scan.factory() as session:
+        from app.models import CallbackReceipt
+
         receipt = await session.scalar(
-            select(IntegrationExchange).where(
-                IntegrationExchange.role == "RECEIPT", IntegrationExchange.receipt_active.is_(True)
-            )
+            select(CallbackReceipt).where(CallbackReceipt.active.is_(True))
         )
         assert receipt.diagnostic == [{"reason_code": reason}]
 
@@ -191,18 +189,15 @@ async def test_scan_survives_public_receipt_cleanup_and_service_rebuild(coarse_s
     scan = coarse_scan
     body = scan.event()
     assert (await scan.post(body)).status_code == 200
-    original = (await scan.rows())[0]
+    (await scan.rows())[0]
     async with scan.factory.begin() as session:
+        from app.models import CallbackReceipt
+
         await session.execute(
             update(scan.table).values(pending=False, wait_reason="RETAINED_NEXT_STAGE_STATE")
         )
         await session.execute(
-            update(IntegrationExchange)
-            .where(
-                IntegrationExchange.role == "RECEIPT", IntegrationExchange.receipt_active.is_(True)
-            )
-            .values(receipt_active=False)
-            .where(IntegrationExchange.receipt_id == original["receipt_id"])
+            update(CallbackReceipt).where(CallbackReceipt.active.is_(True)).values(active=False)
         )
     retained = (await scan.rows())[0]
     scan.install()
@@ -212,10 +207,7 @@ async def test_scan_survives_public_receipt_cleanup_and_service_rebuild(coarse_s
     async with scan.factory() as session:
         assert (
             await session.scalar(
-                select(IntegrationExchange.receipt_id).where(
-                    IntegrationExchange.role == "RECEIPT",
-                    IntegrationExchange.receipt_active.is_(True),
-                )
+                select(CallbackReceipt.receipt_id).where(CallbackReceipt.active.is_(True))
             )
             is not None
         )
@@ -243,12 +235,10 @@ async def test_old_scan_does_not_follow_reassigned_device_after_receipt_cleanup(
     original = (await scan.rows())[0]
     async with scan.factory.begin() as session:
         await session.execute(
-            update(IntegrationExchange)
-            .where(
-                IntegrationExchange.role == "RECEIPT", IntegrationExchange.receipt_active.is_(True)
-            )
-            .values(receipt_active=False)
-            .where(IntegrationExchange.receipt_id == original["receipt_id"])
+            update(CallbackReceipt)
+            .where(CallbackReceipt.active.is_(True), CallbackReceipt.active.is_(True))
+            .values(active=False)
+            .where(CallbackReceipt.receipt_id == original["receipt_id"])
         )
         old = await session.get(WorkLine, scan.line_ids[0])
         new = await session.get(WorkLine, scan.line_ids[1])
@@ -298,10 +288,10 @@ async def test_unmatched_scan_acks_without_creating_business_work(coarse_scan, b
     assert (await scan.post(body)).status_code == 200
     assert await scan.rows() == []
     async with scan.factory() as session:
+        from app.models import CallbackReceipt
+
         receipt = await session.scalar(
-            select(IntegrationExchange).where(
-                IntegrationExchange.role == "RECEIPT", IntegrationExchange.receipt_active.is_(True)
-            )
+            select(CallbackReceipt).where(CallbackReceipt.active.is_(True))
         )
         assert receipt.diagnostic[0]["reason_code"] == "UNREGISTERED_EVENT_TYPE"
 
@@ -339,13 +329,10 @@ async def test_concurrent_replays_wait_for_original_transaction(
     rows = await scan.rows()
     assert len(rows) == 1 and rows[0]["pending"] is True
     async with scan.factory() as session:
+        from app.models import CallbackReceipt
+
         receipts = list(
-            await session.scalars(
-                select(IntegrationExchange).where(
-                    IntegrationExchange.role == "RECEIPT",
-                    IntegrationExchange.receipt_active.is_(True),
-                )
-            )
+            await session.scalars(select(CallbackReceipt).where(CallbackReceipt.active.is_(True)))
         )
         assert len(receipts) == 1
         assert rows[0]["receipt_id"] == receipts[0].receipt_id

@@ -19,7 +19,7 @@ from app.businesses.smt_auto.models import (
 from app.core.strict_json import canonical_digest
 from app.integrations.callback_receipts import find_receipt
 from app.integrations.wms_callback import registry
-from app.models import IntegrationExchange, WorkLine
+from app.models import CallbackReceipt, WorkLine
 
 
 async def start(flow, *, direction="inbound"):
@@ -54,11 +54,10 @@ async def snapshot(flow, body):
             select(AutoTaskInput).where(AutoTaskInput.operation_id == body["operation_id"])
         )
         receipt = await session.scalar(
-            select(IntegrationExchange)
-            .where(
-                IntegrationExchange.role == "RECEIPT", IntegrationExchange.receipt_active.is_(True)
+            select(CallbackReceipt).where(
+                CallbackReceipt.active.is_(True),
+                CallbackReceipt.operation_id == body["operation_id"],
             )
-            .where(IntegrationExchange.operation_id == body["operation_id"])
         )
         from tests.helpers import get_receipt_by_id
 

@@ -32,6 +32,13 @@ class RetirementRefused(RuntimeError):
     pass
 
 
+async def legacy_row_counts(connection):
+    return {
+        name: await connection.scalar(text(f"SELECT count(*) FROM enterprise_backend.{name}"))
+        for name in TABLES
+    }
+
+
 def read_evidence(path: Path):
     try:
         with path.open("rb") as source:
@@ -102,6 +109,12 @@ async def retire(connection, evidence, *, apply):
     )
     if fences != 3:
         raise RetirementRefused("旧表写入阻断未完整生效")
+    counts = await legacy_row_counts(connection)
+    if any(counts.values()):
+        raise RetirementRefused(
+            "旧三表仍有数据，必须先完成升级前清理: "
+            + ", ".join(f"{name}={count}" for name, count in counts.items() if count)
+        )
 
     dependencies = (
         await connection.execute(
@@ -166,15 +179,64 @@ async def retire(connection, evidence, *, apply):
     )
 
 
+async def cleanup(connection, evidence, *, apply):
+    validate_evidence(evidence)
+    if connection.dialect.name != "postgresql":
+        raise RetirementRefused("清理准入需要 PostgreSQL")
+    names = ", ".join(f"enterprise_backend.{name}" for name in TABLES)
+    await connection.exec_driver_sql(f"LOCK TABLE {names} IN ACCESS EXCLUSIVE MODE NOWAIT")
+    fences = await connection.scalar(
+        text("""
+        SELECT count(*) FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid
+        JOIN pg_namespace n ON n.oid=c.relnamespace
+        WHERE n.nspname='enterprise_backend'
+          AND c.relname IN ('integration_exchange','integration_record','integration_reference')
+          AND t.tgname=c.relname||'_runtime_fence'
+    """)
+    )
+    if fences:
+        raise RetirementRefused("旧表已安装写入围栏，清理必须在围栏迁移前完成")
+    counts = await legacy_row_counts(connection)
+    if not apply:
+        return counts
+    await connection.execute(text("DELETE FROM enterprise_backend.integration_reference"))
+    await connection.execute(text("DELETE FROM enterprise_backend.integration_record"))
+    await connection.execute(text("DELETE FROM enterprise_backend.integration_exchange"))
+    remaining = await legacy_row_counts(connection)
+    if any(remaining.values()):
+        raise RetirementRefused("旧三表清理后仍有数据")
+    await connection.execute(
+        text(
+            """
+            CREATE TABLE IF NOT EXISTS enterprise_backend.integration_history_retirement (
+                retired_at timestamptz NOT NULL DEFAULT now(), evidence jsonb NOT NULL
+            )
+            """
+        )
+    )
+    await connection.execute(text("DELETE FROM enterprise_backend.integration_history_retirement"))
+    await connection.execute(
+        text(
+            """
+            INSERT INTO enterprise_backend.integration_history_retirement(evidence)
+            VALUES (CAST(:evidence AS jsonb))
+            """
+        ),
+        {"evidence": json.dumps(evidence)},
+    )
+    return counts
+
+
 async def _run(args):
     evidence = read_evidence(args.evidence)
     settings = get_settings()
-    if not settings.INTEGRATION_RUNTIME_AUTHORITY:
-        raise RetirementRefused("独立运行证据尚未启用")
     engine = create_database_engine(settings.DATABASE_URL, hide_parameters=True)
     try:
         async with engine.begin() as connection:
-            await retire(connection, evidence, apply=args.apply)
+            if args.cleanup:
+                await cleanup(connection, evidence, apply=args.apply)
+            else:
+                await retire(connection, evidence, apply=args.apply)
     finally:
         await engine.dispose()
 
@@ -183,6 +245,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--evidence", type=Path, required=True)
     parser.add_argument("--apply", action="store_true")
+    parser.add_argument("--cleanup", action="store_true")
     args = parser.parse_args()
     from sqlalchemy.exc import SQLAlchemyError
 
@@ -192,7 +255,10 @@ def main():
         parser.exit(1, f"{error}\n")
     except SQLAlchemyError:
         parser.exit(1, "数据库锁或依赖检查未通过，删除未提交\n")
-    print("旧三表已删除" if args.apply else "准入检查通过，数据库未删除任何表")
+    if args.cleanup:
+        print("旧三表数据已清理" if args.apply else "清理准入检查通过，数据库未修改")
+    else:
+        print("旧三表已删除" if args.apply else "准入检查通过，数据库未删除任何表")
 
 
 if __name__ == "__main__":

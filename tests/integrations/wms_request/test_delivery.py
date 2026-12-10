@@ -4,7 +4,6 @@ from dataclasses import replace
 import pytest
 from sqlalchemy import text
 
-from app.core.config import get_settings
 from app.core.identifiers import uuid7
 from app.http_client import DeliveryState, HttpResult
 from app.integrations import history as history_records
@@ -94,12 +93,10 @@ async def test_invalid_ack_preserves_uncertainty_and_retries_the_frozen_request(
     assert [request.body for request in client.requests] == [row.request_raw, row.request_raw]
 
 
-@pytest.mark.parametrize("runtime_authority", [False, True])
 @pytest.mark.parametrize("through_send_gate", [False, True])
 async def test_replacement_requires_proof_the_current_lease_did_not_send(
-    sessions, wms, clock, monkeypatch, runtime_authority, through_send_gate
+    sessions, wms, clock, through_send_gate
 ):
-    monkeypatch.setattr(get_settings(), "INTEGRATION_RUNTIME_AUTHORITY", runtime_authority)
     requests = WmsRequests(
         wms.outbox, clock=clock, owner_domain="test", contract_consumers=lambda _: {"test"}
     )
@@ -115,13 +112,10 @@ async def test_replacement_requires_proof_the_current_lease_did_not_send(
         request = wms.outbox.adapters[target.protocol].build_request(claim.message, target)
         assert await store.before_send(replace(claim, request=request), target)
         async with sessions.begin() as session:
-            for table, column in (
-                ("reliable_delivery_attempt", "lease_id"),
-                ("integration_record", "attempt_id"),
-            ):
-                await session.execute(
-                    text(f"DELETE FROM {table} WHERE {column}=:lease"), {"lease": claim.lease_id}
-                )
+            await session.execute(
+                text("DELETE FROM reliable_delivery_attempt WHERE lease_id=:lease"),
+                {"lease": claim.lease_id},
+            )
 
     identity = dict(message_id=reference.message_id, operation=operation, operation_id=operation_id)
     async with sessions.begin() as session:

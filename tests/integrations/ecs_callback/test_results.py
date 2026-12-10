@@ -2,10 +2,10 @@ import json
 
 from sqlalchemy import select
 
+from app.core.strict_json import canonical_digest
 from app.integrations.ecs_callback import registry
 from app.integrations.ecs_callback.receiver import receive_ecs_event
 from app.integrations.wms_callback import CallbackPayload
-from app.models import IntegrationExchange
 from tests.helpers import ecs_binding
 
 
@@ -30,9 +30,13 @@ async def test_original_event_and_application_are_atomic_and_detached(callback_s
     }
     async with callback_store.begin() as session:
         await receive_ecs_event(session, json.dumps(envelope).encode(), resolve_binding=ecs_binding)
+        from app.models import CallbackReceipt
+
+        receipt_table = CallbackReceipt
         row = await session.scalar(
-            select(IntegrationExchange).where(
-                IntegrationExchange.role == "RECEIPT", IntegrationExchange.receipt_active.is_(True)
+            select(receipt_table).where(
+                receipt_table.active.is_(True),
+                receipt_table.raw_digest == canonical_digest(envelope),
             )
         )
         event_id = row.receipt_id
@@ -55,9 +59,7 @@ async def test_original_event_and_application_are_atomic_and_detached(callback_s
         assert (await get_event(session, event_id=event_id + 100)).availability == "NOT_FOUND"
     async with callback_store.begin() as session:
         row = await session.scalar(
-            select(IntegrationExchange).where(
-                IntegrationExchange.role == "RECEIPT", IntegrationExchange.receipt_id == event_id
-            )
+            select(receipt_table).where(receipt_table.receipt_id == event_id)
         )
         row.event_envelope = None
     async with callback_store() as session:

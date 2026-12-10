@@ -770,7 +770,6 @@ async def test_original_business_owner_is_recorded_when_request_is_registered(
 ):
     from app.businesses import catalog
     from app.integrations.wms_request import WmsRequests
-    from app.models import IntegrationExchange
 
     service = WmsRequests(
         wms.outbox, owner_domain="first", contract_consumers=catalog.contract_consumers
@@ -780,5 +779,4 @@ async def test_original_business_owner_is_recorded_when_request_is_registered(
             session, shared_wms_contract.model(reference="original"), operation_id=str(uuid7())
         )
         message = await session.get(ReliableMessage, ref.message_id)
-        root = await session.get(IntegrationExchange, message.exchange_id)
-        assert root.owner_domain == "first"
+        assert message.business_key == "business:first"

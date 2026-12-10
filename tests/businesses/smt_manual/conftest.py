@@ -11,15 +11,8 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 from app.core.identifiers import uuid7
 from app.database import create_database_engine
 from app.integrations import history as history_records
-from app.models import (
-    Device,
-    DeviceRoute,
-    IntegrationExchange,
-    ReliableMessage,
-    WorkLine,
-    WorkLinePosition,
-)
-from tests.helpers import clear_integration_history, set_message_bodies, update_message_bodies
+from app.models import Device, DeviceRoute, ReliableMessage, WorkLine, WorkLinePosition
+from tests.helpers import set_message_bodies, update_message_bodies
 
 
 @pytest.fixture
@@ -47,7 +40,7 @@ async def manual_sessions(request, tmp_path, postgres_tables):
     )
     from app.businesses._components.rack_dispatch.models import RackAction, RackJob
     from app.database import SCHEMA
-    from app.models import IntegrationExchange, TransportTask
+    from app.models import TransportTask
 
     metadata = MetaData(schema=SCHEMA)
     for model in (
@@ -57,7 +50,6 @@ async def manual_sessions(request, tmp_path, postgres_tables):
         WorkLinePosition,
         DeviceRoute,
         Device,
-        IntegrationExchange,
         ReliableMessage,
         TransportTask,
     ):
@@ -358,14 +350,13 @@ async def manual_flow(manual_sessions, monkeypatch):
         )
     finally:
         async with manual_sessions.begin() as session:
+            from app.models import CallbackReceipt
+
             await session.execute(
-                update(IntegrationExchange)
-                .where(
-                    IntegrationExchange.role == "RECEIPT",
-                    IntegrationExchange.receipt_active.is_(True),
-                )
-                .values(receipt_active=False)
-                .where(IntegrationExchange.operation_id.in_(operations))
+                update(CallbackReceipt)
+                .where(CallbackReceipt.active.is_(True))
+                .where(CallbackReceipt.operation_id.in_(operations))
+                .values(active=False)
             )
             await session.execute(
                 delete(ReliableMessage).where(ReliableMessage.business_key == "business:smt_manual")
@@ -403,7 +394,6 @@ async def manual_bins(manual_flow, monkeypatch):
     from app.integrations.ecs_command.routing import RouteAuthorization, RouteSnapshot
     from app.integrations.ecs_command.service import EcsCommands
     from app.integrations.wms_request import operation
-    from app.models import IntegrationExchange
     from app.reliable import Outbox
     from app.reliable.config import TargetConfig
     from app.reliable.store import MessageStore
@@ -623,16 +613,7 @@ async def manual_bins(manual_flow, monkeypatch):
         yield flow
     finally:
         async with flow.factory.begin() as session:
-            roots = list(
-                await session.scalars(
-                    select(IntegrationExchange.id).where(
-                        IntegrationExchange.role == "ECS_COMMAND",
-                        IntegrationExchange.target == prefix,
-                    )
-                )
-            )
             await session.execute(delete(ReliableMessage).where(ReliableMessage.target == prefix))
-            await clear_integration_history(session, roots)
             await session.execute(delete(Device).where(Device.device_code.in_(devices.values())))
             await session.execute(delete(DeviceRoute).where(DeviceRoute.id.in_(route_ids)))
 

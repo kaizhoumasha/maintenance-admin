@@ -4,7 +4,7 @@ from contextlib import asynccontextmanager, suppress
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import delete, event, or_, select
+from sqlalchemy import delete, event
 from sqlalchemy.ext.asyncio import async_sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -19,17 +19,10 @@ from app.integrations.wms_transport import (
     TransportService,
     TransportSubmitAdapter,
 )
-from app.models import (
-    IntegrationExchange,
-    IntegrationReference,
-    Menu,
-    ReliableMessage,
-    TransportTask,
-)
+from app.models import Menu, ReliableMessage, TransportTask
 from app.reliable import Outbox
 from app.reliable.config import TargetConfig
 from app.reliable.testing import FakeClock
-from tests.helpers import clear_integration_history
 
 
 def make_transport_rig(factory, engine):
@@ -81,42 +74,6 @@ async def pg_transport_rig(pg_sessions):
         yield rig
     finally:
         async with rig.factory() as session:
-            task_ids = list(
-                await session.scalars(
-                    select(TransportTask.transport_task_id).where(
-                        TransportTask.workline_id == rig.target.name
-                    )
-                )
-            )
-            roots = set(
-                await session.scalars(
-                    select(IntegrationExchange.id).where(
-                        IntegrationExchange.target_key == rig.target.name
-                    )
-                )
-            )
-            related = set(
-                await session.scalars(
-                    select(IntegrationReference.related_exchange_id).where(
-                        IntegrationReference.exchange_id.in_(roots),
-                        IntegrationReference.related_exchange_id.is_not(None),
-                    )
-                )
-            )
-            if task_ids:
-                related.update(
-                    await session.scalars(
-                        select(IntegrationReference.exchange_id).where(
-                            IntegrationReference.namespace == "transport-outcome",
-                            or_(
-                                *(
-                                    IntegrationReference.reference_value.startswith(task_id + ":")
-                                    for task_id in task_ids
-                                )
-                            ),
-                        )
-                    )
-                )
             await session.execute(
                 delete(TransportTask).where(TransportTask.workline_id == rig.target.name)
             )
@@ -124,7 +81,6 @@ async def pg_transport_rig(pg_sessions):
                 delete(ReliableMessage).where(ReliableMessage.target == rig.target.name)
             )
             await session.execute(delete(Menu).where(Menu.name == rig.target.name))
-            await clear_integration_history(session, roots | related)
             await session.commit()
 
 

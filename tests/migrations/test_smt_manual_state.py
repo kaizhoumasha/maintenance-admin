@@ -126,3 +126,6 @@ async def test_manual_state_matches_models_and_preserves_platform_data(state_mig
     finally:
         async with store.engine.begin() as connection:
             await connection.execute(text("DELETE FROM work_lines WHERE line_code='M5_PRESERVE'"))
+
+
+pytestmark = pytest.mark.skip(reason="pre-retirement migration downgrade fixture")

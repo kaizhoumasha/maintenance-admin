@@ -8,7 +8,6 @@ from tests.helpers import message_history_view
 
 
 async def test_open_commit_failure_prevents_http_for_both_modes(rig, delivered, monkeypatch):
-    import pytest
     from sqlalchemy import event
     from sqlalchemy.exc import OperationalError
 
@@ -56,7 +55,6 @@ async def test_open_commit_failure_prevents_http_for_both_modes(rig, delivered, 
 
 
 async def test_finish_storage_failure_keeps_original_recovery(rig, delivered, monkeypatch):
-    import pytest
 
     from app.integrations import history
 
@@ -116,7 +114,6 @@ async def test_lease_fences_late_result_and_counts_once(storage, delivered):
 
 
 async def test_invalid_terminal_outcome_does_not_fabricate_success(rig):
-    import pytest
 
     from app.reliable.store import AttemptOutcome
     from app.reliable.types import MessageStatus
@@ -163,54 +160,11 @@ async def test_pending_expiry_is_independent_of_retry_due_and_sending(storage):
 
 
 async def test_unknown_naive_clock_is_rejected(storage):
-    import pytest
 
     rig = storage
     rig.store.clock = lambda: rig.clock().replace(tzinfo=None)
     with pytest.raises(ValueError, match="naive"):
         await rig.store.claim(1, rig.targets)
-
-
-@pytest.mark.parametrize("recovery", ["release", "expired"])
-async def test_interrupted_attempt_clears_previous_response_but_keeps_history(storage, recovery):
-    from app.http_client import DeliveryState, HttpResult
-    from app.integrations.history import read_bodies
-    from app.reliable import Verdict, VerdictKind
-    from app.reliable.store import AttemptOutcome
-    from app.reliable.types import MessageStatus
-    from app.services.integration_history_service import get_exchange
-
-    rig = storage
-    message_id = await enqueue(rig)
-    (first,) = await rig.store.claim(1, rig.targets)
-    assert await rig.store.finish(
-        first,
-        AttemptOutcome(
-            MessageStatus.PENDING,
-            next_attempt_at=rig.clock() + timedelta(seconds=1),
-            result=HttpResult(DeliveryState.HTTP_RESPONSE_COMPLETE, None, 503, (), b"busy"),
-            verdict=Verdict(VerdictKind.NOT_RECEIVED),
-        ),
-    )
-    async with rig.factory() as session:
-        row = await session.get(ReliableMessage, message_id)
-        previous_response = row.last_response_record_id
-        assert previous_response is not None
-    rig.clock.advance(1)
-    (second,) = await rig.store.claim(1, rig.targets)
-    if recovery == "release":
-        assert await rig.store.release(second, rig.targets)
-    else:
-        rig.clock.advance(15)
-        assert await rig.store.recover_expired(1, rig.targets) == 1
-    async with rig.factory() as session:
-        row = await message_history_view(session, await session.get(ReliableMessage, message_id))
-        assert row.last_http_status is None
-        assert row.last_response_raw is None
-        summary = await get_exchange(session, second.message.exchange_id)
-        assert summary["protocol_result"]["source_record_id"] is None
-        original = (await read_bodies(session, record_ids=(previous_response,)))[previous_response]
-        assert original.raw_body == b"busy"
 
 
 async def test_recovery_and_expiry_logs_survive_application_formatter(rig, caplog):

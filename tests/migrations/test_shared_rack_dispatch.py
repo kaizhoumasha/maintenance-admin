@@ -1,10 +1,12 @@
 import json
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 
 import pytest
 import sqlalchemy as sa
 from sqlalchemy import text
 
+from app.businesses._components.sorting_task.models import SortingTaskRecord
 from app.integrations import history as history_records
 from tests.helpers import run_alembic as migrate
 from tests.migration_helpers import add_http_runtime_test_schema
@@ -66,38 +68,39 @@ async def isolate_retained_manual_runtime(url, engine):
         await connection.execute(jobs.delete().where(jobs.c.id.in_(roller_jobs)))
         members = tables["smt_manual_task_member"]
         await connection.execute(members.delete().where(members.c.kind == "BIN"))
-    from pathlib import Path
-    from tempfile import TemporaryDirectory
-
-    from sqlalchemy.ext.asyncio import async_sessionmaker
-
-    from scripts.backfill_integration_history import WRITERS, WriterEvidence, reconcile
-
     result = await migrate(url, "upgrade", "integrationhistoryexpand")
     assert result.returncode == 0, result.stderr
     await engine.dispose()
-    evidence = {**dict.fromkeys(WRITERS, "DRAINED"), "attestation": "isolated-manual-migration"}
-    async with async_sessionmaker(engine).begin() as session:
-        await session.execute(text("SET LOCAL search_path TO enterprise_backend"))
-        report = await reconcile(
-            session, phase="final", writer_evidence=WriterEvidence.from_dict(evidence)
-        )
-        assert report.eligible, report
-    result = await migrate(url, "upgrade", "integrationhistoryauthority")
-    assert result.returncode == 0, result.stderr
-    with TemporaryDirectory() as directory:
-        proof = Path(directory) / "contract.json"
-        proof.write_text(json.dumps({**evidence, "authority_acceptance": "isolated-manual-proof"}))
-        result = await migrate(
-            url,
-            "-x",
-            f"integration_history_contract_evidence={proof}",
-            "upgrade",
-            "sorting_task_authority",
-        )
-        assert result.returncode == 0, result.stdout + result.stderr
     await add_http_runtime_test_schema(engine)
-    await engine.dispose()
+    async with engine.begin() as connection:
+        metadata = sa.MetaData(schema="enterprise_backend")
+        await connection.run_sync(metadata.reflect)
+        manual = metadata.tables["enterprise_backend.smt_manual_task"]
+        sorting = SortingTaskRecord.__table__
+        await connection.run_sync(sorting.create)
+        rows = (await connection.execute(manual.select())).mappings()
+        for row in rows:
+            values = {key: row[key] for key in sorting.c.keys() if key in row}
+            values["not_before_ms"] = row["not_before"]
+            await connection.execute(sorting.insert().values(**values))
+        # Current writers persist frozen bytes directly and use independent evidence IDs.
+        await connection.execute(
+            text("""
+            ALTER TABLE enterprise_backend.reliable_message
+                ALTER COLUMN request_raw DROP NOT NULL,
+                DROP CONSTRAINT reliable_message_exchange_id_fkey,
+                DROP CONSTRAINT reliable_message_request_record_id_fkey
+        """)
+        )
+        reliable = metadata.tables["enterprise_backend.reliable_message"]
+        rows = (await connection.execute(sa.select(reliable.c.id, reliable.c.request_raw))).all()
+        for identity, raw in rows:
+            if raw is not None:
+                await connection.execute(
+                    reliable.update()
+                    .where(reliable.c.id == identity)
+                    .values(frozen_request_wire=raw, frozen_request_sha256=sha256(raw).hexdigest())
+                )
 
 
 async def test_empty_cutover_round_trip(schema_database):
@@ -1477,9 +1480,8 @@ async def test_fallback_return_keeps_later_member_unbound(schema_database):
             )
         )
         await conn.execute(
-            t["smt_manual_task"]
-            .update()
-            .where(t["smt_manual_task"].c.task_id == "task-active")
+            sa.update(SortingTaskRecord)
+            .where(SortingTaskRecord.task_id == "task-active")
             .values(plan_revision=2)
         )
         await conn.execute(

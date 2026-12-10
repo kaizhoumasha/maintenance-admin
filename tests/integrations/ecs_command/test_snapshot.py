@@ -9,7 +9,7 @@ from sqlalchemy import delete, select, text
 
 from app.http_client import DeliveryState, HttpClientConfig, HttpResult
 from app.integrations import history as history_records
-from app.models import IntegrationRecord, ReliableMessage, WorkLine
+from app.models import ReliableMessage, WorkLine
 from app.reliable import MessageDraft
 from app.reliable.types import DeliverySnapshot, DuplicateMessage
 from tests.helpers import EcsMove, read_history_body
@@ -26,10 +26,6 @@ async def test_workline_lock_timeout_retries_original_command(
     clock = FakeClock(ecs.service.clock())
     delivery.store.clock = clock
     delivery.args["clock"] = clock
-    opened = select(IntegrationRecord.id).where(
-        IntegrationRecord.exchange_id == delivery.claim.message.exchange_id,
-        IntegrationRecord.record_kind == "SEND_ATTEMPT_OPENED",
-    )
     async with ecs.factory.begin() as session:
         line = WorkLine(line_code="ECS-LOCK-TEST", line_name="ECS lock test")
         session.add(line)
@@ -45,7 +41,14 @@ async def test_workline_lock_timeout_retries_original_command(
         await session.scalar(lock_line)
         return await authorize(session, route)
 
-    monkeypatch.setattr(ecs.routes, "authorize_frozen", authorize_with_workline_lock)
+    before_send = delivery.store.before_send
+
+    async def before_send_with_workline_lock(*args, **kwargs):
+        with monkeypatch.context() as gate:
+            gate.setattr(ecs.routes, "authorize_frozen", authorize_with_workline_lock)
+            return await before_send(*args, **kwargs)
+
+    monkeypatch.setattr(delivery.store, "before_send", before_send_with_workline_lock)
     try:
         async with ecs.factory.begin() as blocker:
             await blocker.scalar(lock_line)
@@ -55,7 +58,6 @@ async def test_workline_lock_timeout_retries_original_command(
             row = await session.get(ReliableMessage, delivery.claim.message_id)
             assert row.status == "PENDING" and not row.delivery_uncertain
             assert row.next_attempt_at > clock()
-            assert not (await session.scalars(opened)).all()
         assert await delivery.store.claim(1, ecs.targets) == ()
 
         clock.advance(10)
@@ -73,7 +75,6 @@ async def test_workline_lock_timeout_retries_original_command(
         async with ecs.factory() as session:
             row = await session.get(ReliableMessage, delivery.claim.message_id)
             assert row.status == "DONE"
-            assert len((await session.scalars(opened)).all()) == 1
     finally:
         async with ecs.factory.begin() as session:
             await session.execute(delete(WorkLine).where(WorkLine.id == line_id))
@@ -331,11 +332,12 @@ async def test_scope_stop_fences_snapshot_and_preserves_original_execution_evide
 ):
     from app.integrations.ecs_command.lifecycle import EcsLifecycle
     from app.integrations.ecs_command.protocol import PROTOCOL
-    from app.models import IntegrationExchange
+    from app.models import EcsCommand
     from app.reliable import ScopeRef
     from app.reliable.store import MessageStore
 
     scope = ScopeRef(ecs.owner.domain, "TASK", "original")
+    command_table = EcsCommand
     async with ecs.factory.begin() as session:
         command = await ecs.service.create(
             session,
@@ -360,10 +362,7 @@ async def test_scope_stop_fences_snapshot_and_preserves_original_execution_evide
         (stopped,) = await ecs.outbox.stop_scope(session, scope, reason="TASK_COMPLETED")
         assert stopped.dispatch == ("MAY_HAVE_DISPATCHED" if gate_first else "NEVER_DISPATCHED")
         current = await session.scalar(
-            select(IntegrationExchange).where(
-                IntegrationExchange.role == "ECS_COMMAND",
-                IntegrationExchange.command_code == command.command_code,
-            )
+            select(command_table).where(command_table.command_code == command.command_code)
         )
         assert current.status == ("DISPATCHING" if gate_first else "QUEUED")
         assert current.delivery_status == "ABANDONED"
@@ -372,15 +371,21 @@ async def test_scope_stop_fences_snapshot_and_preserves_original_execution_evide
     async with ecs.factory() as session:
         message = await session.get(ReliableMessage, claim.message_id)
         assert message.status == "ABANDONED" and message.next_attempt_at is None
-        from tests.helpers import ecs_attempt_evidence
+        from app.models import EcsSendEvidence
 
-        evidence = await ecs_attempt_evidence(session, command.command_code)
+        evidence = list(
+            await session.scalars(
+                select(EcsSendEvidence).where(EcsSendEvidence.command_code == command.command_code)
+            )
+        )
         assert bool(evidence) == gate_first
     assert not await store.claim(1, ecs.targets)
 
 
 async def test_unscoped_snapshot_preserves_native_dispatch_without_scope_evidence(ecs, delivery):
-    from app.models import IntegrationExchange
+    from app.models import EcsCommand
+
+    command_table = EcsCommand
 
     delivery.client.results[0] = replace(
         delivery.client.results[0], headers=(("Content-Type", "application/json"),)
@@ -391,15 +396,17 @@ async def test_unscoped_snapshot_preserves_native_dispatch_without_scope_evidenc
         assert message.status == "DONE" and message.terminal_response_record_id is not None
         assert message.scope_owner is None and message.dispatch_started_at is None
         command = await session.scalar(
-            select(IntegrationExchange).where(
-                IntegrationExchange.role == "ECS_COMMAND",
-                IntegrationExchange.command_code == delivery.claim.message.operation_id,
+            select(command_table).where(
+                command_table.command_code == delivery.claim.message.operation_id
             )
         )
         assert command.dispatch_started_at is not None
-        from tests.helpers import ecs_attempt_evidence
 
-        assert await ecs_attempt_evidence(session, command.command_code)
+        from app.models import EcsSendEvidence
+
+        assert await session.scalar(
+            select(EcsSendEvidence).where(EcsSendEvidence.command_code == command.command_code)
+        )
 
 
 async def test_scope_stop_before_snapshot_send_makes_no_http_request(ecs):

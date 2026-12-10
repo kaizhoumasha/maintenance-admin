@@ -14,8 +14,7 @@ from sqlalchemy import delete, select
 
 from app.businesses.coarse_sorting import composition
 from app.businesses.coarse_sorting.models import CoarseSortingAction, CoarseSortingJob
-from app.models import IntegrationExchange, ReliableMessage, WorkLine
-from tests.helpers import clear_integration_history
+from app.models import ReliableMessage, WorkLine
 from tests.migration_helpers import replay_coarse_sorting_history
 
 JOB = CoarseSortingJob.__table__
@@ -93,17 +92,7 @@ async def ng(coarse_forward):
                 delete(ACTION).where(ACTION.c.job_id.in_(select(JOB.c.id).where(jobs)))
             )
             await session.execute(delete(JOB).where(jobs))
-            roots = list(
-                await session.scalars(
-                    select(IntegrationExchange.id).where(
-                        IntegrationExchange.device_code.in_(flow.codes)
-                    )
-                )
-            )
-            await session.execute(
-                delete(ReliableMessage).where(ReliableMessage.exchange_id.in_(roots))
-            )
-            await clear_integration_history(session, roots)
+            await session.execute(delete(ReliableMessage))
 
 
 async def accept_and_validate(flow, *, timestamp=1793206799000, changes=None):

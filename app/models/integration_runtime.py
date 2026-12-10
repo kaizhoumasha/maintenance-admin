@@ -3,11 +3,29 @@
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import BigInteger, Boolean, DateTime, Index, Integer, LargeBinary, Text, Uuid, text
+from sqlalchemy import (
+    DDL,
+    JSON,
+    BigInteger,
+    Boolean,
+    DateTime,
+    Index,
+    Integer,
+    LargeBinary,
+    Sequence,
+    Text,
+    Uuid,
+    event,
+    text,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 
+from app.database import SCHEMA
+
 from .base import Base
-from .integration_history import JSON_VALUE
+
+JSON_VALUE = JSON(none_as_null=True)
+RECEIPT_SEQUENCE = Sequence("integration_receipt_id_seq", schema=SCHEMA, metadata=Base.metadata)
 
 
 class CallbackReceipt(Base):
@@ -112,3 +130,20 @@ class RuntimeRetentionHold(Base):
     owner_kind: Mapped[str] = mapped_column(Text, primary_key=True)
     owner_domain: Mapped[str] = mapped_column(Text, primary_key=True)
     owner_id: Mapped[str] = mapped_column(Text, primary_key=True)
+
+
+event.listen(
+    CallbackReceipt.__table__,
+    "after_create",
+    DDL(
+        "CREATE TABLE IF NOT EXISTS _integration_receipt_sequence "
+        "(id INTEGER PRIMARY KEY AUTOINCREMENT)"
+    ).execute_if(dialect="sqlite"),
+    propagate=True,
+)
+event.listen(
+    CallbackReceipt.__table__,
+    "after_drop",
+    DDL("DROP TABLE IF EXISTS _integration_receipt_sequence").execute_if(dialect="sqlite"),
+    propagate=True,
+)

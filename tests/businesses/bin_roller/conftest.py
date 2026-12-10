@@ -480,7 +480,7 @@ async def roller_scans(roller_store, monkeypatch):
     from app.integrations.ecs_command.service import CommandOwner, EcsCommands
     from app.integrations.wms_callback import registry as callbacks
     from app.integrations.wms_request import operation as requests
-    from app.models import IntegrationExchange, ReliableMessage, TransportTask, WorkLine
+    from app.models import CallbackReceipt, ReliableMessage, TransportTask, WorkLine
     from app.reliable import Outbox
     from app.reliable.config import TargetConfig
     from app.reliable.store import MessageStore
@@ -536,7 +536,7 @@ async def roller_scans(roller_store, monkeypatch):
         Column("decision", String, nullable=False),
         Column("release_requested", Boolean, nullable=False),
     )
-    models = (IntegrationExchange, ReliableMessage, TransportTask, WorkLine)
+    models = (ReliableMessage, TransportTask, WorkLine)
     for model in models:
         model.__table__.to_metadata(metadata)
     copy_history_tables(metadata)
@@ -699,13 +699,14 @@ async def roller_scans(roller_store, monkeypatch):
         if session is None:
             async with store.factory.begin() as current:
                 return await scan(point, raw, timestamp=timestamp, session=current)
-        return await receive_ecs_event(
+        result = await receive_ecs_event(
             session,
             body,
             resolve_binding=binding,
             resolve_input_target=lambda business, key: InputTarget("bin_roller", source),
             runtime=flow.runtime,
         )
+        return result
 
     async def rows(session, key):
         if key in ("rack_cycle", "rack_action", "departure"):
@@ -721,12 +722,9 @@ async def roller_scans(roller_store, monkeypatch):
         return [await message_history_view(session, row) for row in rows]
 
     async def command(session, command_code):
-        return await session.scalar(
-            select(IntegrationExchange).where(
-                IntegrationExchange.role == "ECS_COMMAND",
-                IntegrationExchange.command_code == command_code,
-            )
-        )
+        from app.models import EcsCommand
+
+        return await session.get(EcsCommand, command_code)
 
     async def result(code, point, *, status="SUCCESS", finish_time=100):
         message_store = MessageStore(
@@ -777,22 +775,13 @@ async def roller_scans(roller_store, monkeypatch):
         yield flow
     finally:
         async with store.factory.begin() as session:
-            from sqlalchemy import or_
-
-            from tests.helpers import clear_integration_history
-
-            roots = list(
-                await session.scalars(
-                    select(IntegrationExchange.id).where(
-                        or_(
-                            IntegrationExchange.target == prefix,
-                            IntegrationExchange.device_code.in_(devices.values()),
-                        )
-                    )
+            await session.execute(delete(ReliableMessage).where(ReliableMessage.target == prefix))
+            await session.execute(
+                delete(CallbackReceipt).where(
+                    CallbackReceipt.active.is_(True),
+                    CallbackReceipt.device_code.in_(devices.values()),
                 )
             )
-            await session.execute(delete(ReliableMessage).where(ReliableMessage.target == prefix))
-            await clear_integration_history(session, roots)
         async with engine.begin() as connection:
             if engine.dialect.name == "sqlite":
                 await connection.run_sync(metadata.drop_all)
@@ -847,7 +836,7 @@ async def roller_transport(roller_store):
         PROTOCOL,
         TransportService,
     )
-    from app.models import IntegrationExchange, ReliableMessage, TransportTask
+    from app.models import ReliableMessage, TransportTask
     from app.reliable import Outbox
     from app.reliable.config import TargetConfig
 
@@ -857,7 +846,6 @@ async def roller_transport(roller_store):
     for table in [
         ReliableMessage.__table__,
         TransportTask.__table__,
-        IntegrationExchange.__table__,
     ]:
         table.to_metadata(metadata)
     copy_history_tables(metadata)

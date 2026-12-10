@@ -542,7 +542,7 @@ async def test_recorded_scan_replay_keeps_frozen_original_command(roller_scans, 
         frozen = (
             command.command_code,
             command.expires_at,
-            await read_history_body(session, command.request_record_id),
+            command.request_wire,
         )
     await flow.result(arrival["command_code"], point, finish_time=record["finish_time"])
     flow.rebuild()
@@ -554,7 +554,7 @@ async def test_recorded_scan_replay_keeps_frozen_original_command(roller_scans, 
         assert (
             command.command_code,
             command.expires_at,
-            await read_history_body(session, command.request_record_id),
+            command.request_wire,
         ) == frozen
         assert (
             len([a for a in await flow.rows(session, "scan_arrival") if a["point"] == point]) == 1

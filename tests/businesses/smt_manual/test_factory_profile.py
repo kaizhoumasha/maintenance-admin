@@ -7,9 +7,9 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from sqlalchemy import select
 
-from app.models import Device, DeviceRoute, IntegrationExchange, TransportTask, WorkLine
+from app.models import Device, DeviceRoute, EcsCommand, TransportTask, WorkLine
 from tests.businesses.smt_manual.factory_profile import PROFILE
-from tests.helpers import manual_return_opportunity, read_history_body
+from tests.helpers import manual_return_opportunity
 
 
 async def ready(flow, *, line=0):
@@ -350,18 +350,14 @@ async def test_source_context_and_same_bin_route_to_own_scan2(profile_flow):
         zip(("KT16", "KT18"), tasks, strict=True)
     )
     async with flow.factory() as session:
-        commands = list(
-            await session.scalars(
-                select(IntegrationExchange).where(IntegrationExchange.role == "ECS_COMMAND")
-            )
-        )
+        commands = list(await session.scalars(select(EcsCommand)))
         assert {r.device_code for r in commands} == {
             "STATION_SCAN9",
             "STATION_SCAN10",
             "STATION_SCAN13",
             "STATION_SCAN14",
         }
-        payloads = [await read_history_body(session, r.request_record_id) for r in commands]
+        payloads = [r.request_wire for r in commands]
         assert all(json.loads(raw)["timeout"] == 30000 for raw in payloads)
         assert all((r.expires_at - r.created_at).total_seconds() == 300 for r in commands)
         assert all(
@@ -416,17 +412,13 @@ async def test_wait_due_work_required_completion_original_release(
     assert len(releases) == 1 and releases[0]["release_command_code"] == released["command_code"]
     async with flow.factory() as session:
         command = await session.scalar(
-            select(IntegrationExchange).where(
-                IntegrationExchange.role == "ECS_COMMAND",
-                IntegrationExchange.command_code == released["command_code"],
+            select(EcsCommand).where(
+                EcsCommand.command_code == released["command_code"],
             )
         )
         assert command.device_code == flow.devices[line]["SCAN2"]
         assert command.applied_result_id is None
-        assert (
-            json.loads(await read_history_body(session, (command).request_record_id))["timeout"]
-            == 30000
-        )
+        assert json.loads(command.request_wire)["timeout"] == 30000
 
 
 @pytest.mark.parametrize("line", [0, 1], ids=["KT16", "KT18"])

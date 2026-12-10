@@ -45,15 +45,12 @@ async def test_original_message_cannot_be_rebound(roller_scans):
     flow.rebuild("second")
     await flow.scan("SCAN2", "A000000001-C", timestamp=10)
     async with flow.factory() as session:
-        from app.models import IntegrationExchange
+        from app.integrations.callback_receipts import find_receipt, receipt_model
 
-        receipt = await session.scalar(
-            select(IntegrationExchange)
-            .where(
-                IntegrationExchange.role == "RECEIPT", IntegrationExchange.receipt_active.is_(True)
-            )
-            .where(IntegrationExchange.device_code == flow.devices["SCAN2"])
+        receipt_row = await session.scalar(
+            select(receipt_model()).where(receipt_model().device_code == flow.devices["SCAN2"])
         )
+        receipt = await find_receipt(session, receipt_row.operation, receipt_row.operation_id)
         assert (
             receipt.event_context["owner_domain"] == "first"
             and receipt.event_context["work_line_id"] == 1

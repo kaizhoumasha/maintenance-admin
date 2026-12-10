@@ -12,7 +12,7 @@ from app.integrations.ecs_callback import registry as ecs
 from app.integrations.wms_callback import Accepted, Conflict, Rejected
 from app.integrations.wms_callback import registry as wms
 from app.main import app
-from app.models import Device, DeviceRoute, IntegrationExchange, WorkLine
+from app.models import Device, DeviceRoute, WorkLine
 from app.services.device_bindings import resolve_binding
 from app.services.workline_service import business_configuration_issue
 from tests.helpers import add_bound_device, workline_business_definition
@@ -121,13 +121,11 @@ def request(kind, code, *, timestamp=1):
 
 async def stored(factory, state):
     async with factory() as session:
+        from app.models import CallbackReceipt
+
+        receipt_table = CallbackReceipt
         receipts = list(
-            await session.scalars(
-                select(IntegrationExchange).where(
-                    IntegrationExchange.role == "RECEIPT",
-                    IntegrationExchange.receipt_active.is_(True),
-                )
-            )
+            await session.scalars(select(receipt_table).where(receipt_table.active.is_(True)))
         )
         lines = list(
             await session.scalars(

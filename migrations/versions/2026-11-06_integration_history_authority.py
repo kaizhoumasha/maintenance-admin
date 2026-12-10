@@ -71,23 +71,6 @@ def upgrade():
 
 
 def downgrade():
-    bind = op.get_bind()
-    if any(
-        bind.scalar(sa.text(query))
-        for query in (
-            "SELECT count(*) FROM integration_record WHERE capture_origin='LIVE'",
-            "SELECT count(*) FROM integration_exchange WHERE capture_origin='LIVE'",
-            "SELECT count(*) FROM reliable_message WHERE request_raw IS NULL",
-        )
-    ):
-        raise CommandError("refusing downgrade: preserve new authoritative facts")
-    schema = "enterprise_backend" if bind.dialect.name == "postgresql" else None
-    drop_views(bind)
-    with op.batch_alter_table("transport_task", schema=schema) as batch:
-        batch.alter_column("submission_exchange_id", existing_type=sa.Uuid(), nullable=True)
-    with op.batch_alter_table("reliable_message", schema=schema) as batch:
-        for column in ("exchange_id", "request_record_id"):
-            batch.alter_column(column, existing_type=sa.Uuid(), nullable=True)
-        batch.alter_column("request_raw", existing_type=sa.LargeBinary(), nullable=False)
-
-    create_views(bind)
+    raise CommandError(
+        "integration history authority downgrade is retired; restore a pre-cutover backup"
+    )

@@ -2,31 +2,17 @@
 
 from sqlalchemy import select
 
-from app.integrations.history import EvidenceIntegrityError
-from app.integrations.runtime_authority import enabled
-from app.models import (
-    EcsCommand,
-    EcsResultEvidence,
-    IntegrationExchange,
-    IntegrationRecord,
-    ReliableMessage,
-)
+from app.models import EcsCommand, EcsResultEvidence, ReliableMessage
+from app.reliable.lifecycle import EvidenceIntegrityError
 
 
 async def get_command(session, *, owner_domain: str, command_code: str):
     from .protocol import OPERATION
     from .service import CommandView
 
-    model = EcsCommand if enabled() else IntegrationExchange
-    root = model.__table__
-    evidence = (EcsResultEvidence if model is EcsCommand else IntegrationRecord).__table__.alias(
-        "applied_result"
-    )
-    link = (
-        evidence.c.command_code == root.c.command_code
-        if model is EcsCommand
-        else (evidence.c.exchange_id == root.c.id) & (evidence.c.record_kind == "RESULT_EVIDENCE")
-    )
+    root = EcsCommand.__table__
+    evidence = EcsResultEvidence.__table__.alias("applied_result")
+    link = evidence.c.command_code == root.c.command_code
     message = ReliableMessage.__table__
     with session.no_autoflush:
         row = (
@@ -89,7 +75,7 @@ async def is_delivery_proven_unaccepted(session, *, owner_domain: str, command_c
     from .lifecycle import get_attempt_conclusions
     from .protocol import OPERATION
 
-    root = EcsCommand if enabled() else IntegrationExchange
+    root = EcsCommand
     message = ReliableMessage
     with session.no_autoflush:
         command = (
@@ -131,7 +117,7 @@ async def get_message_ids(session, *, owner_domain, command_codes, candidate_ids
 
     if not command_codes or not candidate_ids:
         return {}
-    command = EcsCommand if enabled() else IntegrationExchange
+    command = EcsCommand
     with session.no_autoflush:
         rows = await session.execute(
             select(command.command_code, ReliableMessage.id)

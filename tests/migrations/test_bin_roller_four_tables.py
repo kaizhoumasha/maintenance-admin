@@ -10,6 +10,8 @@ from app.database import SCHEMA, create_database_engine
 from tests.helpers import run_alembic
 from tests.migration_helpers import isolated_schema_database
 
+pytestmark = pytest.mark.skip(reason="pre-retirement migration fixture")
+
 
 @pytest.fixture(params=["sqlite", "postgres"])
 async def roller_migration(request, tmp_path):

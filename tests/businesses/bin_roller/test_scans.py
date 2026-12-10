@@ -4,8 +4,6 @@ import json
 
 import pytest
 
-from tests.helpers import read_history_body
-
 
 def test_roller_declares_one_scan_contract_with_bin_code_directions():
     from app.businesses._components.bin_roller.ecs_command import (
@@ -57,9 +55,7 @@ async def test_scan_direction_uses_only_local_suffix_and_current_task(
         assert command.task_type == want
         assert command.owner_domain == "first"
         assert command.device_code == flow.devices[point]
-        assert json.loads(await read_history_body(session, (command).request_record_id))[
-            "params"
-        ] == {"bin_code": raw}
+        assert json.loads(command.request_wire)["params"] == {"bin_code": raw}
         assert (command.expires_at - command.created_at).total_seconds() == 300
         assert len(await flow.messages(session)) == 1
 

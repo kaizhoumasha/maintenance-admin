@@ -49,7 +49,7 @@ async def task_flow(callback_store, monkeypatch):
     from app.integrations.wms_callback import registry as callbacks
     from app.integrations.wms_callback.receiver import receive
     from app.integrations.wms_request import operation as requests
-    from app.models import IntegrationExchange, WorkLine
+    from app.models import CallbackReceipt, WorkLine
     from tests.helpers import business_composition
 
     factory = callback_store
@@ -282,13 +282,12 @@ async def task_flow(callback_store, monkeypatch):
                 await connection.run_sync(metadata.drop_all)
             async with factory() as session, session.begin():
                 await session.execute(
-                    update(IntegrationExchange)
+                    update(CallbackReceipt)
                     .where(
-                        IntegrationExchange.role == "RECEIPT",
-                        IntegrationExchange.receipt_active.is_(True),
+                        CallbackReceipt.active.is_(True),
+                        CallbackReceipt.operation.like("sorting.task.%"),
                     )
-                    .values(receipt_active=False)
-                    .where(IntegrationExchange.operation.like("sorting.task.%"))
+                    .values(active=False)
                 )
                 await session.execute(delete(WorkLine).where(WorkLine.id.in_(line_ids)))
         finally:

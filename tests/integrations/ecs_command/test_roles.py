@@ -18,7 +18,7 @@ from app.integrations.ecs_command import RoleRoutes, compile_commands, ecs_comma
 from app.integrations.ecs_command.contracts import ErrorDetail
 from app.integrations.ecs_command.declaration import command_declaration
 from app.integrations.ecs_command.routing import RouteAuthorization
-from app.models import IntegrationExchange, ReliableMessage
+from app.models import ReliableMessage
 from tests.helpers import loopback_app, simulator_sender
 
 SCAN1 = "SCAN1"
@@ -128,9 +128,12 @@ async def test_role_route_selects_contract_only_after_runtime_resolution(role_ru
     ],
 )
 async def test_invalid_role_routes_do_not_persist_commands(ecs, role_runtime, route_id):
+    from app.models import EcsCommand
+
     ecs.service.routes = role_runtime.routes
     ecs.service.annexes.update(role_runtime.annexes)
     role_runtime.route_id = route_id
+    command_table = EcsCommand
     arguments = dict(
         owner=ecs.owner,
         call_key="invalid-role-route",
@@ -148,8 +151,8 @@ async def test_invalid_role_routes_do_not_persist_commands(ecs, role_runtime, ro
         assert (
             await session.scalar(
                 select(func.count())
-                .select_from(IntegrationExchange)
-                .where(IntegrationExchange.role == "ECS_COMMAND")
+                .select_from(command_table)
+                .where(command_table.command_code.is_not(None))
             )
             == 0
         )
@@ -171,8 +174,8 @@ async def test_invalid_role_routes_do_not_persist_commands(ecs, role_runtime, ro
         assert (
             await session.scalar(
                 select(func.count())
-                .select_from(IntegrationExchange)
-                .where(IntegrationExchange.role == "ECS_COMMAND")
+                .select_from(command_table)
+                .where(command_table.command_code.is_not(None))
             )
             == 1
         )

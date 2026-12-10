@@ -1,8 +1,10 @@
 # 部署到联调服务器(单机 Compose)
 
+> 当前旧三表退役变更必须先完成 [旧三表退役验证](testing/integration-history-retirement.md) 中的备份、清理准入和证据留存。本文早期制品 A/B 历史段落仅供追溯。
+
 三张 HTTP 往来表的发布按[启用新写入、删除旧表与恢复](integrations/integration-history.md#启用新写入)执行。存量 PostgreSQL 的最终对账和写入围栏必须在同一维护窗口完成，普通升级命令会拒绝直接切换。
 
-本分支的 ECS / WMS 历史统一尚未执行真实上线切换。以下通用升级和旧镜像回退步骤不能直接用于已有数据的历史权威交接：必须按[统一历史 A / B 运行手册](integrations/integration-history.md#历史迁移与制品-a)，先用冻结的 authority-only 制品 A 完成真实停写、补录、最终对账和实际验收，再在独立维护窗口交付 contract 制品 B。此前统一历史收尾版本为 `integrationhistorycontract`，不可作为 A 的构建输入，也不可在旧库裸跑 `upgrade head` 后启动应用。本文保留的日期化部署记录不证明本次变更已部署。
+当前旧三表退役变更尚未证明生产部署。已有数据库必须先按 [旧三表退役验证](testing/integration-history-retirement.md) 完成备份、停写、清理准入和实际验收，不能直接裸跑 `upgrade head`。本文保留的日期化部署记录不证明本次变更已部署。
 
 默认访问地址为 **[http://100.96.0.2](http://100.96.0.2)**，Swagger 为 **[http://100.96.0.2/docs](http://100.96.0.2/docs)**。客户端需能通过 Cloudflare WARP 访问该地址，不需要 SSH 转发；SSH 运维入口仍为 `ssh CANTAISYS@100.96.0.2`。本项目与现有 WES 共机独立运行。实际部署从[第 6 节](#6-发布准备与旧制品保存)开始，使用固定制品，不在联调服务器重新构建。第 1–5 节保留通用说明及本地构建演练命令；联调服务器上的应用操作统一使用第 6 节的 `dc` 函数，完整加载发布和站点配置。
 
@@ -507,7 +509,7 @@ scripts/backup_pg.sh
 
 备份失败保持应用停止，先排除故障，不继续升级。下面 `<新发布标识>` 替换后，在新目录逐条执行，任一步失败即停止后续操作：
 
-若本次更新涉及统一历史，先执行[分阶段维护窗口](integrations/integration-history.md#历史迁移与制品-a)的完整停写清单和最终对账，使用对应 A / B 制品与指定迁移命令；下列通用 `upgrade head` 不能跳过 authority 验收或提前执行 contract。
+若本次更新涉及旧三表退役，先执行[旧三表退役验证](testing/integration-history-retirement.md)的完整停写清单、备份和删除准入；下列通用 `upgrade head` 不能跳过退役证据和数据库依赖检查。
 
 ```bash
 cd '/srv/enterprise-backend/releases/<新发布标识>'
@@ -570,7 +572,7 @@ curl --noproxy '*' --fail --head http://100.96.0.2:18081/
 
 在鉴权方案落地前，网关必须限制 WMS 来源，禁止向公网无保护开放该接口。完成设计第 3 步并确认所有实例已加载实际 Transport 接收能力、所有任务创建者(API、worker、脚本)均已升级之前，不得启用真实回调；滚动升级时先暂停网关回调入口，全部实例就绪后再恢复，避免旧实例将合法业务消息永久记录为不支持。详细协议和后续启用条件见[回调接收设计](superpowers/specs/2026-10-22-transport-callback-design.md)。
 
-请求体上限为 256 KiB；独立诊断观察最多保存 48 KiB 的字节预览（原 base64 序列化预算为 64 KiB），按进程限量、尽力写入，不影响协议响应，统一存为 IntegrationRecord。`CALLBACK_SNAPSHOT_RETENTION_DAYS` 默认为 7，必须为正整数，由现有 Celery beat 每日清理过期诊断正文；原受理资格不随诊断正文清理，而是按 `RELIABLE_RETENTION_DAYS`（默认 90 天）管理，必要恢复证据继续保护。`INTEGRATION_HISTORY_RETENTION_DAYS` 默认90天，仅控制普通历史摘要与索引，详见[保留规则](integrations/integration-history.md#保留与清理)。`TRANSPORT_STUCK_ALERT_MINUTES`（默认 120，必须为正整数，按现场 SOP 调整）：beat 每 10 分钟扫描创建后超过该时长仍无确定终态的 Transport 任务，输出结构化告警日志 `transport task stuck`（含 `transport_task_id`、`cycle_id`、`reason`、`waiting_minutes`），不改任务状态；`reason` 为 `SUBMIT_NOT_DELIVERED`（提交已过期或被拒）、`RESULT_MISSING`（已提交无结果）、`RESULT_WAITING_FOR_POSITIONS`（料箱成功结果等不到位置事件）、`OUTCOME_UNKNOWN`。仍卡住的任务每次扫描都会重复告警，直到结果到达或任务创建超过 7 天（视为已搁置，不再告警）。非空统一历史拒绝自动降级，不能通过删除收据或证据绕过门禁。
+请求体上限为 256 KiB；独立诊断观察最多保存 48 KiB 的字节预览（原 base64 序列化预算为 64 KiB），按进程限量、尽力写入，不影响协议响应，迁移前兼容路径统一存为 IntegrationRecord，退役迁移完成后以新运行证据表为准。`CALLBACK_SNAPSHOT_RETENTION_DAYS` 默认为 7，必须为正整数，由现有 Celery beat 每日清理过期诊断正文；原受理资格不随诊断正文清理，而是按 `RELIABLE_RETENTION_DAYS`（默认 90 天）管理，必要恢复证据继续保护。`INTEGRATION_HISTORY_RETENTION_DAYS` 默认90天，仅控制普通历史摘要与索引，详见[旧三表退役验证](testing/integration-history-retirement.md)。`TRANSPORT_STUCK_ALERT_MINUTES`（默认 120，必须为正整数，按现场 SOP 调整）：beat 每 10 分钟扫描创建后超过该时长仍无确定终态的 Transport 任务，输出结构化告警日志 `transport task stuck`（含 `transport_task_id`、`cycle_id`、`reason`、`waiting_minutes`），不改任务状态；`reason` 为 `SUBMIT_NOT_DELIVERED`（提交已过期或被拒）、`RESULT_MISSING`（已提交无结果）、`RESULT_WAITING_FOR_POSITIONS`（料箱成功结果等不到位置事件）、`OUTCOME_UNKNOWN`。仍卡住的任务每次扫描都会重复告警，直到结果到达或任务创建超过 7 天（视为已搁置，不再告警）。非空统一历史拒绝自动降级，不能通过删除收据或证据绕过门禁。
 
 ### Schema 隔离
 
@@ -585,7 +587,7 @@ PostgreSQL 固定使用 `enterprise_backend` schema；数据库名称与 schema 
 
 既有站点操作顺序：确认数据库和白名单归属 → 停本项目 API/worker/beat（不停止共享 PostgreSQL 或其他系统）→ 记录本项目和其他系统表的 OID、行数及内容摘要 → 用新版本运行 `uv run alembic upgrade head` → 对比迁移前后对象/数据及其他系统表不变 → 用新版本启动应用 → 检查 `alembic current`、`alembic check`、`/ready`、worker 响应和业务查询。只运行一个迁移进程；保留原数据卷、数据库名及连接凭证，不重跑管理员种子。
 
-上一段是 schema 隔离的原操作顺序；若同时交付统一历史，迁移步骤须替换为[制品 A / B 手册](integrations/integration-history.md#历史迁移与制品-a)的独立门禁与命令，不能按旧顺序直达最终 head。
+上一段是 schema 隔离的原操作顺序；若同时交付旧三表退役，迁移步骤须替换为[旧三表退役验证](testing/integration-history-retirement.md)的独立门禁与命令，不能跳过退役证据和清理步骤。
 
 ### 数据库改名
 

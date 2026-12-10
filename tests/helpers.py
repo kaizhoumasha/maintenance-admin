@@ -37,31 +37,38 @@ class OpaqueHistoryAdapter:
 
 
 async def read_history_body(session, record_id):
-    from app.integrations.history import read_bodies
+    from sqlalchemy import select
 
     assert session.in_transaction(), "read the body before leaving the caller's transaction"
-    bodies = await read_bodies(session, record_ids=(record_id,))
-    assert record_id in bodies, "stored original body is missing"
-    return bodies[record_id].raw_body
+    from app.models import ReliableMessage
+
+    message = await session.scalar(
+        select(ReliableMessage).where(
+            (ReliableMessage.request_record_id == record_id)
+            | (ReliableMessage.terminal_response_record_id == record_id)
+            | (ReliableMessage.last_response_record_id == record_id)
+        )
+    )
+    if message is not None:
+        if message.request_record_id == record_id:
+            return message.frozen_request_wire
+        if message.terminal_response_record_id == record_id:
+            return message.terminal_response_wire
+        return message.last_response_wire
+    raise AssertionError("stored original body is missing")
 
 
 async def read_receipts(session):
     from sqlalchemy import select
 
     from app.integrations.callback_receipts import find_receipt
-    from app.models import IntegrationExchange
+    from app.models import CallbackReceipt
 
     identities = list(
         await session.execute(
-            select(
-                IntegrationExchange.operation,
-                IntegrationExchange.operation_id,
-            )
-            .where(
-                IntegrationExchange.role == "RECEIPT",
-                IntegrationExchange.receipt_active.is_(True),
-            )
-            .order_by(IntegrationExchange.receipt_id)
+            select(CallbackReceipt.operation, CallbackReceipt.operation_id)
+            .where(CallbackReceipt.active.is_(True))
+            .order_by(CallbackReceipt.receipt_id)
         )
     )
     return [await find_receipt(session, operation, identity) for operation, identity in identities]
@@ -73,50 +80,32 @@ async def read_diagnostic_snapshots(session):
     from sqlalchemy import select
 
     from app.core.strict_json import json_object
-    from app.integrations.history import read_bodies
-    from app.models import IntegrationRecord
+    from app.models import CallbackReceipt
 
     records = list(
         await session.scalars(
-            select(IntegrationRecord)
-            .where(
-                IntegrationRecord.evidence_class == "DIAGNOSTIC",
-                IntegrationRecord.record_kind == "CALLBACK_RECEIVED",
-                IntegrationRecord.body_state != "PURGED",
-            )
-            .order_by(IntegrationRecord.recorded_at, IntegrationRecord.id)
+            select(CallbackReceipt)
+            .where(CallbackReceipt.active.is_(True))
+            .order_by(CallbackReceipt.created_at, CallbackReceipt.receipt_id)
         )
     )
-    if not records:
-        return []
-    replies = list(
-        await session.scalars(
-            select(IntegrationRecord).where(
-                IntegrationRecord.evidence_class == "DIAGNOSTIC",
-                IntegrationRecord.record_kind == "RESPONSE_PREPARED",
-                IntegrationRecord.parent_record_id.in_(record.id for record in records),
-            )
-        )
-    )
-    bodies = await read_bodies(session, record_ids=tuple(r.id for r in [*records, *replies]))
-    by_request = {reply.parent_record_id: reply for reply in replies}
     result = []
     for record in records:
-        meta = record.details or {}
-        reply = by_request.get(record.id)
-        wire = bodies[record.id].raw_body
-        reply_wire = bodies[reply.id].raw_body if reply is not None else None
+        wire = record.event_envelope or {}
+        reply_wire = record.reply_wire
         result.append(
             SimpleNamespace(
                 id=record.id,
-                request_id=meta.get("request_id"),
-                source=meta.get("source"),
-                received_at=record.occurred_at,
-                body_state=bodies[record.id].body_state,
-                body_b64=base64.b64encode((wire or b"")[: 48 * 1024]).decode("ascii"),
-                truncated=meta.get("truncated", False),
-                outcome=meta.get("outcome"),
-                http_status=reply.http_status if reply is not None else None,
+                request_id=record.operation_id,
+                source=record.operation,
+                received_at=record.created_at,
+                body_state="FULL" if wire else "UNAVAILABLE",
+                body_b64=base64.b64encode(json.dumps(wire).encode()[: 48 * 1024]).decode("ascii"),
+                truncated=False,
+                outcome=(record.diagnostic or [{}])[0].get("reason_code")
+                if record.diagnostic
+                else None,
+                http_status=record.status_code,
                 response_body=json_object(reply_wire) if reply_wire else None,
             )
         )
@@ -128,102 +117,27 @@ async def ecs_attempt_evidence(session, command_code):
 
     from sqlalchemy import select
 
-    from app.integrations.ecs_command.lifecycle import get_attempt_conclusions
-    from app.models import IntegrationExchange, IntegrationRecord
+    from app.models import EcsSendEvidence
 
-    exchange_id = await session.scalar(
-        select(IntegrationExchange.id).where(
-            IntegrationExchange.role == "ECS_COMMAND",
-            IntegrationExchange.command_code == command_code,
+    rows = list(
+        await session.scalars(
+            select(EcsSendEvidence)
+            .where(EcsSendEvidence.command_code == command_code)
+            .order_by(EcsSendEvidence.occurred_at, EcsSendEvidence.attempt_revision)
         )
     )
-    if exchange_id is None:
-        return []
-    outcomes = await get_attempt_conclusions(session, exchange_id=exchange_id)
     evidence = []
-    for lease_id, outcome in sorted(outcomes.items()):
-        record = await session.scalar(
-            select(IntegrationRecord)
-            .where(
-                IntegrationRecord.exchange_id == exchange_id,
-                IntegrationRecord.attempt_id == lease_id,
-                IntegrationRecord.record_kind == "ECS_ATTEMPT_CONCLUSION",
-            )
-            .order_by(IntegrationRecord.attempt_revision.desc())
-            .limit(1)
-        )
-        body = (
-            await read_history_body(session, record.parent_record_id)
-            if (record is not None and record.parent_record_id is not None)
-            else None
-        )
+    for record in rows:
         evidence.append(
             SimpleNamespace(
-                lease_id=lease_id,
-                outcome=outcome,
-                response_raw=body,
-                http_status=record.http_status if record else None,
-                late=bool(record.late) if record else False,
+                lease_id=record.lease_id,
+                outcome=record.outcome,
+                response_raw=record.response_wire,
+                http_status=record.http_status,
+                late=bool(record.late),
             )
         )
     return evidence
-
-
-async def clear_integration_history(session, exchange_ids):
-    from sqlalchemy import delete, or_, select, update
-
-    from app.models import IntegrationExchange, IntegrationRecord, IntegrationReference
-
-    exchange_ids = set(exchange_ids)
-    if not exchange_ids:
-        return
-    while True:
-        records = select(IntegrationRecord.id).where(
-            IntegrationRecord.exchange_id.in_(exchange_ids)
-        )
-        dependent = set(
-            await session.scalars(
-                select(IntegrationRecord.exchange_id).where(
-                    or_(
-                        IntegrationRecord.parent_record_id.in_(records),
-                        IntegrationRecord.body_record_id.in_(records),
-                        IntegrationRecord.response_record_id.in_(records),
-                    )
-                )
-            )
-        )
-        dependent.update(
-            await session.scalars(
-                select(IntegrationReference.exchange_id).where(
-                    IntegrationReference.related_exchange_id.in_(exchange_ids)
-                )
-            )
-        )
-        dependent.update(
-            await session.scalars(
-                select(IntegrationReference.related_exchange_id).where(
-                    IntegrationReference.exchange_id.in_(exchange_ids),
-                    IntegrationReference.related_exchange_id.is_not(None),
-                )
-            )
-        )
-        if dependent <= exchange_ids:
-            break
-        exchange_ids.update(dependent)
-    await session.execute(
-        delete(IntegrationReference).where(IntegrationReference.exchange_id.in_(exchange_ids))
-    )
-    await session.execute(
-        update(IntegrationExchange)
-        .where(IntegrationExchange.id.in_(exchange_ids))
-        .values(request_record_id=None, ack_record_id=None, current_response_record_id=None)
-    )
-    await session.execute(
-        delete(IntegrationRecord).where(IntegrationRecord.exchange_id.in_(exchange_ids))
-    )
-    await session.execute(
-        delete(IntegrationExchange).where(IntegrationExchange.id.in_(exchange_ids))
-    )
 
 
 METADATA_ONLY_GUARD = """
@@ -336,7 +250,6 @@ async def run_alembic(url, *arguments, environment=None):
         env={
             **os.environ,
             "DATABASE_URL": url,
-            "INTEGRATION_RUNTIME_AUTHORITY": "false",
             **(environment or {}),
         },
         capture_output=True,
@@ -1174,7 +1087,7 @@ async def business_flow_fixture(factory, monkeypatch):
     from app.integrations.wms_request import ADAPTERS, Endpoint, RequestPayload, request_operation
     from app.integrations.wms_request import operation as requests
     from app.main import app
-    from app.models import Device, DeviceRoute, IntegrationExchange, ReliableMessage, WorkLine
+    from app.models import Device, DeviceRoute, ReliableMessage, WorkLine
     from app.reliable import Outbox
     from app.reliable.config import TargetConfig
     from app.services.device_bindings import resolve_binding
@@ -1199,9 +1112,6 @@ async def business_flow_fixture(factory, monkeypatch):
     )
     engine = factory.kw["bind"]
     async with engine.begin() as connection:
-        from app.models import Base
-
-        await connection.run_sync(Base.metadata.create_all, checkfirst=True)
         await connection.run_sync(table.drop, checkfirst=True)
         await connection.run_sync(table.create)
     try:
@@ -1398,19 +1308,9 @@ async def business_flow_fixture(factory, monkeypatch):
             yield state
         finally:
             async with factory.begin() as session:
-                roots = set(
-                    await session.scalars(
-                        select(IntegrationExchange.id).where(
-                            (IntegrationExchange.owner_domain == state.owner.domain)
-                            | IntegrationExchange.target_key.in_(targets)
-                            | IntegrationExchange.receipt_id.in_(receipt_ids)
-                        )
-                    )
-                )
                 await session.execute(
                     delete(ReliableMessage).where(ReliableMessage.target.in_(targets))
                 )
-                await clear_integration_history(session, roots)
                 await session.execute(delete(Device).where(Device.device_code.in_(state.codes)))
                 await session.execute(
                     delete(WorkLine).where(
@@ -1496,16 +1396,14 @@ async def cleanup_flow_results(factory, tasks, operation_ids):
     """Remove only identities explicitly created by one public-seam fixture."""
     from sqlalchemy import delete
 
-    from app.models import IntegrationExchange, ReliableMessage, TransportTask
+    from app.models import CallbackReceipt, ReliableMessage, TransportTask
 
     async with factory.begin() as session:
         await session.execute(
-            update(IntegrationExchange)
-            .where(
-                IntegrationExchange.role == "RECEIPT", IntegrationExchange.receipt_active.is_(True)
-            )
-            .values(receipt_active=False)
-            .where(IntegrationExchange.operation_id.in_(operation_ids))
+            update(CallbackReceipt)
+            .where(CallbackReceipt.active.is_(True))
+            .where(CallbackReceipt.operation_id.in_(operation_ids))
+            .values(active=False)
         )
         await session.execute(
             delete(ReliableMessage).where(ReliableMessage.target.in_(t.target for t in tasks))
@@ -1584,15 +1482,7 @@ async def formal_manual_fixture(
     from app.integrations.ecs_command.clients import DynamicClients
     from app.integrations.ecs_command.result import receive_ecs_result
     from app.integrations.wms_callback.receiver import receive
-    from app.models import (
-        Device,
-        DeviceRoute,
-        IntegrationExchange,
-        IntegrationRecord,
-        ReliableMessage,
-        TransportTask,
-        WorkLine,
-    )
+    from app.models import Device, DeviceRoute, ReliableMessage, TransportTask, WorkLine
     from app.reliable.sender import Sender
     from app.reliable.store import MessageStore
     from app.services.device_bindings import resolve_binding
@@ -1900,11 +1790,11 @@ async def formal_manual_fixture(
                 return [dict(row) for row in (await session.execute(query)).mappings()]
 
         async def result(code, *, status="SUCCESS", rollback=False, before_commit=None):
+            from app.models import EcsCommand
+
             async with factory() as session:
                 command = await session.scalar(
-                    select(IntegrationExchange)
-                    .where(IntegrationExchange.role == "ECS_COMMAND")
-                    .where(IntegrationExchange.command_code == code)
+                    select(EcsCommand).where(EcsCommand.command_code == code)
                 )
                 raw = json.dumps(
                     dict(
@@ -1955,15 +1845,7 @@ async def formal_manual_fixture(
                         evidence["/".join(key)] = [
                             dict(r) for r in (await session.execute(select(table))).mappings()
                         ]
-                    for model in (
-                        WorkLine,
-                        Device,
-                        DeviceRoute,
-                        IntegrationExchange,
-                        ReliableMessage,
-                        TransportTask,
-                        IntegrationRecord,
-                    ):
+                    for model in (WorkLine, Device, DeviceRoute, ReliableMessage, TransportTask):
                         evidence[model.__tablename__] = [
                             dict(r)
                             for r in (await session.execute(select(model.__table__))).mappings()
@@ -1978,15 +1860,6 @@ async def formal_manual_fixture(
                 )
             await sender.aclose()
             async with factory.begin() as session:
-                history_ids = list(
-                    await session.scalars(
-                        select(IntegrationExchange.id).where(
-                            owned_device(IntegrationExchange.device_code)
-                            | IntegrationExchange.operation_id.in_(state.receipts)
-                            | IntegrationExchange.target_key.in_(targets)
-                        )
-                    )
-                )
                 await session.execute(
                     delete(TransportTask).where(
                         TransportTask.operation_id.in_(
@@ -1997,12 +1870,8 @@ async def formal_manual_fixture(
                     )
                 )
                 await session.execute(
-                    delete(ReliableMessage).where(
-                        ReliableMessage.target.in_(targets)
-                        | ReliableMessage.exchange_id.in_(history_ids)
-                    )
+                    delete(ReliableMessage).where(ReliableMessage.target.in_(targets))
                 )
-                await clear_integration_history(session, history_ids)
                 await clear_test_rack_jobs(session, state.lines)
                 cleanup_tables = list(reversed(tuple(tables.items())))
                 cleanup_tables.sort(key=lambda pair: pair[1].name != "bin_roller_bin_return")
@@ -2327,22 +2196,20 @@ def bin_roller_query(tables, key):
     """Read current checkpoints; host tests keep their responsibility-oriented helpers."""
     from sqlalchemy import BigInteger, case, literal, select, union_all
 
-    from app.models import IntegrationExchange
+    from app.models import CallbackReceipt
 
-    receipt = (
-        select(
-            IntegrationExchange.receipt_id.label("id"),
-            IntegrationExchange.operation,
-            IntegrationExchange.operation_id,
-            IntegrationExchange.device_code,
-            IntegrationExchange.event_envelope,
-            IntegrationExchange.application_ref,
-            IntegrationExchange.event_context,
-            IntegrationExchange.created_at,
-        )
-        .where(IntegrationExchange.role == "RECEIPT", IntegrationExchange.receipt_active.is_(True))
-        .subquery()
+    receipt = select(
+        CallbackReceipt.receipt_id.label("id"),
+        CallbackReceipt.operation,
+        CallbackReceipt.operation_id,
+        CallbackReceipt.device_code,
+        CallbackReceipt.event_envelope,
+        CallbackReceipt.application_ref,
+        CallbackReceipt.event_context,
+        CallbackReceipt.created_at,
     )
+    receipt = receipt.where(CallbackReceipt.active.is_(True))
+    receipt = receipt.subquery()
     if key == "scan2_release":
         c = tables["bin_passage"].c
         return (
@@ -2876,53 +2743,35 @@ async def message_history_view(session, message):
         return None
     from types import SimpleNamespace
 
-    from app.integrations.history import read_bodies
-
-    refs = {
-        "request_raw": message.request_record_id,
-        "response_raw": message.terminal_response_record_id,
-        "last_response_raw": message.last_response_record_id,
-    }
-    bodies = await read_bodies(
-        session, record_ids=tuple(identity for identity in refs.values() if identity)
-    )
     values = {c.key: getattr(message, c.key) for c in message.__table__.c}
     values.update(
         {
-            name: bodies[identity].raw_body if identity in bodies else None
-            for name, identity in refs.items()
+            "request_raw": message.frozen_request_wire,
+            "response_raw": message.terminal_response_wire,
+            "last_response_raw": message.last_response_wire,
         }
     )
     return SimpleNamespace(**values)
 
 
 async def set_message_bodies(session, message, **values):
+    from hashlib import sha256
+
     from app.core.identifiers import uuid7
-    from app.integrations.history import RecordDraft, write_record
 
     for name, raw in values.items():
         field = {
-            "request_raw": "request_record_id",
-            "response_raw": "terminal_response_record_id",
-            "last_response_raw": "last_response_record_id",
+            "request_raw": "frozen_request_wire",
+            "response_raw": "terminal_response_wire",
+            "last_response_raw": "last_response_wire",
         }[name]
-        identity = (
-            None
-            if raw is None
-            else await write_record(
-                session,
-                draft=RecordDraft(
-                    exchange_id=message.exchange_id,
-                    record_kind="REQUEST_REGISTERED"
-                    if name == "request_raw"
-                    else "HTTP_RESPONSE_OBSERVED",
-                    event_key="TEST_SEED:" + str(uuid7()),
-                    direction="OUTBOUND" if name == "request_raw" else "INBOUND",
-                    raw_body=raw,
-                ),
-            )
-        )
-        setattr(message, field, identity)
+        setattr(message, field, raw)
+        if name == "response_raw":
+            message.terminal_response_record_id = uuid7() if raw is not None else None
+        elif name == "last_response_raw":
+            message.last_response_record_id = uuid7() if raw is not None else None
+        if name == "request_raw" and raw is not None:
+            message.frozen_request_sha256 = sha256(raw).hexdigest()
 
 
 async def update_message_bodies(session, statement, **values):
@@ -2941,25 +2790,9 @@ async def update_message_bodies(session, statement, **values):
 
 
 async def seed_transport_task(session, task):
-    from app.models import IntegrationExchange
+    from app.core.identifiers import uuid7
 
-    root = IntegrationExchange(
-        role="OUTGOING",
-        protocol="wms-transport",
-        peer_system="WMS",
-        direction="OUTBOUND",
-        interaction_kind="REQUEST",
-        identity_kind="OPERATION_ID",
-        identity_value=task.operation_id,
-        operation="transport.task.submit@v1",
-        operation_id=task.operation_id,
-        owner_domain=task.owner_domain,
-        created_at=task.created_at,
-        coverage="PARTIAL",
-    )
-    session.add(root)
-    await session.flush()
-    task.submission_exchange_id = root.id
+    task.submission_exchange_id = uuid7()
     session.add(task)
     await session.flush()
     return task
@@ -3005,18 +2838,22 @@ def copy_history_tables(metadata):
     from sqlalchemy import Sequence
 
     from app.models import (
-        IntegrationExchange,
-        IntegrationRecord,
-        IntegrationReference,
+        CallbackReceipt,
+        EcsCommand,
+        EcsResultEvidence,
+        EcsSendEvidence,
         ReliableDeliveryAttempt,
+        RuntimeRetentionHold,
     )
-    from app.models.integration_history import RECEIPT_SEQUENCE
+    from app.models.integration_runtime import RECEIPT_SEQUENCE
 
     for model in (
-        IntegrationExchange,
-        IntegrationRecord,
-        IntegrationReference,
         ReliableDeliveryAttempt,
+        CallbackReceipt,
+        EcsCommand,
+        EcsSendEvidence,
+        EcsResultEvidence,
+        RuntimeRetentionHold,
     ):
         if model.__table__.key not in metadata.tables:
             model.__table__.to_metadata(metadata)
@@ -3024,45 +2861,19 @@ def copy_history_tables(metadata):
 
 
 async def get_receipt_by_id(session, receipt_id):
-    from sqlalchemy import select
-
     from app.integrations.callback_receipts import find_receipt
-    from app.models import IntegrationExchange
+    from app.models import CallbackReceipt
 
-    original = (
-        await session.execute(
-            select(IntegrationExchange.operation, IntegrationExchange.operation_id).where(
-                IntegrationExchange.role == "RECEIPT",
-                IntegrationExchange.receipt_active.is_(True),
-                IntegrationExchange.receipt_id == receipt_id,
-            )
-        )
-    ).one_or_none()
+    original = await session.get(CallbackReceipt, receipt_id)
     return (
-        await find_receipt(session, original.operation, original.operation_id) if original else None
+        await find_receipt(session, original.operation, original.operation_id)
+        if original and original.active
+        else None
     )
 
 
 async def set_submission_acceptance(session, task, evidence):
-    from app.core.identifiers import uuid7
-    from app.integrations.history import RecordDraft, write_record
-
-    for slot, field in (
-        ("request", "acceptance_request_record_id"),
-        ("response", "acceptance_response_record_id"),
-    ):
-        identity = await write_record(
-            session,
-            draft=RecordDraft(
-                exchange_id=task.submission_exchange_id,
-                record_kind="REQUEST_REGISTERED" if slot == "request" else "HTTP_RESPONSE_OBSERVED",
-                event_key="TEST_ACCEPTANCE:" + str(uuid7()),
-                direction="OUTBOUND" if slot == "request" else "INBOUND",
-                raw_body=evidence[slot + "_raw"].encode(),
-            ),
-        )
-        setattr(task, field, identity)
     task.submission_acceptance = {
-        **{k: v for k, v in evidence.items() if k not in {"request_raw", "response_raw"}},
+        **evidence,
         "format_version": 2,
     }

@@ -125,7 +125,6 @@ def _run(connection) -> None:
         if sqlite:
             connection.exec_driver_sql("BEGIN IMMEDIATE")
         schema = None if sqlite else _prepare_schema(connection)
-        options = context.get_x_argument(as_dictionary=True)
         context.configure(
             connection=connection,
             target_metadata=target_metadata,
@@ -139,10 +138,8 @@ def _run(connection) -> None:
             context.run_migrations()
         command = getattr(context.config.cmd_opts, "cmd", None)
         if command and command[0].__name__ == "upgrade":
-            use_runtime = (
-                options.get("fence_legacy_writes") == "true"
-                or get_settings().INTEGRATION_RUNTIME_AUTHORITY
-            )
+            options = context.get_x_argument(as_dictionary=True)
+            use_runtime = options.get("fence_legacy_writes") == "true"
             from app.integrations.runtime_authority import (
                 PREVIOUS_QUERY_REVISION,
                 QUERY_REVISION,
@@ -151,11 +148,7 @@ def _run(connection) -> None:
             )
 
             revision = context.get_context().get_current_revision()
-            if (
-                not use_runtime
-                and revision != PREVIOUS_QUERY_REVISION
-                and revision not in query_revisions()
-            ):
+            if revision != PREVIOUS_QUERY_REVISION and revision not in query_revisions():
                 return
             try:
                 check_reconciled(

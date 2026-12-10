@@ -9,9 +9,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core import get_settings
 from app.core.identifiers import uuid7
-from app.integrations import history as history_records
-from app.integrations.runtime_authority import enabled
-from app.models.integration_history import IntegrationExchange
 from app.models.transport import TransportTask
 from app.reliable import MessageDraft, Outbox
 from app.reliable.config import parse_reliable_config, target_config_hint, targets_for_protocol
@@ -69,6 +66,8 @@ class TransportService:
     def outbox(self) -> Outbox:
         if self._outbox is None:
             targets = parse_reliable_config(get_settings()).targets
+            from app.integrations import history as history_records
+
             self._outbox = Outbox(targets, ADAPTERS, clock=self.clock, records=history_records)
         return self._outbox
 
@@ -289,24 +288,6 @@ class TransportService:
         await ensure_savepoint_transaction(session)
         async with session.begin_nested() as registration:
             exchange_id = uuid7()
-            if not enabled():
-                exchange = IntegrationExchange(
-                    id=exchange_id,
-                    role="OUTGOING",
-                    peer_system="WMS",
-                    protocol=PROTOCOL,
-                    direction="OUTBOUND",
-                    interaction_kind="REQUEST",
-                    operation=OPERATION,
-                    operation_id=operation_id,
-                    identity_kind="OPERATION_ID",
-                    identity_value=operation_id,
-                    target_key=target,
-                    owner_domain=self.owner_domain,
-                    created_at=now,
-                )
-                session.add(exchange)
-                await session.flush()
             task_row_id = await session.scalar(
                 insert(TransportTask)
                 .values(
@@ -329,25 +310,6 @@ class TransportService:
             if task_row_id is None:
                 await registration.rollback()
             else:
-                if not enabled():
-                    await history_records.write_reference(
-                        session,
-                        exchange_id=exchange_id,
-                        reference_kind="TRANSPORT_TASK",
-                        namespace="id",
-                        value=task_id,
-                        relation_role="SUBMISSION",
-                        created_at=now,
-                    )
-                    await history_records.write_reference(
-                        session,
-                        exchange_id=exchange_id,
-                        reference_kind="WORKLINE",
-                        namespace="code",
-                        value=caller.workline_id,
-                        relation_role="CALLER",
-                        created_at=now,
-                    )
                 await outbox.enqueue(
                     session,
                     MessageDraft(

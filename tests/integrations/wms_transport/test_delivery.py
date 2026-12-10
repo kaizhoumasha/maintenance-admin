@@ -5,7 +5,6 @@ from dataclasses import replace
 import pytest
 from sqlalchemy import delete, event, select
 
-from app.core.config import get_settings
 from app.core.identifiers import uuid7
 from app.http_client import (
     AsyncHttpClient,
@@ -100,7 +99,6 @@ async def test_legacy_gate_cannot_reopen_interrupted_xray_entry(
 
 
 @pytest.mark.parametrize("transport_storage", ["pg_transport_rig"], indirect=True)
-@pytest.mark.parametrize("runtime_authority", [False, True])
 @pytest.mark.parametrize("old_gate", [False, True])
 @pytest.mark.parametrize(
     "reply",
@@ -114,14 +112,10 @@ async def test_legacy_gate_cannot_reopen_interrupted_xray_entry(
     ],
 )
 async def test_transport_retry_budget_requires_a_valid_original_refusal(
-    transport_storage, transport_request, monkeypatch, runtime_authority, old_gate, reply
+    transport_storage, transport_request, old_gate, reply
 ):
-    from hashlib import sha256
-
-    from app.models import IntegrationRecord
     from app.reliable.lifecycle import EvidencePersistenceError, evidence_transaction
 
-    monkeypatch.setattr(get_settings(), "INTEGRATION_RUNTIME_AUTHORITY", runtime_authority)
     rig = transport_storage
     rig.service.owner_domain = "roller"
     async with rig.factory.begin() as session:
@@ -168,13 +162,8 @@ async def test_transport_retry_budget_requires_a_valid_original_refusal(
             attempt.request_wire = b'{"operation_id":"another-request"}'
         elif reply == "valid_extension":
             assert attempt.response_state == "RESPONSE_OBSERVED"
-        elif runtime_authority:
-            attempt.response_wire = observed
         else:
-            record = await session.get(IntegrationRecord, attempt.response_record_id)
-            record.raw_body = observed
-            record.stored_bytes = len(observed)
-            record.body_sha256 = sha256(observed).hexdigest()
+            attempt.response_wire = observed
 
     rig.clock.advance(40)
     target = replace(rig.target, max_not_received_attempts=1)
@@ -241,7 +230,6 @@ def pause_before_finish(sender, monkeypatch):
 @pytest.mark.parametrize("previous", [None, "unknown", "unstarted"])
 @pytest.mark.parametrize("deadline", ["lease", "ttl"])
 @pytest.mark.parametrize("interruption", [None, "stop", "recover"])
-@pytest.mark.parametrize("runtime_authority", [False, True])
 async def test_skipped_send_gate_keeps_only_possible_dispatches(
     transport_storage,
     transport_request,
@@ -249,9 +237,7 @@ async def test_skipped_send_gate_keeps_only_possible_dispatches(
     previous,
     deadline,
     interruption,
-    runtime_authority,
 ):
-    monkeypatch.setattr(get_settings(), "INTEGRATION_RUNTIME_AUTHORITY", runtime_authority)
     rig = transport_storage
     rig.service.owner_domain = "roller"
     scope = ScopeRef("roller", "LINE", "return")
@@ -331,11 +317,9 @@ async def test_skipped_send_gate_keeps_only_possible_dispatches(
 @pytest.mark.parametrize(
     "settlement", ["new_only_claimed", "older_first", "newer_first", "missing_older_attempt"]
 )
-@pytest.mark.parametrize("runtime_authority", [False, True])
 async def test_unsent_evidence_closes_predecessor_in_either_lease_order(
-    transport_storage, transport_request, monkeypatch, settlement, runtime_authority
+    transport_storage, transport_request, monkeypatch, settlement
 ):
-    monkeypatch.setattr(get_settings(), "INTEGRATION_RUNTIME_AUTHORITY", runtime_authority)
     rig = transport_storage
     rig.service.owner_domain = "roller"
     scope = ScopeRef("roller", "LINE", "return")
@@ -419,7 +403,6 @@ async def test_unsent_evidence_closes_predecessor_in_either_lease_order(
         await newer.aclose()
 
 
-@pytest.mark.parametrize("runtime_authority", [False, True])
 @pytest.mark.parametrize(
     "settlement",
     [
@@ -433,9 +416,8 @@ async def test_unsent_evidence_closes_predecessor_in_either_lease_order(
 )
 @pytest.mark.parametrize("peer_declined", [False, True])
 async def test_confirmed_non_delivery_applies_budget_after_lease_recovery(
-    transport_storage, transport_request, monkeypatch, runtime_authority, settlement, peer_declined
+    transport_storage, transport_request, monkeypatch, settlement, peer_declined
 ):
-    monkeypatch.setattr(get_settings(), "INTEGRATION_RUNTIME_AUTHORITY", runtime_authority)
     rig = transport_storage
     rig.service.owner_domain = "roller"
     rig.target = replace(rig.target, max_not_received_attempts=1)
@@ -542,11 +524,9 @@ async def test_confirmed_non_delivery_applies_budget_after_lease_recovery(
 
 
 @pytest.mark.parametrize("older_first", [False, True])
-@pytest.mark.parametrize("runtime_authority", [False, True])
 async def test_late_peer_decline_counts_once_in_current_retry_budget(
-    transport_storage, transport_request, monkeypatch, older_first, runtime_authority
+    transport_storage, transport_request, monkeypatch, older_first
 ):
-    monkeypatch.setattr(get_settings(), "INTEGRATION_RUNTIME_AUTHORITY", runtime_authority)
     rig = transport_storage
     rig.service.owner_domain = "roller"
     rig.target = replace(rig.target, max_not_received_attempts=2)
@@ -614,7 +594,6 @@ async def test_late_peer_decline_counts_once_in_current_retry_budget(
         await newer.aclose()
 
 
-@pytest.mark.parametrize("runtime_authority", [False, True])
 @pytest.mark.parametrize("lease_state", ["unclaimed", "claimed", "expired"])
 @pytest.mark.parametrize(
     ("old_budget", "new_budget", "expected_status"),
@@ -624,13 +603,11 @@ async def test_late_peer_decline_leaves_budget_decision_to_current_sender(
     transport_storage,
     transport_request,
     monkeypatch,
-    runtime_authority,
     lease_state,
     old_budget,
     new_budget,
     expected_status,
 ):
-    monkeypatch.setattr(get_settings(), "INTEGRATION_RUNTIME_AUTHORITY", runtime_authority)
     rig = transport_storage
     rig.service.owner_domain = "roller"
     async with rig.factory.begin() as session:

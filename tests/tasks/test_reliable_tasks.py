@@ -39,15 +39,14 @@ async def test_cleanup_task_commits_on_real_database(pg_sessions, pg_url, monkey
     from app.core.identifiers import uuid7
     from app.models import ReliableMessage
     from app.tasks import reliable_tasks
-    from tests.helpers import clear_integration_history, seed_reliable_message
+    from tests.helpers import seed_reliable_message
 
-    roots = []
     marker = "task-" + uuid7().hex
     old = datetime.now(UTC) - timedelta(days=100)
     try:
         async with pg_sessions() as session:
             for status in ("DONE", "PENDING", "SENDING"):
-                message = await seed_reliable_message(
+                await seed_reliable_message(
                     session,
                     target=marker,
                     operation="opaque",
@@ -59,7 +58,6 @@ async def test_cleanup_task_commits_on_real_database(pg_sessions, pg_url, monkey
                     created_at=old,
                     updated_at=old,
                 )
-                roots.append(message.exchange_id)
             await session.commit()
         monkeypatch.setattr(
             reliable_tasks,
@@ -78,5 +76,4 @@ async def test_cleanup_task_commits_on_real_database(pg_sessions, pg_url, monkey
     finally:
         async with pg_sessions() as session:
             await session.execute(delete(ReliableMessage).where(ReliableMessage.target == marker))
-            await clear_integration_history(session, roots)
             await session.commit()

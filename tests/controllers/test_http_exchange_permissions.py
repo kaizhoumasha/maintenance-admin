@@ -3,14 +3,9 @@ from datetime import UTC, datetime
 from hashlib import sha256
 from uuid import UUID
 
-import pytest
-from sqlalchemy import select, text
-from sqlalchemy.exc import DBAPIError
-from sqlalchemy.ext.asyncio import async_sessionmaker
+from sqlalchemy import select
 
-from app.core.config import get_settings
 from app.core.identifiers import uuid7
-from app.integrations.runtime_authority import require_reconciled
 from app.models import (
     AuditLog,
     CallbackReceipt,
@@ -21,80 +16,13 @@ from app.models import (
     WmsHttpExchange,
     role_permission,
 )
-from scripts.retire_http_exchange_legacy import (
-    CHECKS,
-    PROOFS,
-    TABLES,
-    WRITERS,
-    RetirementRefused,
-    read_evidence,
-    retire,
-)
-from tests.helpers import run_alembic
 
 
-@pytest.fixture
-async def cutover(state_migration, monkeypatch):
-    url = state_migration.engine.url.render_as_string(hide_password=False)
-    result = await run_alembic(url, "-x", "fence_legacy_writes=true", "upgrade", "head")
-    assert result.returncode == 0, result.stdout + result.stderr
-    factory = async_sessionmaker(state_migration.engine, expire_on_commit=False)
-    monkeypatch.setattr(get_settings(), "INTEGRATION_RUNTIME_AUTHORITY", True)
-    await require_reconciled(factory)
-    return factory
-
-
-@pytest.mark.parametrize(
-    "state_migration",
-    [("TEST_HISTORY_MIGRATION_DATABASE_URL", "postgresql", "http_exchange_runtime_authority")],
-    indirect=True,
-)
-async def test_view_migration_preserves_existing_metadata_grants(state_migration, monkeypatch):
-    engine = state_migration.engine
-    monkeypatch.setattr(get_settings(), "INTEGRATION_RUNTIME_AUTHORITY", True)
-    with pytest.raises(RuntimeError, match="successful reconciliation"):
-        await require_reconciled(async_sessionmaker(engine))
-    role = "history_existing_" + uuid7().hex
-    async with engine.begin() as connection:
-        await connection.execute(text(f"CREATE ROLE {role}"))
-        await connection.execute(text(f"GRANT USAGE ON SCHEMA enterprise_backend TO {role}"))
-        for view in ("integration_exchange_summary", "integration_record_summary"):
-            await connection.execute(text(f"GRANT SELECT ON {view} TO {role}"))
-    try:
-        await state_migration.migrate("upgrade", "http_exchange_query_views")
-        refused = await run_alembic(
-            engine.url.render_as_string(hide_password=False),
-            "-x",
-            "fence_legacy_writes=true",
-            "upgrade",
-            "head",
-        )
-        assert refused.returncode
-        assert "fencing all legacy writers" in refused.stdout + refused.stderr
-        await state_migration.migrate("downgrade", "http_exchange_runtime_authority")
-        await state_migration.migrate("upgrade", "http_exchange_query_views")
-        async with engine.begin() as connection:
-            await connection.execute(text(f"SET LOCAL ROLE {role}"))
-            for view in ("integration_exchange_summary", "integration_record_summary"):
-                assert await connection.scalar(text(f"SELECT count(*) FROM {view}")) == 0
-    finally:
-        async with engine.begin() as connection:
-            await connection.execute(text(f"DROP OWNED BY {role}"))
-            await connection.execute(text(f"DROP ROLE {role}"))
-
-
-@pytest.mark.parametrize(
-    "state_migration",
-    [("TEST_HISTORY_MIGRATION_DATABASE_URL", "postgresql", "http_exchange_runtime_expand")],
-    indirect=True,
-)
-async def test_query_and_body_permission_with_old_tables_hidden(
-    cutover, client, admin, monkeypatch
-):
+async def test_runtime_exchange_query_and_body_permission(pg_sessions, client, admin, monkeypatch):
     from app.main import app
     from app.models import ReliableMessage
 
-    monkeypatch.setattr(app.state, "integration_history_session_factory", cutover)
+    monkeypatch.setattr(app.state, "integration_history_session_factory", pg_sessions)
     wms_id, ecs_id, transport_id = str(uuid7()), str(uuid7()), "transport-" + str(uuid7())
     receipt_only_id = str(uuid7())
     wire = b'{"data":{"private":"fixture-body"}}'
@@ -142,7 +70,7 @@ async def test_query_and_body_permission_with_old_tables_hidden(
     }
     replay_id = uuid7()
     operation = "sorting.task.prepare@v1"
-    async with cutover.begin() as session:
+    async with pg_sessions.begin() as session:
         session.add_all(attempts.values())
         session.add_all(
             CallbackReceipt(
@@ -171,8 +99,6 @@ async def test_query_and_body_permission_with_old_tables_hidden(
                 **details,
             )
         )
-        for name in TABLES:
-            await session.execute(text(f"ALTER TABLE {name} RENAME TO hidden_{name}"))
         session.add(
             ReliableMessage(
                 target="isolated",
@@ -214,7 +140,7 @@ async def test_query_and_body_permission_with_old_tables_hidden(
         session.add(message)
     from app.services import dev_submit_service, dev_wms_request_service
 
-    async with cutover() as session:
+    async with pg_sessions() as session:
         for row in (
             (await dev_wms_request_service.message_status(session, wms_id))[0],
             (await dev_submit_service.message_status(session, transport_id))[0],
@@ -368,141 +294,3 @@ async def test_query_and_body_permission_with_old_tables_hidden(
         payload_read = by_path[f"{root}/http-exchanges/{{peer}}/{{exchange_id}}/{{side}}"]
         assert payload_read.detail["side"] == "request"
         assert payload_read.detail["representation"] == "payload"
-    async with cutover() as session:
-        assert await session.scalar(text("SELECT count(*) FROM integration_exchange_summary")) == 4
-        assert await session.scalar(text("SELECT count(*) FROM integration_record_summary")) == 8
-        for name in ("integration_exchange_summary", "integration_record_summary"):
-            result = await session.execute(text(f"SELECT * FROM {name} LIMIT 0"))
-            assert not set(result.keys()) & {
-                "request_wire",
-                "response_wire",
-                "request_payload",
-                "response_payload",
-                "raw_body",
-            }
-    engine = cutover.kw["bind"]
-    role = "history_meta_" + uuid7().hex
-    async with engine.begin() as connection:
-        await connection.execute(text(f"CREATE ROLE {role}"))
-        await connection.execute(text(f"GRANT USAGE ON SCHEMA enterprise_backend TO {role}"))
-        await connection.execute(
-            text(
-                "GRANT SELECT ON integration_exchange_summary, integration_record_summary "
-                f"TO {role}"
-            )
-        )
-    try:
-        async with engine.begin() as connection:
-            await connection.execute(text(f"SET LOCAL ROLE {role}"))
-            assert (
-                await connection.scalar(text("SELECT count(*) FROM integration_exchange_summary"))
-                == 4
-            )
-            with pytest.raises(DBAPIError, match="permission denied"):
-                async with connection.begin_nested():
-                    await connection.execute(text("SELECT request_wire FROM wms_http_exchange"))
-    finally:
-        async with engine.begin() as connection:
-            await connection.execute(text(f"DROP OWNED BY {role}"))
-            await connection.execute(text(f"DROP ROLE {role}"))
-
-
-@pytest.mark.parametrize(
-    "state_migration",
-    [("TEST_HISTORY_MIGRATION_DATABASE_URL", "postgresql", "http_exchange_runtime_expand")],
-    indirect=True,
-)
-async def test_retirement_refuses_dependencies_then_drops_only_old_tables(
-    cutover, tmp_path, monkeypatch
-):
-    proof = tmp_path / "proof.json"
-    evidence = (
-        dict.fromkeys(WRITERS, "DRAINED")
-        | dict.fromkeys(CHECKS, "RETIRED")
-        | {field: "isolated-fixture" for field in PROOFS}
-    )
-    proof.write_text(
-        json.dumps(
-            {key: value for key, value in evidence.items() if key != "integration_acceptance"}
-        )
-    )
-    with pytest.raises(RetirementRefused, match="缺少"):
-        read_evidence(proof)
-    proof.write_text(json.dumps(evidence | {"manual": "UNKNOWN"}))
-    with pytest.raises(RetirementRefused, match="排空"):
-        read_evidence(proof)
-    proof.write_text(json.dumps(evidence | {"backfill": "ACTIVE"}))
-    with pytest.raises(RetirementRefused, match="依赖"):
-        read_evidence(proof)
-    proof.write_text(json.dumps(evidence))
-    evidence = read_evidence(proof)
-    engine = cutover.kw["bind"]
-    exchange_id = uuid7()
-    async with cutover.begin() as session:
-        session.add(
-            WmsHttpExchange(
-                id=exchange_id,
-                initiator="WES",
-                interaction_kind="DECISION",
-                traffic_source="PEER",
-                started_at=datetime.now(UTC),
-                http_method="POST",
-                endpoint_path="/decisions",
-                request_wire_state="UNAVAILABLE",
-                response_wire_state="UNAVAILABLE",
-                attempt_state="OPEN",
-            )
-        )
-    async with engine.begin() as writer:
-        await writer.execute(text("SELECT 1 FROM reliable_message"))
-        with pytest.raises(RetirementRefused, match="数据库事务"):
-            async with engine.begin() as connection:
-                await retire(connection, evidence, apply=True)
-    async with engine.begin() as connection:
-        await connection.execute(
-            text("CREATE VIEW old_reader AS SELECT id FROM integration_exchange")
-        )
-        await connection.execute(
-            text("CREATE TABLE old_owner (exchange_id uuid REFERENCES integration_exchange(id))")
-        )
-        await connection.execute(
-            text("""
-            CREATE FUNCTION old_function() RETURNS bigint LANGUAGE SQL
-            BEGIN ATOMIC SELECT count(*) FROM integration_exchange; END
-        """)
-        )
-    with pytest.raises(
-        RetirementRefused, match="foreign_key old_owner.*routine old_function.*view old_reader"
-    ):
-        async with engine.begin() as connection:
-            await retire(connection, evidence, apply=False)
-    async with engine.begin() as connection:
-        for name in TABLES:
-            assert await connection.scalar(text("SELECT to_regclass(:name)"), {"name": name})
-        await connection.execute(text("DROP VIEW old_reader"))
-        await connection.execute(text("DROP TABLE old_owner"))
-        await connection.execute(text("DROP FUNCTION old_function()"))
-    async with engine.begin() as connection:
-        await retire(connection, evidence, apply=False)
-        assert await connection.scalar(text("SELECT to_regclass('integration_exchange')"))
-    async with engine.begin() as connection:
-        await retire(connection, evidence, apply=True)
-    await require_reconciled(cutover)
-    monkeypatch.setattr(get_settings(), "INTEGRATION_RUNTIME_AUTHORITY", False)
-    with pytest.raises(RuntimeError, match="requires INTEGRATION_RUNTIME_AUTHORITY=true"):
-        await require_reconciled(cutover)
-    async with engine.connect() as connection:
-        for name in TABLES:
-            assert (
-                await connection.scalar(text("SELECT to_regclass(:name)"), {"name": name}) is None
-            )
-        assert await connection.scalar(text("SELECT id FROM integration_exchange_summary")) == (
-            exchange_id
-        )
-        assert await connection.scalar(
-            text("SELECT exchange_id FROM integration_record_summary")
-        ) == (exchange_id)
-        assert (
-            await connection.scalar(text("SELECT count(*) FROM integration_history_retirement"))
-            == 1
-        )

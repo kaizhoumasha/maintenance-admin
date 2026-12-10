@@ -27,7 +27,10 @@ class SourceFlow:
         bindings = await lock_line(session, self.dispatch, task.work_line_id)
         jobs = list(
             await self.dispatch.jobs(
-                session, work_line_id=task.work_line_id, source_kinds=("AUTO_INBOUND_SOURCE",)
+                session,
+                work_line_id=task.work_line_id,
+                task_id=task_id,
+                source_kinds=("AUTO_INBOUND_SOURCE",),
             )
         )
         line = await session.get(WorkLine, task.work_line_id)
@@ -82,7 +85,10 @@ class SourceFlow:
                 continue
             jobs = list(
                 await self.dispatch.jobs(
-                    session, work_line_id=task.work_line_id, source_kinds=("AUTO_INBOUND_SOURCE",)
+                    session,
+                    work_line_id=task.work_line_id,
+                    task_id=task_id,
+                    source_kinds=("AUTO_INBOUND_SOURCE",),
                 )
             )
             same = [
@@ -180,7 +186,10 @@ class SourceFlow:
                 )
                 await self.ports.advance(session, job_id=job_id, now_ms=now_ms)
         for job in await self.dispatch.jobs(
-            session, work_line_id=task.work_line_id, source_kinds=("AUTO_INBOUND_SOURCE",)
+            session,
+            work_line_id=task.work_line_id,
+            task_id=task_id,
+            source_kinds=("AUTO_INBOUND_SOURCE",),
         ):
             if job.origin.task_id == task_id:
                 await self.ports.advance(session, job_id=job.id, now_ms=now_ms)

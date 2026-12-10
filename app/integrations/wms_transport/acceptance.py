@@ -10,10 +10,10 @@ from typing import Literal
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.core.identifiers import uuid7
 from app.core.strict_json import canonical_digest, json_object
 from app.http_client import DeliveryState, HttpResult
-from app.integrations import history
-from app.integrations.runtime_authority import enabled
+from app.integrations.http_exchanges import note_response
 from app.integrations.wms_envelope import outgoing_message, stored_response
 from app.models import TransportTask
 from app.reliable import OutgoingMessage, VerdictKind
@@ -141,11 +141,7 @@ def _saved(task, evidence):
     }
     for side in ("request", "response"):
         key = side + "_raw"
-        evidence[key] = (
-            original[key]
-            if enabled()
-            else history.projected_body(task, name="acceptance_" + side).decode()
-        )
+        evidence[key] = original[key]
     message = OutgoingMessage(
         evidence["target"],
         OPERATION,
@@ -310,19 +306,19 @@ def submission_observer(
                         raise ValueError("Claim does not identify the original submission")
                     snapshot = asdict(basis)
                     snapshot["evidence_sha256"] = canonical_digest(snapshot)
-                    if not enabled():
-                        del snapshot["request_raw"], snapshot["response_raw"]
                     snapshot["format_version"] = 2
-                    response_id = await history.observe_response(
-                        session, claim=claim, outcome=outcome, at=datetime.now(UTC)
+                    await note_response(
+                        session,
+                        claim=claim,
+                        outcome=outcome,
+                        record_id=outcome.observation_record_id or uuid7(),
+                        at=datetime.now(UTC),
                     )
                     await session.execute(
                         task_table.update()
                         .where(identity)
                         .values(
                             submission_acceptance=snapshot,
-                            acceptance_request_record_id=claim.message.request_record_id,
-                            acceptance_response_record_id=response_id,
                         )
                     )
                     if basis.owner_domain is not None:

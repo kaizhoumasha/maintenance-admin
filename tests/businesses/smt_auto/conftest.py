@@ -34,9 +34,12 @@ from app.integrations.wms_request import operation as requests
 from app.integrations.wms_transport import ADAPTERS as TRANSPORT_ADAPTERS
 from app.integrations.wms_transport import TransportService
 from app.models import (
+    CallbackReceipt,
     Device,
     DeviceRoute,
-    IntegrationExchange,
+    EcsCommand,
+    EcsResultEvidence,
+    EcsSendEvidence,
     ReliableMessage,
     TransportTask,
     WorkLine,
@@ -61,9 +64,10 @@ async def auto_receiver(request, monkeypatch, postgres_tables):
                 WorkLine,
                 DeviceRoute,
                 Device,
+                CallbackReceipt,
+                EcsCommand,
                 RackJob,
                 RackAction,
-                IntegrationExchange,
                 ReliableMessage,
             )
         ),
@@ -258,6 +262,10 @@ async def direction_host(monkeypatch, request, postgres_tables):
                 ReliableMessage,
                 WorkLinePosition,
                 Device,
+                CallbackReceipt,
+                EcsCommand,
+                EcsResultEvidence,
+                EcsSendEvidence,
                 DeviceRoute,
                 TransportTask,
                 RackJob,
@@ -383,7 +391,6 @@ async def s5_roller(direction_host, monkeypatch):
     from app.integrations.ecs_command.result import receive_ecs_result
     from app.integrations.ecs_command.routing import RouteAuthorization, RouteSnapshot
     from app.integrations.ecs_command.service import CommandOwner, EcsCommands
-    from app.models import IntegrationExchange
 
     host = direction_host
     host.entry.COMPONENTS = (COMPONENT, replace(ROLLER, entry_modules=ROLLER.entry_modules[:1]))
@@ -404,8 +411,6 @@ async def s5_roller(direction_host, monkeypatch):
     metadata = MetaData(schema=Base.metadata.schema)
     tables = {key: table.to_metadata(metadata) for key, table in ROLLER_TABLES.items()}
     for model in (CoarseSortingJob, CoarseSortingAction, RackPreparation):
-        model.__table__.to_metadata(metadata)
-    for model in (IntegrationExchange,):
         model.__table__.to_metadata(metadata)
     async with host.factory.kw["bind"].begin() as connection:
         copy_history_tables(metadata)

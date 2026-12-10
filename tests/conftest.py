@@ -1,8 +1,6 @@
 import asyncio
 import math
 import os
-import subprocess
-import sys
 import time
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
@@ -56,7 +54,7 @@ from app.models import (  # noqa: E402
     WorkLine,
     role_permission,
 )
-from app.models import integration_history as _integration_history  # noqa: F401,E402
+from app.models import integration_runtime as _integration_runtime  # noqa: F401,E402
 from app.services.session_service import _ISSUE_TOKENS, _REVOKE_ALL  # noqa: E402
 from scripts.seed_admin import seed_admin  # noqa: E402
 
@@ -80,6 +78,7 @@ def sqlite_tables(tmp_path_factory):
     async def populate(engine):
         nonlocal template
         assert engine.dialect.name == "sqlite"
+        engine.update_execution_options(schema_translate_map={SCHEMA: None, None: None})
         try:
             if template is None:
                 candidate = tmp_path_factory.mktemp("sqlite-schema") / "base.db"
@@ -95,6 +94,9 @@ def sqlite_tables(tmp_path_factory):
                 # Drain the source worker before resetting the destination on cancellation.
                 async with aiosqlite.connect(f"{template.as_uri()}?mode=ro", uri=True) as source:
                     await source.backup(raw.driver_connection)
+                from migrations.http_exchange_views_v1 import create_http_views
+
+                await connection.run_sync(create_http_views, initiator=True)
         except BaseException:
             await engine.dispose()
             raise
@@ -107,12 +109,9 @@ def pg_url():
     url = os.environ.get("TEST_DATABASE_URL")
     if not url:
         pytest.skip("设置 TEST_DATABASE_URL 指向独立测试库后运行 PostgreSQL 测试")
-    subprocess.run(
-        [sys.executable, "-m", "alembic", "upgrade", "head"],
-        cwd=Path(__file__).parents[1],
-        env={**os.environ, "DATABASE_URL": url},
-        check=True,
-    )
+    from tests.migration_helpers import upgrade_postgres_to_head
+
+    upgrade_postgres_to_head(url)
     return url
 
 
@@ -144,7 +143,7 @@ async def postgres_tables():
     @asynccontextmanager
     async def database(url, family, metadata):
         if any(
-            table.name in {"reliable_message", "transport_task", "integration_exchange"}
+            table.name in {"reliable_message", "transport_task"}
             for table in metadata.tables.values()
         ):
             from tests.helpers import copy_history_tables
@@ -208,26 +207,15 @@ async def callback_db(request, tmp_path, monkeypatch, sqlite_tables):
     finally:
         if request.param == "postgres":
             async with factory.begin() as session:
-                from app.models import IntegrationExchange
-                from tests.helpers import clear_integration_history
+                from app.models import CallbackReceipt
 
-                outgoing = list(await session.scalars(select(ReliableMessage.exchange_id)))
                 await session.execute(
-                    update(IntegrationExchange)
-                    .where(
-                        IntegrationExchange.role == "RECEIPT",
-                        IntegrationExchange.receipt_active.is_(True),
-                    )
-                    .values(receipt_active=False)
+                    update(CallbackReceipt)
+                    .where(CallbackReceipt.active.is_(True))
+                    .values(active=False)
                 )
                 await session.execute(delete(ReliableMessage))  # Transport 回调测试造的任务与消息
                 await session.execute(delete(TransportTask))
-                received = list(
-                    await session.scalars(
-                        select(IntegrationExchange.id).where(IntegrationExchange.id.is_not(None))
-                    )
-                )
-                await clear_integration_history(session, set(outgoing + received))
         await engine.dispose()
 
 

@@ -14,7 +14,7 @@ from app.integrations.wms_callback import (
     Rejected,
     Unavailable,
 )
-from app.models import IntegrationExchange, WorkLine
+from app.models import CallbackReceipt, WorkLine
 
 
 def issued(task_id="TASK-1", mode="MANUAL", line="SORT-0", direction="outbound"):
@@ -262,11 +262,9 @@ async def test_archive_guard_routes_before_successful_replay(task_flow, name, da
     assert f.hosts["second"].calls == original_calls
     async with f.factory() as session:
         receipt = await session.scalar(
-            select(IntegrationExchange)
-            .where(
-                IntegrationExchange.role == "RECEIPT", IntegrationExchange.receipt_active.is_(True)
-            )
-            .where(IntegrationExchange.operation_id == json.loads(raw)["operation_id"])
+            select(CallbackReceipt)
+            .where(CallbackReceipt.active.is_(True))
+            .where(CallbackReceipt.operation_id == json.loads(raw)["operation_id"])
         )
         from tests.helpers import get_receipt_by_id
 
@@ -290,9 +288,8 @@ async def test_guard_exception_and_positive_return_do_not_commit(task_flow, guar
     async with f.factory() as session:
         assert (
             await session.scalar(
-                select(IntegrationExchange.receipt_id).where(
-                    IntegrationExchange.role == "RECEIPT",
-                    IntegrationExchange.receipt_active.is_(True),
+                select(CallbackReceipt.receipt_id).where(
+                    CallbackReceipt.active.is_(True),
                 )
             )
             is None
@@ -318,9 +315,8 @@ async def test_business_change_and_callback_receipt_commit_together(task_flow, f
         assert (await session.execute(select(f.hosts["first"].inputs))).all() == []
         receipts = (
             await session.execute(
-                select(IntegrationExchange).where(
-                    IntegrationExchange.role == "RECEIPT",
-                    IntegrationExchange.receipt_active.is_(True),
+                select(CallbackReceipt).where(
+                    CallbackReceipt.active.is_(True),
                 )
             )
         ).all()
@@ -358,11 +354,7 @@ async def test_reference_resolution_survives_receipt_retention(task_flow):
     assert (await f.deliver(raw)).status_code == 202
     async with f.factory() as session, session.begin():
         await session.execute(
-            update(IntegrationExchange)
-            .where(
-                IntegrationExchange.role == "RECEIPT", IntegrationExchange.receipt_active.is_(True)
-            )
-            .values(receipt_active=False)
+            update(CallbackReceipt).where(CallbackReceipt.active.is_(True)).values(active=False)
         )
         await session.execute(delete(f.hosts["first"].inputs))
         await session.execute(
@@ -375,11 +367,7 @@ async def test_reference_resolution_survives_receipt_retention(task_flow):
     assert len(f.hosts["first"].calls) == 2
     async with f.factory() as session, session.begin():
         await session.execute(
-            update(IntegrationExchange)
-            .where(
-                IntegrationExchange.role == "RECEIPT", IntegrationExchange.receipt_active.is_(True)
-            )
-            .values(receipt_active=False)
+            update(CallbackReceipt).where(CallbackReceipt.active.is_(True)).values(active=False)
         )
         await session.execute(delete(f.hosts["first"].tasks))
     assert (await f.deliver(raw)).status_code >= 400
@@ -430,11 +418,9 @@ async def test_missing_reference_refusal_survives_later_incompatible_task(task_f
     assert f.notices == notices == ["first"]
     async with f.factory() as session:
         receipt = await session.scalar(
-            select(IntegrationExchange)
-            .where(
-                IntegrationExchange.role == "RECEIPT", IntegrationExchange.receipt_active.is_(True)
-            )
-            .where(IntegrationExchange.operation_id == json.loads(raw)["operation_id"])
+            select(CallbackReceipt)
+            .where(CallbackReceipt.active.is_(True))
+            .where(CallbackReceipt.operation_id == json.loads(raw)["operation_id"])
         )
         from tests.helpers import get_receipt_by_id
 
@@ -588,9 +574,8 @@ async def test_business_wakeup_waits_for_outer_commit(task_flow, caller_fact):
         assert (await session.execute(select(f.hosts["first"].tasks))).all() == []
         assert (
             await session.scalar(
-                select(IntegrationExchange.receipt_id).where(
-                    IntegrationExchange.role == "RECEIPT",
-                    IntegrationExchange.receipt_active.is_(True),
+                select(CallbackReceipt.receipt_id).where(
+                    CallbackReceipt.active.is_(True),
                 )
             )
             is None
@@ -613,11 +598,9 @@ async def test_successful_replay_without_original_owner_is_unavailable(task_flow
     assert replay.body["data"] == {}
     async with f.factory() as session:
         receipt = await session.scalar(
-            select(IntegrationExchange)
-            .where(
-                IntegrationExchange.role == "RECEIPT", IntegrationExchange.receipt_active.is_(True)
-            )
-            .where(IntegrationExchange.operation_id == json.loads(raw)["operation_id"])
+            select(CallbackReceipt)
+            .where(CallbackReceipt.active.is_(True))
+            .where(CallbackReceipt.operation_id == json.loads(raw)["operation_id"])
         )
         from tests.helpers import get_receipt_by_id
 
@@ -666,11 +649,9 @@ async def test_guard_receives_deeply_readonly_original_response(task_flow):
         original["data"]["nested"]["items"][0] = 9
     async with f.factory() as session:
         receipt = await session.scalar(
-            select(IntegrationExchange)
-            .where(
-                IntegrationExchange.role == "RECEIPT", IntegrationExchange.receipt_active.is_(True)
-            )
-            .where(IntegrationExchange.operation_id == json.loads(raw)["operation_id"])
+            select(CallbackReceipt)
+            .where(CallbackReceipt.active.is_(True))
+            .where(CallbackReceipt.operation_id == json.loads(raw)["operation_id"])
         )
         from tests.helpers import get_receipt_by_id
 
@@ -758,11 +739,9 @@ async def test_missing_owner_preserves_only_definite_original_refusals(
         assert replay.body["data"] == {}
     async with f.factory() as session:
         receipt = await session.scalar(
-            select(IntegrationExchange)
-            .where(
-                IntegrationExchange.role == "RECEIPT", IntegrationExchange.receipt_active.is_(True)
-            )
-            .where(IntegrationExchange.operation_id == json.loads(raw)["operation_id"])
+            select(CallbackReceipt)
+            .where(CallbackReceipt.active.is_(True))
+            .where(CallbackReceipt.operation_id == json.loads(raw)["operation_id"])
         )
         from tests.helpers import get_receipt_by_id
 

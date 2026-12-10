@@ -10,7 +10,7 @@ from sqlalchemy import event, select, text, update
 from app.integrations import history as history_records
 from app.integrations.wms_callback import receive
 from app.main import app
-from app.models import IntegrationExchange
+from app.models import CallbackReceipt
 from tests.helpers import (
     FlowMove,
     business_flow_fixture,
@@ -115,12 +115,11 @@ async def test_acceptance_receipt_pending_and_state_roll_back_together(pg_flow, 
         async with flow.factory() as session:
             # Only this attempted identity; prior tests' receipts cannot affect the assertion.
             assert not await session.scalar(
-                select(IntegrationExchange.receipt_id)
+                select(CallbackReceipt.receipt_id)
                 .where(
-                    IntegrationExchange.role == "RECEIPT",
-                    IntegrationExchange.receipt_active.is_(True),
+                    CallbackReceipt.active.is_(True),
                 )
-                .where(IntegrationExchange.receipt_id.in_(flow.receipt_ids))
+                .where(CallbackReceipt.receipt_id.in_(flow.receipt_ids))
             )
         monkeypatch.setattr(service, "accept", original)
         assert (await client.post(path, json=body)).status_code == (200 if kind == "ecs" else 202)
@@ -766,12 +765,11 @@ async def test_partial_transport_callback_cleanup_keeps_unrelated_receipts(
                 len(
                     list(
                         await session.scalars(
-                            select(IntegrationExchange.receipt_id)
+                            select(CallbackReceipt.receipt_id)
                             .where(
-                                IntegrationExchange.role == "RECEIPT",
-                                IntegrationExchange.receipt_active.is_(True),
+                                CallbackReceipt.active.is_(True),
                             )
-                            .where(IntegrationExchange.operation_id.in_(operations))
+                            .where(CallbackReceipt.operation_id.in_(operations))
                         )
                     )
                 )
@@ -780,20 +778,18 @@ async def test_partial_transport_callback_cleanup_keeps_unrelated_receipts(
         await cleanup_flow_results(pg_sessions, [owned], operations)
         async with pg_sessions() as session:
             assert not await session.scalar(
-                select(IntegrationExchange.receipt_id)
+                select(CallbackReceipt.receipt_id)
                 .where(
-                    IntegrationExchange.role == "RECEIPT",
-                    IntegrationExchange.receipt_active.is_(True),
+                    CallbackReceipt.active.is_(True),
                 )
-                .where(IntegrationExchange.operation_id.in_(operations))
+                .where(CallbackReceipt.operation_id.in_(operations))
             )
             assert await session.scalar(
-                select(IntegrationExchange.receipt_id)
+                select(CallbackReceipt.receipt_id)
                 .where(
-                    IntegrationExchange.role == "RECEIPT",
-                    IntegrationExchange.receipt_active.is_(True),
+                    CallbackReceipt.active.is_(True),
                 )
-                .where(IntegrationExchange.operation_id.in_(sentinel_ops))
+                .where(CallbackReceipt.operation_id.in_(sentinel_ops))
             )
             result = await owned.service.get_result(
                 session,

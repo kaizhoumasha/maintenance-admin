@@ -21,8 +21,8 @@ from app.integrations.ecs_command import (
 from app.integrations.ecs_command.contracts import ErrorDetail
 from app.integrations.ecs_command.dev import DevEcsRoutes, LocalEcsRoutes, configure_local_ecs
 from app.integrations.ecs_command.result import receive_ecs_result
-from app.models import IntegrationExchange, ReliableMessage
-from tests.helpers import ecs_binding, read_history_body
+from app.models import EcsCommand, ReliableMessage
+from tests.helpers import ecs_binding
 
 
 class Item(BaseModel):
@@ -98,19 +98,8 @@ def arguments(ecs, **changes):
 
 async def assert_empty(ecs, session):
     assert await ecs.service.get_by_call(session, owner=ecs.owner, call_key="model-call") is None
-    for model in (IntegrationExchange, ReliableMessage):
-        assert (
-            await session.scalar(
-                select(func.count())
-                .select_from(model)
-                .where(
-                    IntegrationExchange.role == "ECS_COMMAND"
-                    if model is IntegrationExchange
-                    else True
-                )
-            )
-            == 0
-        )
+    for model in (EcsCommand, ReliableMessage):
+        assert await session.scalar(select(func.count()).select_from(model)) == 0
 
 
 async def test_model_calls_preserve_original_bytes_and_deadline(ecs, declared):
@@ -118,24 +107,21 @@ async def test_model_calls_preserve_original_bytes_and_deadline(ecs, declared):
     model = arguments(ecs, command=Move(quantity=1, items=[item]))
     expected = {"quantity": 1, "items": [{"qty": 2}], "label": "MOVE", "optional": None}
     async with ecs.factory.begin() as session:
+        from app.models import EcsCommand
+
+        command_table = EcsCommand
         first = await ecs.service.create(session, **model)
         row = await session.scalar(
-            select(IntegrationExchange).where(
-                IntegrationExchange.role == "ECS_COMMAND",
-                IntegrationExchange.command_code == first.command_code,
-            )
+            select(command_table).where(command_table.command_code == first.command_code)
         )
         frozen = (
             row.input_raw,
-            (await read_history_body(session, (row).request_record_id)),
+            (row.request_wire),
             row.route,
             row.delivery_snapshot,
             row.expires_at,
         )
-        assert (
-            json.loads(await read_history_body(session, (row).request_record_id))["params"]
-            == expected
-        )
+        assert json.loads(row.request_wire)["params"] == expected
         assert row.expires_at - row.created_at == timedelta(seconds=300)
     declared.binding = None
     declared.origin = "http://127.0.0.1:45872"
@@ -146,14 +132,11 @@ async def test_model_calls_preserve_original_bytes_and_deadline(ecs, declared):
         assert declared.calls == calls
         assert model["command"].label == "move" and model["command"].items[0] is item
         row = await session.scalar(
-            select(IntegrationExchange).where(
-                IntegrationExchange.role == "ECS_COMMAND",
-                IntegrationExchange.command_code == first.command_code,
-            )
+            select(command_table).where(command_table.command_code == first.command_code)
         )
         assert (
             row.input_raw,
-            (await read_history_body(session, (row).request_record_id)),
+            (row.request_wire),
             row.route,
             row.delivery_snapshot,
             row.expires_at,
@@ -165,8 +148,8 @@ async def test_model_calls_preserve_original_bytes_and_deadline(ecs, declared):
         assert (
             await session.scalar(
                 select(func.count())
-                .select_from(IntegrationExchange)
-                .where(IntegrationExchange.role == "ECS_COMMAND")
+                .select_from(command_table)
+                .where(command_table.command_code.is_not(None))
             )
             == 1
         )
@@ -202,21 +185,22 @@ async def test_model_creation_preserves_actual_values_with_reciprocal_aliases(ec
     payload = Params(second=11, first=22, item=item)
     model = arguments(ecs, command=payload)
     async with ecs.factory.begin() as session:
+        from app.models import EcsCommand
+
+        command_table = EcsCommand
         first = await ecs.service.create(session, **model)
         row = await session.scalar(
-            select(IntegrationExchange).where(
-                IntegrationExchange.role == "ECS_COMMAND",
-                IntegrationExchange.command_code == first.command_code,
-            )
+            select(command_table).where(command_table.command_code == first.command_code)
         )
-        assert json.loads(await read_history_body(session, (row).request_record_id))["params"] == {
+        raw = row.request_wire
+        assert json.loads(raw)["params"] == {
             "second": 11,
             "first": 22,
             "item": {"qty": 3},
         }
         frozen = (
             row.input_raw,
-            (await read_history_body(session, (row).request_record_id)),
+            raw,
             row.route,
             row.delivery_snapshot,
             row.expires_at,
@@ -225,14 +209,11 @@ async def test_model_creation_preserves_actual_values_with_reciprocal_aliases(ec
         again = await ecs.service.create(session, **model)
         assert again.command_code == first.command_code
         row = await session.scalar(
-            select(IntegrationExchange).where(
-                IntegrationExchange.role == "ECS_COMMAND",
-                IntegrationExchange.command_code == first.command_code,
-            )
+            select(command_table).where(command_table.command_code == first.command_code)
         )
         assert (
             row.input_raw,
-            (await read_history_body(session, (row).request_record_id)),
+            (row.request_wire),
             row.route,
             row.delivery_snapshot,
             row.expires_at,
@@ -240,8 +221,8 @@ async def test_model_creation_preserves_actual_values_with_reciprocal_aliases(ec
         assert (
             await session.scalar(
                 select(func.count())
-                .select_from(IntegrationExchange)
-                .where(IntegrationExchange.role == "ECS_COMMAND")
+                .select_from(command_table)
+                .where(command_table.command_code.is_not(None))
             )
             == 1
         )
@@ -388,6 +369,9 @@ async def test_local_model_and_debug_commands_use_one_sender(ecs, declared):
     )
     service.target, service.outbox = "ecs", ecs.outbox
     async with ecs.factory.begin() as session:
+        from app.models import EcsCommand
+
+        command_table = EcsCommand
         formal = await service.create(session, **arguments(ecs))
 
         async def authorized():
@@ -406,15 +390,8 @@ async def test_local_model_and_debug_commands_use_one_sender(ecs, declared):
             authorize_send=authorized,
         )
         assert origin == "http://127.0.0.1:45872"
-        rows = (
-            await session.scalars(
-                select(IntegrationExchange).where(IntegrationExchange.role == "ECS_COMMAND")
-            )
-        ).all()
-        frozen = {
-            row.command_code: (await read_history_body(session, (row).request_record_id))
-            for row in rows
-        }
+        rows = (await session.scalars(select(command_table))).all()
+        frozen = {row.command_code: (row.request_wire) for row in rows}
         assert {row.route["origin"] for row in rows} == {declared.origin, origin}
         assert {row.target for row in rows} == {"ecs"}
     ack = HttpResult(
@@ -465,19 +442,20 @@ async def test_restart_keeps_original_result_contract_after_current_route_change
 ):
     from app.integrations.ecs_command.lifecycle import EcsLifecycle
     from app.integrations.ecs_command.protocol import PROTOCOL
+    from app.models import EcsCommand
     from app.reliable.store import MessageStore
+
+    command_table = EcsCommand
 
     async with ecs.factory.begin() as session:
         original = await ecs.service.create(session, **arguments(ecs))
         row = await session.scalar(
-            select(IntegrationExchange).where(
-                IntegrationExchange.role == "ECS_COMMAND",
-                IntegrationExchange.command_code == original.command_code,
-            )
+            select(command_table).where(command_table.command_code == original.command_code)
         )
+        raw = row.request_wire
         frozen = (
             row.input_raw,
-            (await read_history_body(session, (row).request_record_id)),
+            raw,
             row.route,
             row.delivery_snapshot,
             row.expires_at,
@@ -558,14 +536,12 @@ async def test_restart_keeps_original_result_contract_after_current_route_change
         view = await service.get_by_call(session, owner=ecs.owner, call_key="model-call")
         assert view.status == "SUCCEEDED" and view.result["data"] == {"qty": 7}
         row = await session.scalar(
-            select(IntegrationExchange).where(
-                IntegrationExchange.role == "ECS_COMMAND",
-                IntegrationExchange.command_code == original.command_code,
-            )
+            select(command_table).where(command_table.command_code == original.command_code)
         )
+        raw = row.request_wire
         assert (
             row.input_raw,
-            (await read_history_body(session, (row).request_record_id)),
+            raw,
             row.route,
             row.delivery_snapshot,
             row.expires_at,
@@ -664,35 +640,29 @@ async def test_model_creation_preserves_declared_json_output(ecs, declared, kind
     )
     ecs.service.annexes = annexes
     async with ecs.factory.begin() as session:
+        from app.models import EcsCommand
+
+        command_table = EcsCommand
         first = await ecs.service.create(session, **arguments(ecs, command=payload))
         row = await session.scalar(
-            select(IntegrationExchange).where(
-                IntegrationExchange.role == "ECS_COMMAND",
-                IntegrationExchange.command_code == first.command_code,
-            )
+            select(command_table).where(command_table.command_code == first.command_code)
         )
-        assert (
-            json.loads(await read_history_body(session, (row).request_record_id))["params"]
-            == expected
-        )
+        assert json.loads(row.request_wire)["params"] == expected
         assert json.loads(row.input_raw)["params"] == expected
-        frozen = await read_history_body(session, (row).request_record_id)
+        frozen = row.request_wire
     declared.binding = None
     async with ecs.factory.begin() as session:
         again = await ecs.service.create(session, **arguments(ecs, command=payload))
         assert again.command_code == first.command_code
         row = await session.scalar(
-            select(IntegrationExchange).where(
-                IntegrationExchange.role == "ECS_COMMAND",
-                IntegrationExchange.command_code == first.command_code,
-            )
+            select(command_table).where(command_table.command_code == first.command_code)
         )
-        assert (await read_history_body(session, (row).request_record_id)) == frozen
+        assert (row.request_wire) == frozen
         assert (
             await session.scalar(
                 select(func.count())
-                .select_from(IntegrationExchange)
-                .where(IntegrationExchange.role == "ECS_COMMAND")
+                .select_from(command_table)
+                .where(command_table.command_code.is_not(None))
             )
             == 1
         )
@@ -701,6 +671,9 @@ async def test_model_creation_preserves_declared_json_output(ecs, declared, kind
 
 async def test_new_authorization_is_enforced_but_original_replay_keeps_identity(ecs, declared):
     from app.integrations.ecs_command import EcsCommands
+    from app.models import EcsCommand
+
+    command_table = EcsCommand
 
     calls = []
     permitted = True
@@ -731,8 +704,8 @@ async def test_new_authorization_is_enforced_but_original_replay_keeps_identity(
         assert (
             await session.scalar(
                 select(func.count())
-                .select_from(IntegrationExchange)
-                .where(IntegrationExchange.role == "ECS_COMMAND")
+                .select_from(command_table)
+                .where(command_table.command_code.is_not(None))
             )
             == 1
         )

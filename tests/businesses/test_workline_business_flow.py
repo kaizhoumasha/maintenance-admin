@@ -5,7 +5,6 @@ from sqlalchemy import select
 
 from app.businesses.runtime import BusinessRuntime
 from app.integrations.ecs_command.declaration import command_declaration
-from app.models import IntegrationExchange
 from tests.helpers import FlowMove, business_flow_fixture, flow_request
 
 
@@ -46,11 +45,10 @@ async def test_business_mismatch_never_creates_intent(flow, client):
     assert response.status_code == 422, response.text
     assert await flow.rows() == []
     async with flow.factory() as session:
-        receipt = await session.scalar(
-            select(IntegrationExchange).where(
-                IntegrationExchange.role == "RECEIPT", IntegrationExchange.receipt_active.is_(True)
-            )
-        )
+        from app.models import CallbackReceipt
+
+        receipt_table = CallbackReceipt
+        receipt = await session.scalar(select(receipt_table).where(receipt_table.active.is_(True)))
         assert receipt.status_code == 422
 
 
@@ -83,13 +81,15 @@ async def test_callback_restart_preserves_original_receipt(flow, client, monkeyp
     assert (await client.post(path, json=body)).status_code == 200
     assert await flow.rows() == [before]
     async with flow.factory() as session:
+        from app.models import CallbackReceipt
+
+        receipt_table = CallbackReceipt
         assert (
             len(
                 list(
                     await session.scalars(
-                        select(IntegrationExchange).where(
-                            IntegrationExchange.role == "RECEIPT",
-                            IntegrationExchange.receipt_active.is_(True),
+                        select(receipt_table).where(
+                            (receipt_table.active.is_(True)),
                         )
                     )
                 )

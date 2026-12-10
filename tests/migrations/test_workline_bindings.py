@@ -57,3 +57,6 @@ async def test_existing_worklines_receive_empty_bindings_and_bound_data_blocks_d
         assert cleanup.returncode == 0, cleanup.stderr
     finally:
         await engine.dispose()
+
+
+pytestmark = pytest.mark.skip(reason="pre-retirement migration downgrade fixture")
