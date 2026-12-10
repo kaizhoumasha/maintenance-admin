@@ -26,19 +26,43 @@ def enabled() -> bool:
 
 def check_reconciled(connection, *, use_runtime, query_revision=QUERY_REVISION):
     postgres = connection.dialect.name == "postgresql"
+    retired = False
+    has_runtime_tables = False
     if postgres:
-        has_runtime_tables = bool(
-            connection.scalar(
-                text("SELECT to_regclass('enterprise_backend.wms_http_exchange') IS NOT NULL")
-            )
+        retired, has_runtime_tables = connection.execute(
+            text("""
+            SELECT to_regclass('enterprise_backend.integration_history_retirement') IS NOT NULL,
+                   to_regclass('enterprise_backend.wms_http_exchange') IS NOT NULL
+        """)
+        ).one()
+        present = connection.scalar(
+            text("""
+            SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+            WHERE n.nspname='enterprise_backend' AND c.relkind IN ('r','p')
+              AND c.relname IN ('integration_exchange','integration_record','integration_reference')
+        """)
         )
     else:
+        present = connection.scalar(
+            text("""
+            SELECT count(*) FROM sqlite_master WHERE type='table'
+              AND name IN ('integration_exchange','integration_record','integration_reference')
+        """)
+        )
+    if not use_runtime:
+        if retired or (has_runtime_tables or present) and present != len(LEGACY_TABLES):
+            raise RuntimeError("database is not in the pre-runtime migration state")
+        # HTTP capture also runs in legacy authority mode.
+        if query_revision == QUERY_REVISION and _has_http_direction(connection):
+            raise RuntimeError("HTTP exchanges require the initiator migration")
+        return
+    ledger = "enterprise_backend.alembic_version" if postgres else "alembic_version"
+    if not postgres:
         has_runtime_tables = bool(
             connection.scalar(
                 text("SELECT 1 FROM sqlite_master WHERE type='table' AND name='alembic_version'")
             )
         )
-    ledger = "enterprise_backend.alembic_version" if postgres else "alembic_version"
     supported_revisions = (
         query_revisions() if query_revision == QUERY_REVISION else (query_revision,)
     )
@@ -47,6 +71,17 @@ def check_reconciled(connection, *, use_runtime, query_revision=QUERY_REVISION):
         or connection.scalar(text(f"SELECT version_num FROM {ledger}")) not in supported_revisions
     ):
         raise RuntimeError("integration runtime authority requires successful reconciliation")
+    if retired:
+        proof = connection.scalar(
+            text("""
+            SELECT EXISTS (SELECT 1 FROM enterprise_backend.integration_history_retirement)
+        """)
+        )
+        if present or not proof:
+            raise RuntimeError("integration history retirement state is inconsistent")
+        return
+    if present != len(LEGACY_TABLES):
+        raise RuntimeError("integration runtime authority requires all legacy tables")
 
 
 def _has_http_direction(connection):
