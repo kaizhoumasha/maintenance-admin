@@ -99,13 +99,9 @@ def _include_name(name, kind, parent):
     # Operator-managed tables are outside Alembic.
     return kind != "table" or name not in {
         "coarse_sorting_mock_round",
-        "integration_history_retirement",
         "xray_mock_decisions",
     }
 
-
-def _retired_table_filter(connection, schema):
-    return lambda obj, name, kind, reflected, compare_to: True
 
 
 def _run(connection) -> None:
@@ -121,7 +117,6 @@ def _run(connection) -> None:
             version_table_schema=schema,
             include_schemas=not sqlite,
             include_name=_include_name,
-            include_object=_retired_table_filter(connection, schema),
         )
         with context.begin_transaction():
             context.run_migrations()
