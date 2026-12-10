@@ -105,18 +105,7 @@ def _include_name(name, kind, parent):
 
 
 def _retired_table_filter(connection, schema):
-    retired = schema == SCHEMA and connection.scalar(
-        text("SELECT to_regclass('enterprise_backend.integration_history_retirement') IS NOT NULL")
-    )
-
-    def include(obj, name, kind, reflected, compare_to):
-        return not (
-            retired
-            and kind == "table"
-            and name in {"integration_exchange", "integration_record", "integration_reference"}
-        )
-
-    return include
+    return lambda obj, name, kind, reflected, compare_to: True
 
 
 def _run(connection) -> None:
