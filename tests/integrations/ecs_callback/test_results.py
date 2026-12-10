@@ -2,6 +2,7 @@ import json
 
 from sqlalchemy import select
 
+from app.core.strict_json import canonical_digest
 from app.integrations.ecs_callback import registry
 from app.integrations.ecs_callback.receiver import receive_ecs_event
 from app.integrations.wms_callback import CallbackPayload
@@ -32,7 +33,12 @@ async def test_original_event_and_application_are_atomic_and_detached(callback_s
         from app.models import CallbackReceipt
 
         receipt_table = CallbackReceipt
-        row = await session.scalar(select(receipt_table).where(receipt_table.active.is_(True)))
+        row = await session.scalar(
+            select(receipt_table).where(
+                receipt_table.active.is_(True),
+                receipt_table.raw_digest == canonical_digest(envelope),
+            )
+        )
         event_id = row.receipt_id
         assert row.event_envelope == envelope
     async with callback_store() as session:
