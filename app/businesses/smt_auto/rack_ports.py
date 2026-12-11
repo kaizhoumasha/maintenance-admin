@@ -145,12 +145,14 @@ def _ready(data, *, bin_source):
         if bin_source
         else {"rack_id", "rack_face", "slot_id", "rack_layer", "rack_column"}
     )
-    if set(data) == {"result", "reel_thickness", "reel_diameter", *fields}:
+    required = {"result", "reel_thickness", "size_inch", "reel_diameter", *fields}
+    legacy_required = required - {"size_inch"}
+    if "size_inch" not in data and legacy_required <= data.keys():
         try:
             data = {**data, "size_inch": size_inch_value(data)}
         except (KeyError, TypeError, ValueError):
             return False
-    if set(data) != {"result", "reel_thickness", "size_inch", "reel_diameter", *fields}:
+    if not required <= data.keys():
         return False
     codes = ("cell_id",) if bin_source else ("rack_id", "slot_id")
     if not all(

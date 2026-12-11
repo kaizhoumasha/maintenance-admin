@@ -221,6 +221,8 @@ async def test_real_source_success_binds_original_work_plan(direction_host, inbo
             "reel_thickness": 15.3,
             "size_inch": 7,
             "reel_diameter": 7,
+            "trace_id": "trace-ready",
+            "diagnostic": {"peer": True},
         },
         {"result": "NO_WORK"},
         {"result": "WAIT", "retry_after_ms": 1000},
