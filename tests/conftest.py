@@ -6,6 +6,7 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 
 from sqlalchemy import update
+from sqlalchemy.engine import make_url
 
 os.environ.setdefault("DATABASE_URL", "sqlite+aiosqlite://")
 os.environ.setdefault("JWT_SECRET_KEY", "test-secret-test-secret-test-secret-32")
@@ -196,7 +197,16 @@ async def postgres_tables():
 @pytest.fixture(params=["sqlite", "postgres"])
 async def callback_db(request, tmp_path, monkeypatch, sqlite_tables):
     if request.param == "postgres":
-        engine = create_async_engine(request.getfixturevalue("pg_url"))
+        from tests.migration_helpers import (
+            _clone_database,
+            migration_database_ddl,
+            upgrade_postgres_to_head,
+        )
+
+        base_url = request.getfixturevalue("pg_url")
+        database_url = await _clone_database(base_url)
+        upgrade_postgres_to_head(database_url)
+        engine = create_async_engine(database_url)
     else:
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'callback.db'}")
         await sqlite_tables(engine)
@@ -206,16 +216,9 @@ async def callback_db(request, tmp_path, monkeypatch, sqlite_tables):
         yield factory
     finally:
         if request.param == "postgres":
-            async with factory.begin() as session:
-                from app.models import CallbackReceipt
-
-                await session.execute(
-                    update(CallbackReceipt)
-                    .where(CallbackReceipt.active.is_(True))
-                    .values(active=False)
-                )
-                await session.execute(delete(ReliableMessage))  # Transport 回调测试造的任务与消息
-                await session.execute(delete(TransportTask))
+            await engine.dispose()
+            await migration_database_ddl(base_url, make_url(database_url).database, create=False)
+            return
         await engine.dispose()
 
 
