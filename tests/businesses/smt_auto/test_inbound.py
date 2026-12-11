@@ -979,6 +979,47 @@ async def test_empty_source_wait_closes_last_bin_without_next_work_plan(inbound_
         )
 
 
+@pytest.mark.parametrize("inbound_host", [("ARM02", "ARM01", "new")], indirect=True)
+async def test_departure_acceptance_allows_last_source_release(inbound_host, monkeypatch):
+    host = inbound_host
+    host.work_plans.inbound = host.inbound
+
+    async def facts(self, session, *, job_id):
+        return SimpleNamespace(state="NONE"), SimpleNamespace(state="BLOCKED")
+
+    async def progress(session, *, job_id):
+        action = SimpleNamespace(
+            id="depart",
+            kind="DEPART",
+            phase="ACCEPTED",
+            completion_rule="ACCEPTED_DEPARTURE",
+            acceptance_basis={"http_status": 202, "code": "RECEIVED"},
+            accepted_at_ms=10,
+        )
+        return SimpleNamespace(
+            closure_reason="DEPARTURE_ACK",
+            current_action_id="depart",
+            actions=(action,),
+        )
+
+    monkeypatch.setattr(AutoRackPorts, "facts", facts)
+    monkeypatch.setattr(host.dispatch, "progress", progress)
+    async with host.factory.begin() as session:
+        work = await session.get(AutoBinWork, host.work_id)
+        members = list(
+            await session.scalars(
+                select(AutoInboundSourceMember).where(
+                    AutoInboundSourceMember.task_id == work.task_id
+                )
+            )
+        )
+        for member in members:
+            member.rack_job_id = f"job-{member.id}"
+            member.preparation_action_id = f"action-{member.id}"
+        await session.flush()
+        assert await host.work_plans._last_inbound_source_wait_ready(session, work)
+
+
 async def test_same_rack_new_plan_member_reuses_original_admission(ready_inbound):
     from app.businesses.smt_auto.source_flow import SourceFlow
 
