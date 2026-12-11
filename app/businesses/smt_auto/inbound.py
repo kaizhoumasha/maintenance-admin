@@ -402,15 +402,7 @@ class Inbound:
             ):
                 return plate
             response = await read_decision(self.requests, session, grant)
-            expected = (
-                (
-                    response.response_data.get("source")
-                    if plate.grant_kind == "READY"
-                    else response.response_data.get("source")
-                )
-                if response
-                else None
-            )
+            expected = response.response_data.get("source") if response else None
             if plate.grant_kind == "RETRY":
                 parent = await session.get(AutoInboundPlate, grant.plate_id)
                 if (
