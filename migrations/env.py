@@ -103,6 +103,21 @@ def _include_name(name, kind, parent):
     }
 
 
+def _retired_table_filter(connection, schema):
+    retired = schema == SCHEMA and connection.scalar(
+        text("SELECT to_regclass('enterprise_backend.integration_history_retirement') IS NOT NULL")
+    )
+
+    def include(obj, name, kind, reflected, compare_to):
+        return not (
+            retired
+            and kind == "table"
+            and name in {"integration_exchange", "integration_record", "integration_reference"}
+        )
+
+    return include
+
+
 def _run(connection) -> None:
     sqlite = connection.dialect.name == "sqlite"
     with connection.begin():
@@ -116,6 +131,7 @@ def _run(connection) -> None:
             version_table_schema=schema,
             include_schemas=not sqlite,
             include_name=_include_name,
+            include_object=_retired_table_filter(connection, schema),
         )
         with context.begin_transaction():
             context.run_migrations()
