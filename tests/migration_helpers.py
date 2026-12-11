@@ -76,6 +76,18 @@ async def _clone_database(admin_url):
     return make_url(admin_url).set(database=name).render_as_string(hide_password=False)
 
 
+async def migration_database_ddl(pg_url, database, *, create):
+    admin = create_async_engine(pg_url, isolation_level="AUTOCOMMIT")
+    try:
+        async with admin.connect() as connection:
+            if create:
+                await connection.exec_driver_sql(f'CREATE DATABASE "{database}"')
+            else:
+                await connection.exec_driver_sql(f'DROP DATABASE "{database}" WITH (FORCE)')
+    finally:
+        await admin.dispose()
+
+
 async def ensure_revision_template(pg_url, revision, *, downgrade_base):
     return None
 

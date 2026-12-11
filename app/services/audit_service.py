@@ -96,8 +96,11 @@ async def record_payload_read(
                         "route": "/api/v1/integrations/http-exchanges/{peer}/{exchange_id}/{side}",
                         "record_id": str(record_id),
                         **({"exchange_id": str(exchange_id)} if exchange_id is not None else {}),
-                        **({"side": side, "peer": peer, "representation": representation}
-                           if side is not None else {}),
+                        **(
+                            {"side": side, "peer": peer, "representation": representation}
+                            if side is not None
+                            else {}
+                        ),
                     },
                 )
             )

@@ -490,8 +490,6 @@ async def test_cancelled_scope_can_read_only_its_original_attempt_reply(
         assert mismatched.awaiting_stopped_response and mismatched.late_response_record_id is None
 
 
-
-
 class LegacyMessageStore(MessageStore):
     async def before_send(self, claim, target):
         # The old sender checks only the current lease and opens it without a budget check.
