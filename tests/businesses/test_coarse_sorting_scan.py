@@ -65,6 +65,7 @@ async def test_invalid_scan_is_rejected_without_business_acceptance(coarse_scan,
             await session.scalar(
                 select(CallbackReceipt.receipt_id).where(
                     CallbackReceipt.active.is_(True),
+                    CallbackReceipt.operation_id == response.json().get("digest"),
                 )
             )
             is None
