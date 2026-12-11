@@ -11,9 +11,6 @@ from sqlalchemy import update
 from app.integrations import history as history_records
 from tests.helpers import seed_transport_task
 
-SCAN_MIGRATION = (
-    Path(__file__).resolve().parents[2] / "migrations/versions/2026-10-29_coarse_sorting_scan.py"
-)
 WMS_TARGETS = json.dumps(
     {
         "targets": {
@@ -26,7 +23,7 @@ WMS_TARGETS = json.dumps(
 
 @pytest.fixture
 def run_app(tmp_path):
-    root = str(SCAN_MIGRATION.parents[2])
+    root = str(Path(__file__).resolve().parents[2])
 
     def run(code, **settings):
         return subprocess.run(
@@ -400,49 +397,6 @@ async def test_scan_projection_survives_receipt_retention_in_configured_database
     assert (await e.client.post(url, json=e.body, headers=e.headers)).json()[
         "outcome"
     ] == "received"
-    assert (await e.client.get(url + "/" + digest, headers=e.headers)).json()[
-        "business"
-    ] == original
-
-
-async def test_schema_downgrade_preserves_accepted_scan(configured_scan):
-    import runpy
-
-    from alembic.migration import MigrationContext
-    from alembic.operations import Operations
-    from alembic.util import CommandError
-
-    e = configured_scan
-    url = "/api/v1/dev/ecs/events"
-    delivered = await e.client.post(url, json=e.body, headers=e.headers)
-    digest = delivered.json()["digest"]
-    original = (await e.client.get(url + "/" + digest, headers=e.headers)).json()["business"]
-    job_migration = runpy.run_path(
-        str(SCAN_MIGRATION.with_name("2026-11-06_coarse_sorting_job.py"))
-    )
-    pending_indexes_migration = runpy.run_path(
-        str(SCAN_MIGRATION.with_name("2026-11-18_pending_scan_indexes.py"))
-    )
-    migration = runpy.run_path(str(SCAN_MIGRATION))
-
-    ng_migration = runpy.run_path(str(SCAN_MIGRATION.with_name("2026-11-06_coarse_sorting_ng.py")))
-    rack_migration = runpy.run_path(
-        str(SCAN_MIGRATION.with_name("2026-11-06_coarse_rack_preparation.py"))
-    )
-    put_report = runpy.run_path(str(SCAN_MIGRATION.with_name("2026-11-24_coarse_put_failure.py")))
-
-    def downgrade(connection):
-        with Operations.context(MigrationContext.configure(connection)):
-            put_report["downgrade"]()
-            pending_indexes_migration["downgrade"]()
-            rack_migration["downgrade"]()
-            ng_migration["downgrade"]()
-            job_migration["downgrade"]()
-            migration["downgrade"]()
-
-    with pytest.raises(CommandError, match="coarse scan records exist"):
-        async with e.factory.kw["bind"].begin() as connection:
-            await connection.run_sync(downgrade)
     assert (await e.client.get(url + "/" + digest, headers=e.headers)).json()[
         "business"
     ] == original

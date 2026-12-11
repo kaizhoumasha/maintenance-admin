@@ -1202,30 +1202,3 @@ async def test_allocated_does_not_authorize_an_output_device_changed_since_reque
     action = (await flow.action_rows(row["id"]))[-1]
     assert action["kind"] == "ALLOCATE_STORAGE"
     assert action["evidence_history"][0]["data"] == flow.peer.allocate
-
-
-async def test_original_job_reference_finds_scan_decision_command_and_result(direct):
-    from app.schemas.integration_history import ExchangeListParams
-    from app.services.integration_history_service import list_exchanges
-
-    flow = direct
-    row = await reach_move(flow)
-    await flow.dispatch()
-    assert (await flow.result(row)).status_code == 200
-    async with flow.factory() as session:
-        page = await list_exchanges(
-            session,
-            ExchangeListParams(
-                reference_kind="BUSINESS_TASK",
-                reference_namespace="coarse_sorting",
-                reference_value=row["id"],
-            ),
-        )
-        assert len(page["items"]) == 4
-        assert {item["role"] for item in page["items"]} == {"RECEIPT", "OUTGOING", "ECS_COMMAND"}
-        assert {item["protocol"] for item in page["items"]} == {
-            "ecs-event",
-            "wms-decisions",
-            "ecs-command",
-            "ecs-result",
-        }

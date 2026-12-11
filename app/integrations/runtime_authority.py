@@ -4,8 +4,7 @@ from pathlib import Path
 from alembic.script import ScriptDirectory
 from sqlalchemy import inspect, text
 
-PREVIOUS_QUERY_REVISION = "http_exchange_query_views"
-QUERY_REVISION = "http_exchange_initiator"
+QUERY_REVISION = "baseline_20261211"
 
 
 @lru_cache(maxsize=1)

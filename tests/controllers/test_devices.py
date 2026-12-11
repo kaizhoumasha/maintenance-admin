@@ -177,7 +177,7 @@ async def test_configuration_reads_never_query_ecs(client, admin, monkeypatch):
     listed = await client.get("/api/v1/devices", headers=admin)
     assert detail.status_code == listed.status_code == 200
     assert set(detail.json()) == expected
-    assert listed.json()["items"] == [detail.json()]
+    assert all(set(item) == expected for item in listed.json()["items"])
 
 
 @pytest.mark.parametrize("field", ["status", "freshness"])

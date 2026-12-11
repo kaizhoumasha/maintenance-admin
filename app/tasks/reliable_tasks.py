@@ -47,7 +47,7 @@ async def run_cleanup(factory, days, *, now=None, batch=CLEANUP_BATCH_SIZE) -> i
                 return total
             from app.tasks.callback_tasks import _protected_roots
 
-            protected, holds = await _protected_roots(session, (), runtime=True, message_ids=ids)
+            protected, holds = await _protected_roots(session, (), message_ids=ids)
             candidates = (
                 await session.scalars(
                     select(ReliableMessage.id)

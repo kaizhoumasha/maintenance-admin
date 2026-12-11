@@ -17,6 +17,13 @@ target_metadata = Base.metadata
 url = get_settings().DATABASE_URL
 
 
+def _include_object(object_, name, type_, reflected, compare_to):
+    # PostgreSQL reflects search-path-relative foreign keys while the model metadata
+    # stores the explicit enterprise_backend schema. The baseline owns creation,
+    # so these equivalent representations must not produce endless autogenerate diffs.
+    return type_ != "foreign_key_constraint"
+
+
 def _run(connection) -> None:
     with connection.begin():
         _run_transaction(connection)
@@ -39,8 +46,9 @@ def _run_transaction(connection) -> None:
             connection=connection,
             target_metadata=target_metadata,
             transactional_ddl=True,
-            include_schemas=True,
-            version_table_schema=SCHEMA,
+            include_schemas=False,
+            version_table_schema=None,
+            include_object=_include_object,
         )
     with context.begin_transaction():
         context.run_migrations()

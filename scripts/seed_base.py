@@ -23,11 +23,14 @@ from scripts.seed_data import (
 
 async def _seed_integration_configuration(session: AsyncSession) -> None:
     for values in INTEGRATION_DEVICE_ROUTES:
-        session.add(await session.merge(DeviceRoute(**values)))
+        if await session.get(DeviceRoute, values["id"]) is None:
+            session.add(DeviceRoute(**values))
     for values in INTEGRATION_WORKLINES:
-        session.add(await session.merge(WorkLine(**values)))
+        if await session.get(WorkLine, values["id"]) is None:
+            session.add(WorkLine(**values))
     for values in INTEGRATION_DEVICES:
-        session.add(await session.merge(Device(**values)))
+        if await session.get(Device, values["id"]) is None:
+            session.add(Device(**values))
     await session.flush()
     if session.bind.dialect.name == "postgresql":
         for table in ("work_lines", "devices"):

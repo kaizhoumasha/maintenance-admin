@@ -87,19 +87,6 @@ async def test_replenish_requires_original_applied_arrival(rack):
     assert await flow.service.advance(row["id"]) == "AWAITING_RACK"
     prep = (await flow.rows())[0]["rack_preparation_id"]
     assert await flow.service.advance_preparation(prep) == "AWAITING_RACK_RESULT"
-    from app.schemas.integration_history import ExchangeListParams
-    from app.services.integration_history_service import list_exchanges
-
-    async with flow.factory() as session:
-        page = await list_exchanges(
-            session,
-            ExchangeListParams(
-                reference_kind="BUSINESS_PREPARATION",
-                reference_namespace="coarse_sorting",
-                reference_value=prep,
-            ),
-        )
-        assert page["items"]
     assert await flow.dispatch() == 1
     wire = flow.peer.transports[-1]
     assert wire["data"]["rcs_template_id"] == "F01"

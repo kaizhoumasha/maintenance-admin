@@ -83,7 +83,7 @@ CREATE FUNCTION enterprise_backend.fence_reliable_dispatch() RETURNS trigger
     AS $_$
             DECLARE exhausted boolean;
             BEGIN
-                IF 
+                IF
         NEW.protocol = 'wms-transport' AND EXISTS (
             SELECT 1
             FROM enterprise_backend.reliable_message m
@@ -101,7 +101,7 @@ CREATE FUNCTION enterprise_backend.fence_reliable_dispatch() RETURNS trigger
                 IF has_table_privilege(
                     to_regclass('enterprise_backend.integration_record'), 'SELECT'
                 ) THEN
-                    exhausted := 
+                    exhausted :=
         EXISTS (
             SELECT 1
             FROM enterprise_backend.reliable_message m
@@ -154,7 +154,7 @@ CREATE FUNCTION enterprise_backend.fence_reliable_dispatch() RETURNS trigger
             OR (a.response_state = 'RESPONSE_OBSERVED'
                 AND a.response_record_id IS NOT NULL AND ((
         a.response_verdict = 'NOT_RECEIVED'
-        AND 
+        AND
         (
             json_typeof(enterprise_backend.reliable_dispatch_reply(a.response_wire)->'operation_id') = 'string'
             AND json_typeof(enterprise_backend.reliable_dispatch_reply(a.response_wire)->'timestamp') = 'number'
@@ -174,7 +174,7 @@ CREATE FUNCTION enterprise_backend.fence_reliable_dispatch() RETURNS trigger
         ))
             ))
         )
-    
+
     ) OR (a.response_wire IS NULL
           AND (a.response_verdict IS NULL OR a.response_verdict = 'NOT_RECEIVED') AND EXISTS (
             SELECT 1 FROM enterprise_backend.integration_record r
@@ -185,7 +185,7 @@ CREATE FUNCTION enterprise_backend.fence_reliable_dispatch() RETURNS trigger
               AND r.body_state IN ('FULL', 'LEGACY_REENCODED')
               AND r.stored_bytes = length(r.raw_body)
               AND encode(sha256(r.raw_body), 'hex') = r.body_sha256
-              AND 
+              AND
         (
             json_typeof(enterprise_backend.reliable_dispatch_reply(r.raw_body)->'operation_id') = 'string'
             AND json_typeof(enterprise_backend.reliable_dispatch_reply(r.raw_body)->'timestamp') = 'number'
@@ -205,7 +205,7 @@ CREATE FUNCTION enterprise_backend.fence_reliable_dispatch() RETURNS trigger
         ))
             ))
         )
-    
+
               AND r.body_record_id IS NULL
               AND EXISTS (
             SELECT 1 FROM enterprise_backend.integration_record o
@@ -220,7 +220,7 @@ CREATE FUNCTION enterprise_backend.fence_reliable_dispatch() RETURNS trigger
         )
     ;
                 ELSE
-                    exhausted := 
+                    exhausted :=
         EXISTS (
             SELECT 1
             FROM enterprise_backend.reliable_message m
@@ -231,7 +231,7 @@ CREATE FUNCTION enterprise_backend.fence_reliable_dispatch() RETURNS trigger
               AND m.scope_owner IS NOT NULL AND m.delivery_snapshot IS NULL
               AND (CASE WHEN p.target IS NULL THEN m.dispatch_retry_limit ELSE p.retry_limit END) IS NOT NULL
               AND m.budget_checked_lease_id IS DISTINCT FROM NEW.lease_id
-              
+
             GROUP BY m.id, p.target, p.retry_limit
             HAVING count(*) >= coalesce(m.dispatch_attempt_count, 0)
               AND (count(*) >= m.attempts - m.undispatched_attempts )
@@ -249,7 +249,7 @@ CREATE FUNCTION enterprise_backend.fence_reliable_dispatch() RETURNS trigger
             OR (a.response_state = 'RESPONSE_OBSERVED'
                 AND a.response_record_id IS NOT NULL AND (
         a.response_verdict = 'NOT_RECEIVED'
-        AND 
+        AND
         (
             json_typeof(enterprise_backend.reliable_dispatch_reply(a.response_wire)->'operation_id') = 'string'
             AND json_typeof(enterprise_backend.reliable_dispatch_reply(a.response_wire)->'timestamp') = 'number'
@@ -269,7 +269,7 @@ CREATE FUNCTION enterprise_backend.fence_reliable_dispatch() RETURNS trigger
         ))
             ))
         )
-    
+
     ))
         )
     ) IS NOT TRUE) = 0
@@ -5303,4 +5303,3 @@ ALTER TABLE ONLY enterprise_backend.xray_reel_operations
 --
 
 \unrestrict ibxuW34c4gI8BFJJnMMzwG26CRBjKvH9NMZLMCO1mbMqTtEc6FLHsmUUiNEickV
-
