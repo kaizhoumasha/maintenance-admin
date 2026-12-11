@@ -95,6 +95,12 @@ async def test_storage_failure_rolls_back_receipt_scan_and_pending(coarse_scan):
 
     scan = coarse_scan
     engine = scan.factory.kw["bind"].sync_engine
+    async with scan.factory() as session:
+        before_receipts = set(
+            await session.scalars(
+                select(CallbackReceipt.receipt_id).where(CallbackReceipt.active.is_(True))
+            )
+        )
 
     def fail_after_scan(connection, cursor, statement, parameters, context, executemany):
         compiled = context.compiled
@@ -110,14 +116,12 @@ async def test_storage_failure_rolls_back_receipt_scan_and_pending(coarse_scan):
         event.remove(engine, "after_cursor_execute", fail_after_scan)
     assert await scan.rows() == []
     async with scan.factory() as session:
-        assert (
-            await session.scalar(
-                select(CallbackReceipt.receipt_id).where(
-                    CallbackReceipt.active.is_(True),
-                )
+        after_receipts = set(
+            await session.scalars(
+                select(CallbackReceipt.receipt_id).where(CallbackReceipt.active.is_(True))
             )
-            is None
         )
+        assert after_receipts == before_receipts
     assert (await scan.post(scan.event())).status_code == 200
     assert len(await scan.rows()) == 1
 
