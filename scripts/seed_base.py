@@ -10,13 +10,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.core.database import session_factory
-from app.models import Device, DeviceRoute, Menu, Permission, Role, WorkLine
+from app.models import Device, DeviceRoute, Menu, Permission, Role, WorkLine, WorkLinePosition
 from scripts.seed_data import (
     INITIAL_MENUS,
     INITIAL_PERMISSIONS,
     INTEGRATION_DEVICE_ROUTES,
     INTEGRATION_DEVICES,
     INTEGRATION_SITE_CONFIG,
+    INTEGRATION_WORKLINE_POSITIONS,
     INTEGRATION_WORKLINES,
 )
 
@@ -28,12 +29,15 @@ async def _seed_integration_configuration(session: AsyncSession) -> None:
     for values in INTEGRATION_WORKLINES:
         if await session.get(WorkLine, values["id"]) is None:
             session.add(WorkLine(**values))
+    for values in INTEGRATION_WORKLINE_POSITIONS:
+        if await session.get(WorkLinePosition, values["id"]) is None:
+            session.add(WorkLinePosition(**values))
     for values in INTEGRATION_DEVICES:
         if await session.get(Device, values["id"]) is None:
             session.add(Device(**values))
     await session.flush()
     if session.bind.dialect.name == "postgresql":
-        for table in ("work_lines", "devices"):
+        for table in ("work_lines", "workline_positions", "devices"):
             await session.execute(
                 text(
                     "SELECT setval(pg_get_serial_sequence(:table_name, 'id'), "

@@ -324,6 +324,28 @@ INTEGRATION_WORKLINES = [
     },
 ]
 
+INTEGRATION_WORKLINE_POSITIONS = [
+    {"id": 1, "work_line_id": 1, "position_code": "CLN-01", "capacity": 1},
+    {"id": 2, "work_line_id": 2, "position_code": "CLN-02", "capacity": 1},
+    {"id": 3, "work_line_id": 3, "position_code": "KT16", "capacity": 3},
+    {"id": 4, "work_line_id": 3, "position_code": "OUT55", "capacity": 1},
+    {"id": 5, "work_line_id": 3, "position_code": "OUT65", "capacity": 1},
+    {"id": 6, "work_line_id": 4, "position_code": "KT18", "capacity": 3},
+    {"id": 7, "work_line_id": 4, "position_code": "OUT56", "capacity": 1},
+    {"id": 8, "work_line_id": 4, "position_code": "OUT66", "capacity": 1},
+    {"id": 9, "work_line_id": 5, "position_code": "KT11", "capacity": 1},
+    {"id": 10, "work_line_id": 5, "position_code": "OUT51", "capacity": 1},
+    {"id": 11, "work_line_id": 5, "position_code": "OUT52", "capacity": 1},
+    {"id": 12, "work_line_id": 5, "position_code": "OUT61", "capacity": 1},
+    {"id": 13, "work_line_id": 5, "position_code": "OUT62", "capacity": 1},
+    {"id": 14, "work_line_id": 6, "position_code": "KT14", "capacity": 1},
+    {"id": 15, "work_line_id": 6, "position_code": "OUT53", "capacity": 1},
+    {"id": 16, "work_line_id": 6, "position_code": "OUT54", "capacity": 1},
+    {"id": 17, "work_line_id": 6, "position_code": "OUT63", "capacity": 1},
+    {"id": 18, "work_line_id": 6, "position_code": "OUT64", "capacity": 1},
+    {"id": 19, "work_line_id": 7, "position_code": "XRAY01", "capacity": 1},
+]
+
 INTEGRATION_DEVICES = [
     {
         "id": 1,

@@ -183,6 +183,28 @@ class OutboundRacks:
                         auth=RackAuthorization("FIRST_TARGET", target_input.id),
                     )
                 )
+        elif target_input and target_input.target_job_id is not None:
+            target = target_input.effective_request.get("target_rack")
+            target_job = next(
+                (job for job in target_jobs if job.id == target_input.target_job_id), None
+            )
+            if (
+                target_job is not None
+                and target_job.origin.rack_id == target.get("rack_id")
+                and target_job.origin.point == points["TRANSFER_RACK"]
+                and target_input.target_preparation_action_id is None
+                and set(target) == {"rack_id", "rack_face"}
+            ):
+                target_registered = bool(
+                    await self.ports.prepare(
+                        session,
+                        job_id=target_job.id,
+                        kind="ENTER",
+                        authorization=RackAuthorization("FIRST_TARGET", target_input.id),
+                        face=target["rack_face"],
+                        original_binding=binding,
+                    )
+                )
         for plate in await session.scalars(
             select(AutoOutboundPlate)
             .where(

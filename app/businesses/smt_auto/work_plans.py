@@ -695,7 +695,7 @@ class WorkPlans:
         final = await session.get(AutoInboundDecisionRound, trigger.final_decision_round_id)
         return final is not None and (final.response_snapshot or {}).get("data", {}).get(
             "result"
-        ) in ("REJECT", "SOURCE_ABSENT")
+        ) in ("ACCEPT", "REJECT", "SOURCE_ABSENT")
 
     async def _outbound_trigger(
         self,

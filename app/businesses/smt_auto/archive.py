@@ -210,19 +210,34 @@ class Archive:
             return False
         proof = {}
         if task.status == "CANCELLED":
-            if task.plan_revision != 0:
-                return False
             inputs = tuple(
                 await session.scalars(select(AutoTaskInput).where(AutoTaskInput.task_id == task_id))
             )
-            if not any(
+            if task.plan_revision == 0 and not any(
                 row.operation == "sorting.task.cancel@v1"
                 and row.disposition == "APPLIED"
                 and row.effective_request.get("cancel_scope") == "TASK"
                 for row in inputs
             ):
                 return False
-            if task.prepare_accepted_at_ms is not None:
+            if task.plan_revision != 0:
+                requests = tuple(
+                    await session.scalars(
+                        select(AutoTaskRequest).where(AutoTaskRequest.task_id == task_id)
+                    )
+                )
+                completion = next((row for row in requests if row.purpose == "COMPLETION"), None)
+                if (
+                    completion is None
+                    or completion.unresolved
+                    or completion.consumed_at_ms is None
+                    or completion.completion_result != {"result": "COMPLETED"}
+                    or self.flow is None
+                    or await self.flow._released_bins(session, task) is None
+                ):
+                    return False
+                closed = task.closed_at_ms
+            elif task.prepare_accepted_at_ms is not None:
                 if self.flow is None:
                     return False
                 closed = await self.flow.cancelled_retention_closed_at(session, task, now_ms=now_ms)

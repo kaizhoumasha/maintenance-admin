@@ -393,11 +393,11 @@ async def test_one_normal_plate_original_public_physical_report_chain(inbound_ho
         plate = await host.inbound.advance_report(session, plate_id=plate_id, now_ms=80)
         assert await host.inbound.closed(session, plate)
         work = await session.get(AutoBinWork, host.work_id)
-        assert await host.inbound.bin_closed(session, work)
+        assert not await host.inbound.bin_closed(session, work)
         for now in (81, 90):
             await host.inbound.advance(session, work_line_id=1, plate_id=plate_id, now_ms=now)
         assert await session.scalar(select(func.count()).select_from(EcsCommand)) == 2
-        assert await session.scalar(select(func.count()).select_from(ReliableMessage)) == 7
+        assert await session.scalar(select(func.count()).select_from(ReliableMessage)) == 8
         from app.businesses.smt_auto.task_flow import TaskFlow
 
         flow = TaskFlow(
@@ -405,6 +405,18 @@ async def test_one_normal_plate_original_public_physical_report_chain(inbound_ho
         )
         assert (
             await flow.release_bin(session, work_line_id=1, arrival_id=work.arrival_id, now_ms=100)
+            == "WAITING"
+        )
+        assert work.release_command_code is None
+    await host.settle("putaway.work_plan@v1", {"result": "NO_WORK"})
+    async with host.factory.begin() as session:
+        work = await session.get(AutoBinWork, host.work_id)
+        await host.work_plans.consume_bin(
+            session, work_line_id=1, arrival_id=work.arrival_id, now_ms=110
+        )
+        assert await host.inbound.bin_closed(session, work)
+        assert (
+            await flow.release_bin(session, work_line_id=1, arrival_id=work.arrival_id, now_ms=120)
             == "RELEASING"
         )
         release_code = work.release_command_code

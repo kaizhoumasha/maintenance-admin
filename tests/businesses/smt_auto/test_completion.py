@@ -255,6 +255,45 @@ async def test_force_closed_task_closes_stale_completion_confirm(s5_roller):
         )
 
 
+async def test_cancelled_task_consumes_completion_after_pending_was_cleared(s5_roller):
+    from app.businesses._components.sorting_task.request.sorting_task_completion_confirm_v1 import (
+        CompletionConfirm,
+    )
+    from app.businesses.smt_auto.task_flow import TaskFlow
+
+    host = s5_roller
+    await empty_task(host, revision=0)
+    operation_id = str(uuid7())
+    async with host.factory.begin() as session:
+        task = await session.get(AutoTask, "t")
+        task.status = "CANCELLED"
+        task.pending = False
+        payload = CompletionConfirm(task_id="t", last_applied_plan_revision=task.plan_revision)
+        message = await host.requests.send(session, payload, operation_id=operation_id)
+        session.add(
+            AutoTaskRequest(
+                task_id="t",
+                purpose="COMPLETION",
+                operation="sorting.task.completion_confirm@v1",
+                operation_id=operation_id,
+                message_id=message.message_id,
+                requested_plan_revision=task.plan_revision,
+                request_data=payload.model_dump(mode="json"),
+            )
+        )
+    await complete_result(host, {"result": "COMPLETED"})
+    flow = TaskFlow(host.requests, roller=host.roller, dispatch=host.dispatch)
+    async with host.factory.begin() as session:
+        assert await flow.advance(session, task_id="t", now_ms=200) == "CANCELLED"
+        request = await session.scalar(
+            select(AutoTaskRequest).where(
+                AutoTaskRequest.task_id == "t", AutoTaskRequest.purpose == "COMPLETION"
+            )
+        )
+        assert request.completion_result == {"result": "COMPLETED"}
+        assert not request.unresolved and request.consumed_at_ms == 200
+
+
 @pytest.mark.parametrize(
     ("cancelled", "scan3_code", "scan3_at", "expected"),
     [

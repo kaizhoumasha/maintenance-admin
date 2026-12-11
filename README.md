@@ -8,7 +8,7 @@
 
 平台提供认证与会话、用户/角色/权限、动态菜单、审计、列表查询、异步任务和部署工具；具体业务规则由使用模板的项目承载。API 对接已实现独立异步 HTTP 客户端和协议无关的出站可靠交互首版（事务发件箱、持久化重试、租约与恢复），并提供 WMS/ECS 回调接收入口；接收与投递不代表业务或物理完成。
 
-ECS / WMS 对接历史现统一为交互、证据和明确引用，保留原命令、消息、数值事件 ID 与长期重放。当前分支采用旧三表退役流程，现有库必须先完成备份、停写、清理准入和退役迁移。接口、保留规则和退役步骤见[统一对接历史](docs/integrations/integration-history.md)与[旧三表退役验证](docs/testing/integration-history-retirement.md)。
+ECS / WMS 对接历史现统一为交互、证据和明确引用，保留原命令、消息、数值事件 ID 与受保护的重放依据。当前运行时不再使用旧三表。接口、证据权限和保留规则见[运行时证据与保留规则](docs/integrations/integration-history.md)。
 
 最近发布基线为 `v0.2.0`，当前分支包含改名及 HTTP 客户端等后续未发布变更。固定镜像目前仅验收 `linux/arm64`，配套前端及实际站点交付另行验收。发布范围、兼容变化及剩余边界见 [发布说明](CHANGELOG.md)；固定镜像部署、旧制品保存及回退见 [部署说明](docs/deploy.md#6-发布准备与旧制品保存)。
 
@@ -86,7 +86,7 @@ docker compose --profile app run --rm -e ADMIN_PASSWORD='<密码>' api python -m
 | `ACCESS_TOKEN_EXPIRE_MINUTES` / `REFRESH_TOKEN_EXPIRE_DAYS` | 默认 30 分钟 / 7 天 |
 | `CORS_ORIGINS` | 前端源，逗号分隔；同域部署（nginx 反代）留空，留空则不启用 CORS |
 | `AUDIT_RETENTION_DAYS` | 审计日志保留天数，默认 90，超过的由每日任务归档 |
-| `INTEGRATION_HISTORY_RETENTION_DAYS` | 普通对接历史摘要与索引默认保留 90 天；原收据资格、诊断正文和未决恢复证据沿各自合同，见[旧三表退役验证](docs/testing/integration-history-retirement.md) |
+| `INTEGRATION_HISTORY_RETENTION_DAYS` | 普通对接历史摘要与索引默认保留 90 天；原收据资格、诊断正文和未决恢复证据沿各自合同，见[运行时证据与保留规则](docs/integrations/integration-history.md) |
 | `SMT_MANUAL_FIRST_PLAN_WAIT_MS` | 可选正整数毫秒，如 `60000`；从原 prepare 接纳的本地保存时间起计算首版计划等待。首版计划未到且未配置时保持 PREPARING，不发送版本 0 完成确认；配置时长须与 WMS 约定 |
 | `SMT_AUTO_FIRST_PLAN_WAIT_MS` | 可选正整数毫秒，从原 prepare 首次可靠接纳起计时。留空时继续等待首版计划 |
 | `SMT_AUTO_WORKLINES` | 站点运行配置的 JSON 数组。每项提供工作线 ID、版本和来源工位映射。两臂超时可分别配置，省略时发送 `timeout: 0`。Transport 调用方取数据库工作线 ID。空数组表示当前没有配置自动线 |

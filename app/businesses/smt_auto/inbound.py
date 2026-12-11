@@ -731,7 +731,6 @@ class Inbound:
         if report is None:
             return plate
         plate.report_consumed_at_ms = now_ms
-        plate.pending = False
         plate.physical_closure_basis = dict(
             kind="NORMAL_REPORTED",
             command_code=plate.put_command_code,
@@ -743,6 +742,9 @@ class Inbound:
             timestamp=report.response_timestamp,
             data=report.response_data,
         )
+        work = await session.get(AutoBinWork, plate.bin_work_id)
+        if work is not None and await self._continue(session, plate, work, now_ms):
+            plate.pending = False
         await session.flush()
         return plate
 
@@ -1258,7 +1260,7 @@ class Inbound:
                     )
                     if final is None or (final.response_snapshot or {}).get("data", {}).get(
                         "result"
-                    ) not in ("REJECT", "SOURCE_ABSENT"):
+                    ) not in ("ACCEPT", "REJECT", "SOURCE_ABSENT"):
                         return False
             if data.get("result") == "READY" and not any(
                 p.grant_kind == "READY" and p.grant_round_id == round_.id for p in plates

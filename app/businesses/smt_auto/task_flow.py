@@ -802,8 +802,6 @@ class TaskFlow:
         await session.refresh(task)
         if task.status == "COMPLETED":
             return task.status
-        if task.status == "CANCELLED" and not task.pending:
-            return task.status
         confirmations = tuple(
             await session.scalars(
                 select(AutoTaskRequest)
@@ -811,6 +809,24 @@ class TaskFlow:
                 .order_by(AutoTaskRequest.id)
             )
         )
+        if (
+            task.status == "CANCELLED"
+            and not task.pending
+            and not any(request.unresolved for request in confirmations)
+        ):
+            completion = confirmations[-1] if confirmations else None
+            if (
+                task.closed_at_ms is None
+                and completion is not None
+                and completion.completion_result == {"result": "COMPLETED"}
+                and completion.consumed_at_ms is not None
+            ):
+                task.closed_at_ms = completion.consumed_at_ms
+                task.direct_obligations_closed_at_ms = (
+                    task.direct_obligations_closed_at_ms or completion.consumed_at_ms
+                )
+                await session.flush()
+            return task.status
         pending = [r for r in confirmations if r.unresolved]
         if len(pending) > 1:
             return "CONFLICT"
@@ -861,6 +877,10 @@ class TaskFlow:
                 original.consumed_at_ms = now_ms
                 original.unresolved = False
                 task.pending = False
+                task.closed_at_ms = task.closed_at_ms or now_ms
+                task.direct_obligations_closed_at_ms = (
+                    task.direct_obligations_closed_at_ms or now_ms
+                )
                 await session.flush()
                 return task.status
             original.response_snapshot = {

@@ -31,6 +31,7 @@ from .models import (
     AutoOutboundPlate,
     AutoOutboundSourceMember,
     AutoTask,
+    AutoTaskRequest,
 )
 from .outbound_racks import OutboundRacks
 from .queue import QueueKey
@@ -151,6 +152,24 @@ class SmtAutoService(AutoTaskService):
                 or_(
                     AutoTask.status.in_(("QUEUED", "PREPARING", "EXECUTING")),
                     (AutoTask.status == "CANCELLED") & AutoTask.pending,
+                    (AutoTask.status == "CANCELLED")
+                    & select(AutoTaskRequest.id)
+                    .where(
+                        AutoTaskRequest.task_id == AutoTask.task_id,
+                        AutoTaskRequest.purpose == "COMPLETION",
+                        AutoTaskRequest.unresolved,
+                    )
+                    .exists(),
+                    (AutoTask.status == "CANCELLED")
+                    & AutoTask.closed_at_ms.is_(None)
+                    & select(AutoTaskRequest.id)
+                    .where(
+                        AutoTaskRequest.task_id == AutoTask.task_id,
+                        AutoTaskRequest.purpose == "COMPLETION",
+                        AutoTaskRequest.unresolved.is_(False),
+                        AutoTaskRequest.completion_result["result"].as_string() == "COMPLETED",
+                    )
+                    .exists(),
                 )
             ),
             "BIN": select(AutoBinWork.id).where(AutoBinWork.pending),

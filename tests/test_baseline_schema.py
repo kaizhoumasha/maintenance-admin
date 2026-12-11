@@ -2,7 +2,7 @@ from sqlalchemy import inspect, select
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.database import create_database_engine
-from app.models import Menu, Permission, Role, WorkLine
+from app.models import Menu, Permission, Role, WorkLine, WorkLinePosition
 from scripts.seed_base import seed_base
 from tests.helpers import run_alembic
 
@@ -30,6 +30,7 @@ async def test_empty_database_builds_current_schema_and_seed_is_idempotent(tmp_p
             assert len((await session.scalars(select(Permission))).all()) == 37
             assert len((await session.scalars(select(Menu))).all()) == 12
             assert len((await session.scalars(select(Role))).all()) == 1
+            assert len((await session.scalars(select(WorkLinePosition))).all()) == 19
             assert (await session.get(WorkLine, 1)).line_name == "联调环境自定义名称"
     finally:
         await engine.dispose()
