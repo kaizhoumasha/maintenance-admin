@@ -17,11 +17,13 @@ def _refused(message: str) -> CommandError:
     return CommandError(f"refusing legacy integration history retirement: {message}")
 
 
+def _has_marker(bind) -> bool:
+    return bool(
+        bind.scalar(text("SELECT to_regclass('enterprise_backend.integration_history_retirement')"))
+    )
+
+
 def _require_marker(bind) -> None:
-    if not bind.scalar(
-        text("SELECT to_regclass('enterprise_backend.integration_history_retirement')")
-    ):
-        raise _refused("retirement marker is missing")
     if not bind.scalar(
         text(
             "SELECT EXISTS ("
@@ -80,13 +82,17 @@ def upgrade() -> None:
     if bind.dialect.name != "postgresql":
         return
 
-    _require_marker(bind)
     names = ", ".join(f"{SCHEMA}.{name}" for name in TABLES)
     bind.exec_driver_sql(f"LOCK TABLE {names} IN ACCESS EXCLUSIVE MODE")
     counts = {name: bind.scalar(text(f"SELECT count(*) FROM {SCHEMA}.{name}")) for name in TABLES}
     if any(counts.values()):
+        if not _has_marker(bind):
+            raise _refused("retirement marker is missing")
+        _require_marker(bind)
         details = ", ".join(f"{name}={count}" for name, count in counts.items() if count)
         raise _refused(f"legacy tables are not empty ({details})")
+    if _has_marker(bind):
+        _require_marker(bind)
 
     _check_dependencies(bind)
     bind.exec_driver_sql(f"DROP TABLE {names} RESTRICT")
