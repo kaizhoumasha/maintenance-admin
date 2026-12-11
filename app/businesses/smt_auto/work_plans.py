@@ -427,8 +427,25 @@ class WorkPlans:
         for member in members:
             if not member.rack_job_id or not member.preparation_action_id:
                 return False
-            demand, handoff = await ports.facts(session, job_id=member.rack_job_id)
-            if demand.state != "NONE" or handoff.state != "CLEAR":
+            demand, _ = await ports.facts(session, job_id=member.rack_job_id)
+            if demand.state != "NONE":
+                return False
+            progress = await self.dispatch.progress(session, job_id=member.rack_job_id)
+            if progress is None:
+                return False
+            departure = next(
+                (action for action in progress.actions if action.id == progress.current_action_id),
+                None,
+            )
+            if (
+                progress.closure_reason != "DEPARTURE_ACK"
+                or departure is None
+                or departure.kind != "DEPART"
+                or departure.phase != "ACCEPTED"
+                or departure.completion_rule != "ACCEPTED_DEPARTURE"
+                or departure.acceptance_basis is None
+                or departure.accepted_at_ms is None
+            ):
                 return False
         return True
 
