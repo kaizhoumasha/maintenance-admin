@@ -5,7 +5,6 @@ import time
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 
-from sqlalchemy.engine import make_url
 
 os.environ.setdefault("DATABASE_URL", "sqlite+aiosqlite://")
 os.environ.setdefault("JWT_SECRET_KEY", "test-secret-test-secret-test-secret-32")
@@ -194,16 +193,7 @@ async def postgres_tables():
 @pytest.fixture(params=["sqlite", "postgres"])
 async def callback_db(request, tmp_path, monkeypatch, sqlite_tables):
     if request.param == "postgres":
-        from tests.migration_helpers import (
-            _clone_database,
-            migration_database_ddl,
-            upgrade_postgres_to_head,
-        )
-
-        base_url = request.getfixturevalue("pg_url")
-        database_url = await _clone_database(base_url)
-        upgrade_postgres_to_head(database_url)
-        engine = create_async_engine(database_url)
+        engine = create_async_engine(request.getfixturevalue("pg_url"))
     else:
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'callback.db'}")
         await sqlite_tables(engine)
@@ -214,7 +204,6 @@ async def callback_db(request, tmp_path, monkeypatch, sqlite_tables):
     finally:
         if request.param == "postgres":
             await engine.dispose()
-            await migration_database_ddl(base_url, make_url(database_url).database, create=False)
 
 
 @pytest.fixture

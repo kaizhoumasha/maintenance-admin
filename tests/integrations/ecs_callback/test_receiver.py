@@ -62,11 +62,12 @@ async def test_receipts_are_searchable_by_original_device_without_truncation(
 
         ecs_event("SCAN_COMPLETED", device_role="SCAN1", data=CallbackPayload)(accept)
     long_code = "设备-" + "".join(hashlib.sha256(str(n).encode()).hexdigest() for n in range(128))
+    base = {**BASE, "timestamp": 1 if registered else 2}
     for code in ("D1", long_code):
-        response = await receive(callback_store, json.dumps({**BASE, "device_code": code}).encode())
+        response = await receive(callback_store, json.dumps({**base, "device_code": code}).encode())
         assert response.status_code == 200
     before = receipt_values(await receipts(callback_store))
-    replay = await receive(callback_store, json.dumps(BASE).encode())
+    replay = await receive(callback_store, json.dumps(base).encode())
     assert replay.outcome == "duplicate"
     assert receipt_values(await receipts(callback_store)) == before
     async with callback_store() as session:
