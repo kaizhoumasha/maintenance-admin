@@ -193,6 +193,12 @@ async def postgres_tables():
 async def callback_db(request, tmp_path, monkeypatch, sqlite_tables):
     if request.param == "postgres":
         engine = create_async_engine(request.getfixturevalue("pg_url"))
+        async with engine.begin() as connection:
+            from app.models import CallbackReceipt, ReliableMessage, TransportTask
+
+            await connection.execute(delete(CallbackReceipt))
+            await connection.execute(delete(ReliableMessage))
+            await connection.execute(delete(TransportTask))
     else:
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'callback.db'}")
         await sqlite_tables(engine)
