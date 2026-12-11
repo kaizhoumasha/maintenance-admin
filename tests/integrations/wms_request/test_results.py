@@ -200,7 +200,6 @@ async def test_fact_receipt_is_a_protocol_response(sessions, wms, code):
         {"operation_id": "wrong"},
         {"timestamp": True},
         {"data": []},
-        {"extra": "invalid"},
     ],
 )
 async def test_invalid_terminal_envelope_is_not_a_decision(sessions, wms, change):

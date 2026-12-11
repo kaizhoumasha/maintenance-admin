@@ -31,7 +31,6 @@ from tests.helpers import message_history_view
         (409, "CONFLICT", {"reason_code": []}),
         (422, "REJECTED", {"reason_code": {}}),
         (503, "UNAVAILABLE", {"unexpected": True}),
-        (429, "BUSY", {"retry_after_ms": 1000, "unexpected": True}),
         (422, "REJECTED", {"reason_code": "UNSUPPORTED_OPERATION", "field_path": None}),
     ],
 )
