@@ -115,10 +115,7 @@ class WmsEndpointAdapter:
         reason = data.get("reason_code")
         if not isinstance(reason, str):
             return UNKNOWN
-        if (
-            pair == (409, "CONFLICT")
-            and reason in CONFLICT_REASONS
-        ):
+        if pair == (409, "CONFLICT") and reason in CONFLICT_REASONS:
             return Verdict(VerdictKind.PEER_TERMINAL, reason=FailReason.CONFLICT)
         if pair == (422, "REJECTED") and reason in REJECTION_REASONS:
             path = data.get("field_path")

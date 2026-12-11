@@ -16,6 +16,8 @@ WMS 接入及已装配解析器后的新增 ECS 处理器无需修改控制器�
 | WMS → 本项目 | `app/businesses/<业务>/callback/` | `@callback_operation(name, data=Model)` + async 函数 | `CallbackPayload` 严格类型、忽略冗余字段 |
 | 本项目 → WMS | `app/businesses/<业务>/request/` | `@request_operation(name, Endpoint)` 装饰模型 | `RequestPayload` 严格类型、默认忽略冗余字段 |
 
+注册的 ECS/WMS 入站模型及其嵌套模型统一使用 `extra="ignore"`。对端新增的无害顶层字段和嵌套字段在完成必填字段、类型、枚举、数量及分支校验后丢弃，业务处理器不能因为这些 peer-added fields 拒绝消息。平台保存的 frozen identity、task membership、revision、quantity 和 route 事实属于平台自有状态，仍按原始冻结值做完整一致性校验。
+
 业务 composition 可通过 COMPONENTS 显式引用 `app/businesses/_components/<key>/` 内相同的四类目录；
 共享能力没有独立注册表、业务身份或任务。共享入口仍受下文文件名、formal/local、显式模块及迟注册规则约束；
 共享模块按路径去重导入，第二次真正声明同键仍失败。各业务仅消费自己显式引用的模块和角色，不能因另一个业务

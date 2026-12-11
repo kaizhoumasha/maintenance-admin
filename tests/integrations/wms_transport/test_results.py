@@ -593,9 +593,7 @@ async def test_applied_nested_result_extensions_are_ignored(transport_rig):
         )
         outcome = dict(row.applied_outcome)
         outcome["peer_extension"] = {"source": "WMS"}
-        outcome["results"] = [
-            {**item, "peer_extension": "ignored"} for item in outcome["results"]
-        ]
+        outcome["results"] = [{**item, "peer_extension": "ignored"} for item in outcome["results"]]
         row.applied_outcome = outcome
     result = await read(transport_rig.factory, task)
     assert result.availability == "FOUND" and result.outcome is not None
