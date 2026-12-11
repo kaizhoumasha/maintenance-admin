@@ -510,19 +510,52 @@ async def _scans(session, line, workline_id: int):
         ).all()
     )
     grouped = {code: [] for code in codes}
+    lifecycles = {}
     for exchange in exchanges:
-        body = _exchange_body(exchange, "request")
         kind = exchange.interaction_kind
         at = exchange.started_at
-        if kind in ("EVENT", "RESULT"):
-            body = _exchange_body(exchange, "response") or body
         if kind == "RESULT" and exchange.response_observed_at:
             at = exchange.response_observed_at
         at_ms = int(at.timestamp() * 1000) if at else None
-        if body is not None and exchange.device_code in grouped:
+        if exchange.device_code not in grouped:
+            continue
+        if kind == "EVENT":
             grouped[exchange.device_code].append(
-                {"kind": kind, "at_ms": at_ms, "body": body, "command_code": exchange.command_code}
+                {
+                    "kind": kind,
+                    "at_ms": at_ms,
+                    "body": _exchange_body(exchange, "request"),
+                    "command_code": exchange.command_code,
+                }
             )
+            continue
+        if exchange.command_code is None:
+            continue
+        lifecycle = lifecycles.setdefault(
+            (exchange.device_code, exchange.command_code),
+            {
+                "kind": "COMMAND",
+                "at_ms": at_ms,
+                "body": None,
+                "command_code": exchange.command_code,
+                "wes_request": None,
+                "ecs_ack": None,
+                "ecs_result": None,
+            },
+        )
+        lifecycle["at_ms"] = max(lifecycle["at_ms"] or 0, at_ms or 0)
+        if kind == "COMMAND":
+            lifecycle["kind"] = "RESULT" if lifecycle["ecs_result"] is not None else "COMMAND"
+            if lifecycle["wes_request"] is None:
+                lifecycle["wes_request"] = _exchange_body(exchange, "request")
+                lifecycle["ecs_ack"] = _exchange_body(exchange, "response")
+        elif kind == "RESULT":
+            lifecycle["kind"] = "RESULT"
+            if lifecycle["ecs_result"] is None:
+                lifecycle["ecs_result"] = _exchange_body(exchange, "request")
+        lifecycle["body"] = lifecycle["ecs_result"] or lifecycle["wes_request"]
+    for (code, _), lifecycle in lifecycles.items():
+        grouped[code].append(lifecycle)
     scans = []
     for role in roles:
         code = line.device_bindings.get(role)

@@ -69,17 +69,17 @@ class _HistorySession:
                         command_code=None,
                         started_at=created(self.fixture["event"]["created_at_ms"]),
                         response_observed_at=None,
-                        request_payload=None,
-                        response_payload=self.fixture["event"]["event"],
+                        request_payload=self.fixture["event"]["event"],
+                        response_payload={"code": 200, "message": "ACK"},
                     ),
                     SimpleNamespace(
                         device_code=self.fixture["result"]["device_code"],
-                        interaction_kind="RESULT",
+                        interaction_kind=self.fixture["result"]["interaction_kind"],
                         command_code=self.fixture["result"]["command_code"],
                         started_at=created(self.fixture["result"]["created_at_ms"]),
                         response_observed_at=created(4000),
-                        request_payload=None,
-                        response_payload=self.fixture["result"]["response"],
+                        request_payload=self.fixture["result"]["response"],
+                        response_payload={"code": 200, "message": "ACK"},
                     ),
                 ]
             )
@@ -162,8 +162,12 @@ async def test_scan_history_fixture_keeps_command_event_result_order():
 
     scans, _ = await _scans(session, line, 3)
 
-    assert [item["kind"] for item in scans[0]["interactions"]] == ["RESULT", "EVENT", "COMMAND"]
-    assert scans[0]["interactions"][0]["body"] == fixture["result"]["response"]
+    assert [item["kind"] for item in scans[0]["interactions"]] == ["RESULT", "EVENT"]
+    result = scans[0]["interactions"][0]
+    assert result["wes_request"] == fixture["command"]["input"]
+    assert result["ecs_result"] == fixture["result"]["response"]
+    assert result["ecs_ack"] is None
+    assert scans[0]["interactions"][1]["body"] == fixture["event"]["event"]
 
 
 @pytest.mark.asyncio
@@ -185,7 +189,7 @@ async def test_scan_history_reads_active_ecs_http_projection():
                         started_at=datetime.fromtimestamp(1, UTC),
                         response_observed_at=None,
                         request_payload={"device_code": "SCAN-1"},
-                        response_payload=None,
+                        response_payload={"code": 200, "message": "ACK"},
                     ),
                     SimpleNamespace(
                         device_code="SCAN-1",
@@ -193,8 +197,8 @@ async def test_scan_history_reads_active_ecs_http_projection():
                         command_code=None,
                         started_at=datetime.fromtimestamp(2, UTC),
                         response_observed_at=None,
-                        request_payload=None,
-                        response_payload={"event_type": "SCAN_COMPLETED"},
+                        request_payload={"event_type": "SCAN_COMPLETED"},
+                        response_payload={"code": 200, "message": "ACK"},
                     ),
                     SimpleNamespace(
                         device_code="SCAN-1",
@@ -202,8 +206,8 @@ async def test_scan_history_reads_active_ecs_http_projection():
                         command_code="CMD-1",
                         started_at=datetime.fromtimestamp(3, UTC),
                         response_observed_at=datetime.fromtimestamp(4, UTC),
-                        request_payload=None,
-                        response_payload={"result": "SUCCESS"},
+                        request_payload={"result": "SUCCESS"},
+                        response_payload={"code": 200, "message": "ACK"},
                     ),
                 ]
             )
@@ -213,12 +217,12 @@ async def test_scan_history_reads_active_ecs_http_projection():
 
     scans, _ = await _scans(session, line, 3)
 
-    assert [item["kind"] for item in scans[0]["interactions"]] == [
-        "RESULT",
-        "EVENT",
-        "COMMAND",
-    ]
-    assert scans[0]["interactions"][0]["body"] == {"result": "SUCCESS"}
+    assert [item["kind"] for item in scans[0]["interactions"]] == ["RESULT", "EVENT"]
+    result = scans[0]["interactions"][0]
+    assert result["wes_request"] == {"device_code": "SCAN-1"}
+    assert result["ecs_ack"] == {"code": 200, "message": "ACK"}
+    assert result["ecs_result"] == {"result": "SUCCESS"}
+    assert scans[0]["interactions"][1]["body"] == {"event_type": "SCAN_COMPLETED"}
 
 
 # Value: protects=stable empty rack buckets;
