@@ -15,7 +15,7 @@ async def history_cleanup_ready(factory):
     return True
 
 
-async def _protected_roots(session, roots, *, runtime=False, message_ids=()):
+async def _protected_roots(session, roots, *, message_ids=()):
     """Original business locks precede history locks for purge and summary deletion."""
     from app.businesses._components.bin_roller.retention import (
         _lock_lines,
@@ -35,8 +35,6 @@ async def _protected_roots(session, roots, *, runtime=False, message_ids=()):
     from app.businesses.xray.retention import event_references as xray_events
     from app.businesses.xray.retention import message_references as xray_references
 
-    if not runtime:
-        raise RuntimeError("legacy integration history cleanup is retired")
     receipts = {row.receipt_id: row.id for row in roots if row.receipt_id is not None}
     messages = {value: value for value in message_ids}
     subjects = {("RECEIPT", str(value)): root for value, root in receipts.items()} | {
@@ -232,7 +230,7 @@ async def run_receipt_cleanup(factory, days, *, now=None, batch=500):
             ).all()
             if not candidates:
                 return total
-            protected, holds = await _protected_roots(session, candidates, runtime=True)
+            protected, holds = await _protected_roots(session, candidates)
             ids = tuple(row.receipt_id for row in candidates if row.id not in protected)
             locked = (
                 await session.scalars(

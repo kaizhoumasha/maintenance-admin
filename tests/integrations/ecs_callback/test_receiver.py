@@ -61,29 +61,32 @@ async def test_receipts_are_searchable_by_original_device_without_truncation(
             pass
 
         ecs_event("SCAN_COMPLETED", device_role="SCAN1", data=CallbackPayload)(accept)
+    suffix = "registered" if registered else "unregistered"
     long_code = "设备-" + "".join(hashlib.sha256(str(n).encode()).hexdigest() for n in range(128))
-    for code in ("D1", long_code):
-        response = await receive(callback_store, json.dumps({**BASE, "device_code": code}).encode())
+    codes = (f"D1-{suffix}", f"{long_code}-{suffix}")
+    base = {**BASE, "timestamp": 1}
+    for code in codes:
+        response = await receive(callback_store, json.dumps({**base, "device_code": code}).encode())
         assert response.status_code == 200
     before = receipt_values(await receipts(callback_store))
-    replay = await receive(callback_store, json.dumps(BASE).encode())
+    replay = await receive(callback_store, json.dumps({**base, "device_code": codes[0]}).encode())
     assert replay.outcome == "duplicate"
     assert receipt_values(await receipts(callback_store)) == before
     async with callback_store() as session:
         from app.models import CallbackReceipt
 
         receipt_table = CallbackReceipt
-        for code in ("D1", long_code):
-            matches = list(
-                await session.scalars(
-                    select(receipt_table)
-                    .where(
-                        (receipt_table.active.is_(True)),
-                    )
-                    .filter_by(device_code=code)
+    for code in codes:
+        matches = list(
+            await session.scalars(
+                select(receipt_table)
+                .where(
+                    (receipt_table.active.is_(True)),
                 )
+                .filter_by(device_code=code)
             )
-            assert len(matches) == 1 and matches[0].device_code == code
+        )
+        assert len(matches) == 1 and matches[0].device_code == code
 
 
 @pytest.mark.parametrize("code", ["D\x00", "D\ud800"])

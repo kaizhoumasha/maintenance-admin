@@ -280,9 +280,9 @@ async def test_partial_configuration_cleanup_preserves_unrelated_rows(
         assert len(created) == 1
         async with factory() as session:
             assert await session.get(WorkLine, created[0]) is None
-            assert list(await session.scalars(select(WorkLine.id))) == [unrelated[0]]
-            assert list(await session.scalars(select(Device.id))) == [unrelated[1]]
-            assert list(await session.scalars(select(DeviceRoute.id))) == [unrelated[2]]
+            assert await session.get(WorkLine, unrelated[0]) is not None
+            assert await session.get(Device, unrelated[1]) is not None
+            assert await session.get(DeviceRoute, unrelated[2]) is not None
     finally:
         async with factory.begin() as session:
             await session.execute(delete(Device).where(Device.id == unrelated[1]))

@@ -18,7 +18,6 @@ from app.reliable import ScopeRef, VerdictKind
 from app.reliable.lifecycle import evidence_transaction
 from app.reliable.store import AttemptOutcome, MessageStore
 from tests.helpers import update_message_bodies
-from tests.migration_helpers import sqlite_migration_start, state_migration  # noqa: F401
 
 OP = "example.decision.ask@v1"
 
@@ -265,32 +264,19 @@ async def test_overflowed_terminal_response_is_invalid_and_keeps_original_bytes(
 
 
 async def test_result_reader_uses_only_original_terminal_reference(sessions, wms):
-    from app.integrations.history import RecordDraft, write_record
-
     mid, oid = await registered(sessions, wms)
     raw = json.dumps(
         dict(operation_id=oid, code="DECIDED", timestamp=10, data={"ok": True})
     ).encode()
     async with sessions.begin() as session:
         row = await session.get(ReliableMessage, mid)
-        reply = await write_record(
-            session,
-            draft=RecordDraft(
-                exchange_id=row.exchange_id,
-                record_kind="HTTP_RESPONSE_OBSERVED",
-                event_key="test-response",
-                direction="INBOUND",
-                raw_body=raw,
-            ),
-        )
         row.status, row.last_verdict, row.last_http_status = "DONE", "DELIVERED", 200
-        row.last_response_record_id = reply
+        row.last_response_record_id = uuid7()
     async with sessions() as session:
         result = await wms.get_result(session, message_id=mid, operation=OP, operation_id=oid)
         assert result.response_state == "UNAVAILABLE"
     async with sessions.begin() as session:
         row = await session.get(ReliableMessage, mid)
-        row.terminal_response_record_id = reply
         row.terminal_response_wire = raw
     async with sessions() as session:
         result = await wms.get_result(session, message_id=mid, operation=OP, operation_id=oid)
@@ -502,16 +488,6 @@ async def test_cancelled_scope_can_read_only_its_original_attempt_reply(
     async with sessions() as session:
         mismatched = await wms.get_result(session, **identity, stopped_reason="TASK_CANCELLED")
         assert mismatched.awaiting_stopped_response and mismatched.late_response_record_id is None
-
-
-settlement_schema = pytest.mark.parametrize(
-    "state_migration",
-    [
-        ("TEST_HISTORY_MIGRATION_DATABASE_URL", "sqlite", "reliable_retry_budget_v1"),
-        ("TEST_HISTORY_MIGRATION_DATABASE_URL", "postgresql", "reliable_retry_budget_v1"),
-    ],
-    indirect=True,
-)
 
 
 class LegacyMessageStore(MessageStore):

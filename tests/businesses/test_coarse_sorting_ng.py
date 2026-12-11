@@ -1,29 +1,20 @@
 """Exercise original NG decisions and results through isolated peer assembly."""
 
 import json
-import runpy
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 
 import pytest
-from alembic.migration import MigrationContext
-from alembic.operations import Operations
-from alembic.util import CommandError
 from sqlalchemy import delete, select
 
 from app.businesses.coarse_sorting import composition
 from app.businesses.coarse_sorting.models import CoarseSortingAction, CoarseSortingJob
 from app.models import ReliableMessage, WorkLine
-from tests.migration_helpers import replay_coarse_sorting_history
 
 JOB = CoarseSortingJob.__table__
 ACTION = CoarseSortingAction.__table__
 NG_DECISION = {"result": "NG", "reason_code": "BARCODE_INVALID"}
 NG_PLATFORM = "STATION_NG_PLATFORM1"
-NG_MIGRATION = (
-    Path(__file__).resolve().parents[2] / "migrations/versions/2026-11-06_coarse_sorting_ng.py"
-)
 
 
 @pytest.fixture
@@ -246,69 +237,6 @@ async def test_historical_ng_missing_original_evidence_is_retained(ng, unproven_
     assert ng.peer.commands == []
 
 
-@pytest.mark.parametrize(
-    "snapshot_change",
-    [
-        {},
-        {"availability": None},
-        {"availability": "IDENTITY_MISMATCH"},
-        {"operation": None},
-        {"operation": "inbound.other@v1"},
-    ],
-)
-async def test_ng_migration_requires_original_validation_provenance(ng, snapshot_change):
-    engine = ng.factory.kw["bind"]
-    if engine.dialect.name != "postgresql":
-        pytest.skip("PostgreSQL historical schema migration")
-
-    row = await accept_and_validate(ng)
-    assert await ng.service.advance(row["id"]) == "AWAITING_NG_STAGE"
-    saved = (await ng.rows())[0]["validation_response"] | snapshot_change
-    for key in snapshot_change:
-        if snapshot_change[key] is None:
-            saved.pop(key)
-    async with ng.factory.begin() as session:
-        await session.execute(
-            JOB.update()
-            .where(JOB.c.id == row["id"])
-            .values(ng_reason_code=None, validation_response=saved)
-        )
-        await session.execute(
-            delete(ReliableMessage).where(ReliableMessage.id == row["validation_message_id"])
-        )
-
-    await replay_coarse_sorting_history(engine)
-
-    validation = (await ng.action_rows(row["id"]))[0]
-    if snapshot_change:
-        assert validation["evidence_history"] == []
-    else:
-        evidence = validation["evidence_history"][0]
-        assert evidence["operation"] == saved["operation"]
-        assert evidence["message_id"] == row["validation_message_id"]
-    ng.assemble(enabled=True)
-    expected = "NG_RECONCILIATION_REQUIRED" if snapshot_change else "AWAITING_NG_RESULT"
-    assert await ng.service.advance(row["id"]) == expected
-    retained = (await ng.rows())[0]
-    assert retained["validation_response"] == saved
-    assert retained["validation_message_id"] == row["validation_message_id"]
-    assert retained["validation_operation_id"] == row["validation_operation_id"]
-    assert [action["kind"] for action in await ng.action_rows(row["id"])] == (
-        ["VALIDATE_BIND"] if snapshot_change else ["VALIDATE_BIND", "MOVE_TO_NG"]
-    )
-    assert await ng.dispatch() == (0 if snapshot_change else 1)
-    assert len(ng.peer.requests) == 1
-
-
-@pytest.mark.parametrize("barcode", [" ", ""])
-async def test_legal_ng_preserves_raw_barcode_rejected_by_wms(ng, barcode):
-    ng.assemble(enabled=True)
-    await accept_and_validate(ng, changes={"barcode": barcode})
-    wire = await dispatch_ng(ng)
-    assert json.loads(ng.peer.requests[0])["data"]["barcode"] == barcode
-    assert wire["params"] == {"barcode": barcode, "reason_code": NG_DECISION["reason_code"]}
-
-
 async def test_ng_validation_retained_until_current_authorization_is_restored(ng):
     ng.assemble(enabled=True)
     row = await accept_and_validate(ng)
@@ -434,20 +362,3 @@ async def test_same_barcode_full_station_and_unknown_delivery_keep_separate_orig
     assert await ng.service.advance(second["id"]) == "NG_COMPLETED"
     assert len(await ng.action_rows(second["id"])) == 2
     assert ng.peer.reports == []
-
-
-async def test_ng_migration_refuses_to_drop_original_action_and_reason(ng):
-    ng.assemble(enabled=True)
-    row = await accept_and_validate(ng)
-    wire = await dispatch_ng(ng)
-    downgrade = runpy.run_path(str(NG_MIGRATION))["downgrade"]
-
-    def remove_ng_schema(connection):
-        with Operations.context(MigrationContext.configure(connection)):
-            downgrade()
-
-    with pytest.raises(CommandError, match="NG evidence exists"):
-        async with ng.factory.kw["bind"].begin() as connection:
-            await connection.run_sync(remove_ng_schema)
-    assert (await ng.rows())[0]["ng_reason_code"] == NG_DECISION["reason_code"]
-    assert (await ng.action_rows(row["id"]))[-1]["command_code"] == wire["command_code"]

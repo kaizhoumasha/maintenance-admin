@@ -5,8 +5,6 @@ import time
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 
-from sqlalchemy import update
-
 os.environ.setdefault("DATABASE_URL", "sqlite+aiosqlite://")
 os.environ.setdefault("JWT_SECRET_KEY", "test-secret-test-secret-test-secret-32")
 os.environ.setdefault("REDIS_URL", "redis://localhost:26379/0")
@@ -47,9 +45,7 @@ from app.models import (  # noqa: E402
     DeviceRoute,
     Menu,
     Permission,
-    ReliableMessage,
     Role,
-    TransportTask,
     User,
     WorkLine,
     role_permission,
@@ -197,6 +193,12 @@ async def postgres_tables():
 async def callback_db(request, tmp_path, monkeypatch, sqlite_tables):
     if request.param == "postgres":
         engine = create_async_engine(request.getfixturevalue("pg_url"))
+        async with engine.begin() as connection:
+            from app.models import CallbackReceipt, ReliableMessage, TransportTask
+
+            await connection.execute(delete(CallbackReceipt))
+            await connection.execute(delete(ReliableMessage))
+            await connection.execute(delete(TransportTask))
     else:
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'callback.db'}")
         await sqlite_tables(engine)
@@ -206,17 +208,7 @@ async def callback_db(request, tmp_path, monkeypatch, sqlite_tables):
         yield factory
     finally:
         if request.param == "postgres":
-            async with factory.begin() as session:
-                from app.models import CallbackReceipt
-
-                await session.execute(
-                    update(CallbackReceipt)
-                    .where(CallbackReceipt.active.is_(True))
-                    .values(active=False)
-                )
-                await session.execute(delete(ReliableMessage))  # Transport 回调测试造的任务与消息
-                await session.execute(delete(TransportTask))
-        await engine.dispose()
+            await engine.dispose()
 
 
 @pytest.fixture

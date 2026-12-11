@@ -41,7 +41,7 @@
 | Transport 登记后 commit 40001、三次耗尽后 pending 恢复 | `tests/businesses/smt_manual/test_transactions.py` |
 | 正式 receiver/outbox/Sender/loopback、工厂双线与现场旧样本模拟 | `tests/businesses/smt_manual/test_factory_profile.py`、test_two_worklines、BIN_Roller recorded_wes_cases |
 | 真实 Redis worker/Beat，原通知/丢通知，已绑定无 action 的手工两类架补位 | `tests/tasks/test_smt_manual_worker.py`，包括五层架 3→4→5、RETURN 原 owner 唤醒、TRANSFER 漏通知 Beat 恢复 |
-| SQLite/PG 数据搬迁、DDL 前拒绝、有损降级、高水位、原身份/字节/接纳/待处理结果保全 | `tests/migrations/test_workline_position_capacity.py`、shared_rack_dispatch/project_schema 回归 |
+| SQLite/PG 数据搬迁、DDL 前拒绝、有损降级、高水位、原身份/字节/接纳/待处理结果保全 | `tests/test_baseline_schema.py`（历史迁移回归已移除；当前只验证基线建库）workline_position_capacity.py`、shared_rack_dispatch/project_schema 回归 |
 
 本轮最终按不重叠用例并集统计：**5,557 passed / 47 conditional skipped / 0 outstanding failed / 0 errors**，共 5,604 个唯一用例。迁移 272 个唯一用例全部取得通过证据；其余全组为 **5,285 passed / 47 skipped / 1 warning，680.01 秒，exit 0**。47 项均为 SQLite 不具备 PostgreSQL 锁、并发或独立连接语义的条件变体，没有因为缺 PostgreSQL/Redis 配置而跳过关键门禁。Ruff check、682 文件 format check、唯一 head `positioncapacity` 和 diff check 通过。
 
@@ -63,7 +63,7 @@
 | 最终门槛 | 结果与可复查入口 |
 | --- | --- |
 | 全仓测试 | **5206 passed / 47 conditional skipped / 0 failed，981.79 秒，exit 0**；在上述已提交内容上执行，运行前后 673 个源码/测试/迁移/配置路径无漂移 |
-| 迁移 | 全仓内 198 项迁移用例全部通过；本分支六份迁移沿唯一 head `fiveracklimit`，当前 SMT 7 表、BIN_Roller 10 表；`tests/migrations/test_smt_manual_persistence.py`、`test_bin_roller_persistence.py`、`test_five_rack_request_limit.py` 等保留数据与拒绝有损降级断言 |
+| 迁移 | 全仓内 198 项迁移用例全部通过；本分支六份迁移沿唯一 head `fiveracklimit`，当前 SMT 7 表、BIN_Roller 10 表；`tests/test_baseline_schema.py`（历史迁移回归已移除；当前只验证基线建库）smt_manual_persistence.py`、`test_bin_roller_persistence.py`、`test_five_rack_request_limit.py` 等保留数据与拒绝有损降级断言 |
 | 实际进程 | 全仓内 `tests/tasks/test_smt_manual_worker.py` 两例通过，覆盖原 owner 通知、真实 worker/Beat、WAIT/完工/公共待办及丢通知补位；peer 为本机模拟服务 |
 | 静态检查 | 全仓 Ruff check、647 文件格式检查及 diff check 通过 |
 | 跳过与警告 | 47 项均为 SQLite 不具备 PostgreSQL 锁/隔离/连接语义的条件变体，没有因未配置集成环境而跳过；不计作通过。两条既有 `record_property` 与 xunit2 导出格式警告未造成断言失败 |
@@ -184,7 +184,7 @@ N1 继续列为非阻断覆盖补充：新写已选 service/feed 的专门降级
 | M2 | `test_scan2.py`、`test_admission.py`、`test_waits.py`、`test_completion_notifications.py` | 原arrival准入、WAIT、完工关联及唯一原释放；[M2历史验收](smt-manual-m2.md) |
 | M3 | `test_direct_pick.py`、`test_rack_reports.py`、`test_transfer_rack.py` | 出库原成员/截止版本、原到位报告与可选转运架自身离场；原Transport身份保留 |
 | M4 | `test_task_completion.py`、`test_supply_completion.py`、`test_confirmation_races.py`、`test_first_plan_config.py` | 原prepare本地可靠保存时间、任务确认、新箱暂缓、终局/非终局证据；释放决定已可靠保存即可确认，不等SCAN2 Result |
-| M5 | `test_assembly.py`、`test_pending.py`、`test_transactions.py`、`test_recovery.py`；`tests/migrations/test_bin_roller_state.py`、`test_smt_manual_state.py` | 正式catalog/默认表、十类待办轮换、原锁序、单条隔离及含commit的40001最多3次全新会话整事务重试 |
+| M5 | `test_assembly.py`、`test_pending.py`、`test_transactions.py`、`test_recovery.py`；`tests/test_baseline_schema.py`（历史迁移回归已移除；当前只验证基线建库）bin_roller_state.py`、`test_smt_manual_state.py` | 正式catalog/默认表、十类待办轮换、原锁序、单条隔离及含commit的40001最多3次全新会话整事务重试 |
 | M6 | `test_owner_wakeups.py`、`test_two_worklines.py`、`test_roller_boundaries.py`、`tests/tasks/test_smt_manual_worker.py` | 原owner唤醒、两线、合并的C07边界，以及真实broker/worker/Beat恢复；不增加业务Celery任务或第二推进路径 |
 
 阶段实现、评审与原始日志保存在本工作区忽略目录 `.superpowers/sdd/2026-10-31-smt-manual-implementation/`，下文简称W；忽略目录不是已提交交付。M3/M4/M5分别见W内 `task-M3-report.md`、`task-M4-report.md`、`task-M5-report.md`及对应复核；M6见 `task-M6-report.md`。
@@ -321,7 +321,7 @@ worker使用原 `business.advance_pending`、关闭eager、唯一队列和节点
 | 最终门槛 | 实际结果与证据 |
 | --- | --- |
 | 完整测试 | 4933 passed / 52 skipped，556.14秒，退出0；`m36-final-full2.log` |
-| 源码一致性 | app/tests/migrations/scripts、配置、运行器与独占测试配置共558项，运行前后逐文件SHA-256完全一致；`m36-final-full2-before.json` / `m36-final-full2-after.json`，汇总 `ad5ff0b4843932a5ef8bca7b339a0a6c8ccd2d3297ff54ab1ea2b709c3737ffc`；其后仅更新状态文档/账本 |
+| 源码一致性 | app/tests/scripts、配置、运行器与独占测试配置共558项，运行前后逐文件SHA-256完全一致；`m36-final-full2-before.json` / `m36-final-full2-after.json`，汇总 `ad5ff0b4843932a5ef8bca7b339a0a6c8ccd2d3297ff54ab1ea2b709c3737ffc`；其后仅更新状态文档/账本 |
 | 跳过清单 | 52项与M2最终基线按路径、原因和数量完全相同；`m36-final-skip-comparison.json`。包含既有数据库差异变体及5项未配置旧迁移专用库，不算通过；本次新增业务及组件/宿主迁移的已配置PostgreSQL分支实际执行 |
 | 完整静态 | `ruff check .`、`ruff format --check .`、`git diff --check`均退出0；格式检查记录631 files already formatted |
 | 独立复核 | M3～M6任务门槛、整体审查后的I1等四项处置、最终验证修复五组接缝均有独立报告；`whole-fix-rereview.md`、`verification-fix-rereview.md`均无新增阻断或范围外发现 |

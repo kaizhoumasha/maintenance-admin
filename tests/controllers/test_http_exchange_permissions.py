@@ -235,7 +235,9 @@ async def test_runtime_exchange_query_and_body_permission(pg_sessions, client, a
         },
     )
     assert filtered.status_code == 200 and filtered.json()["items"] == [rows["response"]]
-    paths = {side: f"{root}/records/{row['id']}/body" for side, row in rows.items()}
+    paths = {
+        side: f"{root}/http-exchanges/WMS/{exchange_id}/{side}" for side in ("request", "response")
+    }
     auth_factory = app.state.audit_session_factory
     async with auth_factory.begin() as session:
         permission = await session.scalar(
@@ -289,8 +291,7 @@ async def test_runtime_exchange_query_and_body_permission(pg_sessions, client, a
             log.detail["exchange_id"] == exchange_id and log.detail["peer"] == "WMS" for log in logs
         )
         by_path = {log.detail["route"]: log for log in logs}
-        legacy_body = by_path[f"{root}/records/{{record_id}}/body"]
-        assert legacy_body.detail["record_id"] == rows[legacy_body.detail["side"]]["id"]
         payload_read = by_path[f"{root}/http-exchanges/{{peer}}/{{exchange_id}}/{{side}}"]
         assert payload_read.detail["side"] == "request"
         assert payload_read.detail["representation"] == "payload"
+        assert {log.detail["record_id"] for log in logs} == {exchange_id}
