@@ -254,8 +254,7 @@ def validate_outcome(task: dict, raw: dict, revision: int, *, applied: bool) -> 
     )
     data = model.model_validate(raw).model_dump(mode="json")
     if (
-        (model is _StoredRackFailure and raw != data)
-        or type(revision) is not int
+        type(revision) is not int
         or data["outcome_revision"] != revision
         or data["transport_task_id"] != task["transport_task_id"]
         or data["kind"] != task["kind"]
@@ -317,12 +316,12 @@ def validate_position_observation(task: dict, raw: dict) -> dict:
             or task["frozen"].get("rcs_template_id") not in ("CTU01", "CTU02")
             or revision <= task["applied_outcome_revision"]
             or status != "SUCCEEDED"
-            or data != payload
             or data["final_position"] != task["frozen"]["target"]
         ):
             raise ValueError("invalid late rack arrival")
-        return raw
+        return {**data, "arrival_receipt_id": receipt_id}
     payload = dict(raw)
+    receipt_id = None
     if "observation_receipt_id" in payload:
         receipt_id = payload.pop("observation_receipt_id")
         if type(receipt_id) is not int or receipt_id < 1:
@@ -330,8 +329,7 @@ def validate_position_observation(task: dict, raw: dict) -> dict:
     data = Resulted.model_validate(payload).model_dump(mode="json")
     frozen = task["frozen"]
     if (
-        payload != data
-        or task["kind"] not in {"RACK_MOVE", "RACK_ROTATE"}
+        task["kind"] not in {"RACK_MOVE", "RACK_ROTATE"}
         or data["transport_task_id"] != task["transport_task_id"]
         or data["kind"] != task["kind"]
         or data["rack_id"] != frozen["rack_id"]
@@ -351,7 +349,9 @@ def validate_position_observation(task: dict, raw: dict) -> dict:
         )
     ):
         raise ValueError("invalid rack position observation")
-    return raw
+    if receipt_id is not None:
+        data["observation_receipt_id"] = receipt_id
+    return data
 
 
 def has_position_milestones(task: dict) -> bool:

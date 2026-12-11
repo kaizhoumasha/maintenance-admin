@@ -651,7 +651,6 @@ class Inbound:
             not isinstance(data, dict)
             or data.get("result") != "ACCEPT"
             or (not round_.unresolved and plate.final_decision_round_id != round_.id)
-            or set(data) - {"result", "target", "source_rack_exhausted", "detailMessage"}
             or ("source_rack_exhausted" in data and data["source_rack_exhausted"] is not True)
         ):
             return plate

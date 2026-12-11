@@ -599,12 +599,6 @@ class WorkPlans:
                 or data.get("result")
                 != ("SOURCE_ABSENT" if round_.purpose == "EMPTY_DECIDE" else "ACCEPT")
                 or data.get("source_rack_exhausted") is not True
-                or set(data)
-                - (
-                    {"result", "source_rack_exhausted"}
-                    if round_.purpose == "EMPTY_DECIDE"
-                    else {"result", "target", "source_rack_exhausted", "detailMessage"}
-                )
                 or (round_.response_snapshot or {}).get("data") != data
             ):
                 continue

@@ -81,14 +81,13 @@ class WmsEndpointAdapter:
         ack = read_ack(message, result)
         if isinstance(ack, Verdict):
             return ack
-        if set(ack) != {"operation_id", "code", "timestamp", "data"} or not isinstance(
+        if not {"operation_id", "code", "timestamp", "data"}.issubset(ack) or not isinstance(
             ack["code"], str
         ):
             return UNKNOWN
         data = ack["data"]
         if not isinstance(data, dict):
             return UNKNOWN
-        data_fields = set(data)
         pair = (result.status_code, ack["code"])
         if pair in self.success:
             if self.endpoint == Endpoint.DECISIONS:
@@ -110,23 +109,18 @@ class WmsEndpointAdapter:
             return Verdict(VerdictKind.NOT_RECEIVED)
         if pair == (429, "BUSY"):
             wait = data.get("retry_after_ms")
-            if data_fields == {"retry_after_ms"} and type(wait) is int and 1 <= wait <= 60000:
+            if type(wait) is int and 1 <= wait <= 60000:
                 return Verdict(VerdictKind.NOT_RECEIVED, retry_after_ms=wait)
             return UNKNOWN
         reason = data.get("reason_code")
         if not isinstance(reason, str):
             return UNKNOWN
-        if (
-            pair == (409, "CONFLICT")
-            and data_fields == {"reason_code"}
-            and reason in CONFLICT_REASONS
-        ):
+        if pair == (409, "CONFLICT") and reason in CONFLICT_REASONS:
             return Verdict(VerdictKind.PEER_TERMINAL, reason=FailReason.CONFLICT)
         if pair == (422, "REJECTED") and reason in REJECTION_REASONS:
             path = data.get("field_path")
-            if data_fields == {"reason_code"} or (
+            if "field_path" not in data or (
                 reason == "INVALID_DATA"
-                and data_fields == {"reason_code", "field_path"}
                 and isinstance(path, str)
                 and 1 <= len(path) <= 256
                 and re.fullmatch(r"/(?:[^~\ud800-\udfff]|~[01])*", path)

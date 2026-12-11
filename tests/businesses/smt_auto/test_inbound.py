@@ -562,7 +562,13 @@ async def decide_exhaustion(host, *, consume=True, detail_message=None):
         reel_diameter=15,
         reel_totalthickness=0,
     )
-    decision = dict(result="ACCEPT", target=target, source_rack_exhausted=True)
+    decision = dict(
+        result="ACCEPT",
+        target=target,
+        source_rack_exhausted=True,
+        trace_id="trace-exhausted",
+        diagnostic={"peer": True},
+    )
     if detail_message is not None:
         decision["detailMessage"] = detail_message
     await host.settle("putaway.material.decide@v1", decision)
@@ -791,7 +797,7 @@ async def test_source_absent_continues_original_bin_and_only_explicit_exhaustion
     assert (await host.arm_result(code, status="FAILED", empty=True)).status_code == 200
     async with host.factory.begin() as session:
         await host.inbound.advance(session, work_line_id=1, plate_id=host.plate_id, now_ms=50)
-    decision = dict(result="SOURCE_ABSENT")
+    decision = dict(result="SOURCE_ABSENT", trace_id="trace-empty", diagnostic={"peer": True})
     if exhausted:
         decision["source_rack_exhausted"] = True
     await host.settle("putaway.source.empty_decide@v1", decision)

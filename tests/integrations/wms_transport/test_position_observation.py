@@ -202,6 +202,25 @@ async def test_invalid_stored_observation_fails_closed(transport_rig):
     assert result.availability == "INVALID" and result.position_observation is None
 
 
+async def test_stored_observation_extra_is_normalized_before_business_use(transport_rig):
+    factory = transport_rig.factory
+    task = await result_task(factory)
+    await send(factory, task)
+    async with factory.begin() as session:
+        row = await session.scalar(
+            select(TransportTask).where(
+                TransportTask.transport_task_id == task.handle.transport_task_id
+            )
+        )
+        raw = deepcopy(row.position_observation)
+        raw["peer_extension"] = {"source": "WMS"}
+        row.position_observation = raw
+    result = await read(factory, task)
+    assert result.availability == "FOUND"
+    assert result.position_observation["rack_id"] == "R1"
+    assert "peer_extension" not in result.position_observation
+
+
 async def test_migrated_postgres_observation_reader_and_owner_notification(pg_transport_rig):
     from types import SimpleNamespace
 

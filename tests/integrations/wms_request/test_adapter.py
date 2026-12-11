@@ -72,6 +72,41 @@ def test_common_error_union(protocol):
 
 
 @pytest.mark.parametrize("protocol", [FACTS_PROTOCOL, DECISIONS_PROTOCOL])
+def test_common_errors_ignore_peer_diagnostic_fields(protocol):
+    conflict = classify(
+        protocol,
+        ack(409, "CONFLICT", reason_code="STATE_CONFLICT", detailMessage="already applied"),
+    )
+    assert conflict.reason == "CONFLICT"
+
+    rejected = classify(
+        protocol,
+        ack(422, "REJECTED", reason_code="INVALID_DATA", detailMessage="bad quantity"),
+    )
+    assert rejected.reason == "REJECTED"
+
+    busy = classify(
+        protocol,
+        ack(429, "BUSY", retry_after_ms=1500, detailMessage="try later"),
+    )
+    assert (busy.kind, busy.retry_after_ms) == ("NOT_RECEIVED", 1500)
+
+
+def test_decision_response_ignores_extra_envelope_and_data_fields():
+    result = ack(
+        200,
+        "DECIDED",
+        result="ACCEPT",
+        target="LINE-01",
+        detailMessage="OK",
+    )
+    body = {**json.loads(result.body), "trace_id": "peer-added-field"}
+    result = replace(result, body=json.dumps(body).encode())
+    verdict = classify(DECISIONS_PROTOCOL, result)
+    assert verdict.kind == "DELIVERED" and verdict.response == result.body
+
+
+@pytest.mark.parametrize("protocol", [FACTS_PROTOCOL, DECISIONS_PROTOCOL])
 @pytest.mark.parametrize("value", [[], {}, None, True, 1])
 def test_non_string_response_codes_and_reasons_remain_unknown(protocol, value):
     for result in (
@@ -87,9 +122,6 @@ def test_non_string_response_codes_and_reasons_remain_unknown(protocol, value):
     "status,code,data",
     [
         (503, "UNAVAILABLE", {"unexpected": True}),
-        (429, "BUSY", {"retry_after_ms": 1000, "unexpected": True}),
-        (409, "CONFLICT", {"reason_code": "STATE_CONFLICT", "unexpected": True}),
-        (422, "REJECTED", {"reason_code": "INVALID_DATA", "unexpected": True}),
         (422, "REJECTED", {"reason_code": "UNSUPPORTED_OPERATION", "field_path": "/data"}),
         (422, "REJECTED", {"reason_code": "INVALID_ENVELOPE", "field_path": None}),
         *[
@@ -135,10 +167,10 @@ def test_prepare_accepted_response_ignores_extra_data_fields():
 @pytest.mark.parametrize(
     "protocol,code", [(FACTS_PROTOCOL, "RECORDED"), (DECISIONS_PROTOCOL, "DECIDED")]
 )
-def test_unknown_response_envelope_fields_remain_unknown(protocol, code):
+def test_response_envelope_fields_are_optional_extensions(protocol, code):
     result = ack(200, code)
     body = {**json.loads(result.body), "unexpected": True}
-    assert classify(protocol, replace(result, body=json.dumps(body).encode())).kind == "UNKNOWN"
+    assert classify(protocol, replace(result, body=json.dumps(body).encode())).kind == "DELIVERED"
 
 
 @pytest.mark.parametrize("data", [{"decision": "ready"}, {"amount": 1e300, "nested": [-2.5, None]}])

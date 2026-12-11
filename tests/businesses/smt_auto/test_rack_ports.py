@@ -33,6 +33,8 @@ def test_ready_accepts_legacy_snapshot_without_size_inch():
             "reel_layer": 1,
             "reel_thickness": 20,
             "reel_diameter": 381,
+            "trace_id": "trace-legacy",
+            "diagnostic": {"peer": True},
         },
         bin_source=True,
     )
@@ -413,6 +415,8 @@ async def test_final_plate_target_grant_can_rotate_but_never_overrides_old_facts
             "reel_thickness": 20,
             "size_inch": 15,
             "reel_diameter": 15,
+            "trace_id": "trace-bin",
+            "diagnostic": {"peer": True},
         }
         grant_request = {"task_id": "task", "bin_code": "B", "scanned_at": 1}
         source_locator = {"type": "BIN_CELL", "bin_code": "B", "cell_id": "B1"}
@@ -482,6 +486,8 @@ async def test_final_plate_target_grant_can_rotate_but_never_overrides_old_facts
             "reel_thickness": 20,
             "size_inch": 15,
             "reel_diameter": 15,
+            "trace_id": "trace-rack",
+            "diagnostic": {"peer": True},
         }
         grant_request = {"task_id": "task", "rack_id": "source", "rack_face": "90", "arrived_at": 2}
         source_locator = {
