@@ -421,14 +421,8 @@ class WorkPlans:
             return True
         if all(not member.rack_job_id and not member.preparation_action_id for member in members):
             return True
-        from .rack_ports import AutoRackPorts
-
-        ports = AutoRackPorts(self.dispatch, inbound=self.inbound)
         for member in members:
             if not member.rack_job_id or not member.preparation_action_id:
-                return False
-            demand, _ = await ports.facts(session, job_id=member.rack_job_id)
-            if demand.state != "NONE":
                 return False
             progress = await self.dispatch.progress(session, job_id=member.rack_job_id)
             if progress is None:
