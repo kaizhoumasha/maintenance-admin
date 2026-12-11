@@ -41,10 +41,12 @@ async def test_original_event_and_application_are_atomic_and_detached(callback_s
         )
         event_id = row.receipt_id
         assert row.event_envelope == envelope
+        row.event_context = {**row.event_context, "peer_extension": {"source": "ECS"}}
     async with callback_store() as session:
         event = await get_event(session, event_id=event_id)
         assert event.availability == "FOUND"
         assert event.record.application_ref.subject_id == "p1"
+        assert event.record.context["peer_extension"] == {"source": "ECS"}
         assert "device_bindings" not in event.record.context
         event.record.envelope["data"]["bin_code"] = "changed"
         assert (await get_event(session, event_id=event_id)).record.envelope == envelope

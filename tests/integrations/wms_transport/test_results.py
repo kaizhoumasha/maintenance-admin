@@ -550,7 +550,7 @@ async def test_acceptance_reads_historical_valid_ack_despite_invalid_outcome(
         ({"rack_id": "foreign"}, "INVALID"),
         ({"outcome_revision": 2}, "INVALID"),
         ({"arrival_face": "A"}, "INVALID"),
-        ({"extra": True}, "INVALID"),
+        ({"extra": True}, "FOUND"),
     ],
 )
 async def test_historical_zone_failure_requires_canonical_original(transport_rig, change, expected):
@@ -577,7 +577,30 @@ async def test_historical_zone_failure_requires_canonical_original(transport_rig
     result = await read(transport_rig.factory, task)
     assert result.availability == expected
     if expected == "FOUND":
-        assert result.outcome == raw and result.closure == "CLOSED"
+        assert result.outcome["final_position"] == raw["final_position"]
+        assert "extra" not in result.outcome
+        assert result.closure == "CLOSED"
+
+
+async def test_applied_nested_result_extensions_are_ignored(transport_rig):
+    task = await result_task(transport_rig.factory, bins=True)
+    await transport_callback(transport_rig.factory, task, bins=True)
+    async with transport_rig.factory.begin() as session:
+        row = await session.scalar(
+            select(TransportTask).where(
+                TransportTask.transport_task_id == task.handle.transport_task_id
+            )
+        )
+        outcome = dict(row.applied_outcome)
+        outcome["peer_extension"] = {"source": "WMS"}
+        outcome["results"] = [
+            {**item, "peer_extension": "ignored"} for item in outcome["results"]
+        ]
+        row.applied_outcome = outcome
+    result = await read(transport_rig.factory, task)
+    assert result.availability == "FOUND" and result.outcome is not None
+    assert "peer_extension" not in result.outcome
+    assert all("peer_extension" not in item for item in result.outcome["results"])
 
 
 async def test_result_preserves_acceptance_presence_without_claiming_valid_acceptance(
