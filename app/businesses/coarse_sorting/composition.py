@@ -56,7 +56,7 @@ def build_service(capabilities):
             capabilities,
             clock=lambda: datetime.now(UTC),
         ),
-        ng_locations=None,
+        ng_locations={},
     )
 
 

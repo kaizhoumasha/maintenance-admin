@@ -26,7 +26,7 @@ async def ng(coarse_forward):
         flow.ng_locations = {line.line_code: NG_PLATFORM}
         line.position_bindings = {**line.position_bindings, "NG_COMPLETION": NG_PLATFORM}
 
-    def assemble(*, enabled=False):
+    def assemble(*, enabled=False, legacy=False):
         if enabled:
             from app.businesses.coarse_sorting.ecs_command import MoveForward, MoveToNg
             from app.integrations.ecs_command.declaration import compile_commands
@@ -41,6 +41,8 @@ async def ng(coarse_forward):
             if enabled
             else composition.build_service(capabilities)
         )
+        if legacy:
+            service = replace(service, ng_locations=None)
         flow.service = service
         flow.runtime.services["coarse_sorting"] = service
         flow.runtime.progressions["coarse_sorting"] = service.scan_pending
@@ -94,13 +96,16 @@ async def accept_and_validate(flow, *, timestamp=1793206799000, changes=None):
     return (await flow.rows())[-1]
 
 
-async def test_formal_pending_ng_keeps_original_reason_without_command(ng):
+async def test_formal_pending_ng_registers_move_to_ng_command(ng):
     row = await accept_and_validate(ng)
-    assert await ng.service.advance(row["id"]) == "AWAITING_NG_STAGE"
+    assert await ng.service.advance(row["id"]) == "AWAITING_NG_RESULT"
     saved = (await ng.rows())[0]
     assert saved.get("ng_reason_code") == NG_DECISION["reason_code"]
-    assert saved["current_action_id"] == row["current_action_id"]
-    assert await ng.dispatch() == 0
+    assert saved["current_action_id"] != row["current_action_id"]
+    actions = await ng.action_rows(row["id"])
+    assert [action["kind"] for action in actions] == ["VALIDATE_BIND", "MOVE_TO_NG"]
+    assert await ng.dispatch() == 1
+    assert len(ng.peer.commands) == 1
 
 
 async def dispatch_ng(flow):
@@ -124,6 +129,8 @@ async def test_original_ng_closes_only_after_matching_applied_success(ng, prior)
             line.position_bindings = {**line.position_bindings, "NG_COMPLETION": NG_PLATFORM}
         ng.ng_locations = {line.line_code: "LEGACY_NG"}
         ng.assemble(enabled=True)
+    if prior:
+        ng.assemble(legacy=True)
     row = await accept_and_validate(ng)
     if prior:
         assert await ng.service.advance(row["id"]) == "AWAITING_NG_STAGE"
@@ -209,6 +216,7 @@ async def test_rejected_unavailable_or_invalid_validation_creates_no_ng(ng, data
 
 @pytest.mark.parametrize("unproven_action", [False, True])
 async def test_historical_ng_missing_original_evidence_is_retained(ng, unproven_action):
+    ng.assemble(legacy=True)
     row = await accept_and_validate(ng)
     assert await ng.service.advance(row["id"]) == "AWAITING_NG_STAGE"
     history = (await ng.action_rows(row["id"]))[0]["evidence_history"]
