@@ -603,7 +603,7 @@ class WorkPlans:
                 - (
                     {"result", "source_rack_exhausted"}
                     if round_.purpose == "EMPTY_DECIDE"
-                    else {"result", "target", "source_rack_exhausted"}
+                    else {"result", "target", "source_rack_exhausted", "detailMessage"}
                 )
                 or (round_.response_snapshot or {}).get("data") != data
             ):

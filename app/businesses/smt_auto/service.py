@@ -304,6 +304,7 @@ class SmtAutoService(AutoTaskService):
             if record_id is None:
                 return None
         decision = None
+        decision_identity = None
         if kind == "OUTBOUND_DECISION":
             decision_identity = record_id
             decision = await session.scalar(
@@ -433,7 +434,10 @@ class SmtAutoService(AutoTaskService):
             if (
                 not subject.pending
                 or not decision.unresolved
-                or decision.operation_id != decision_identity
+                or (
+                    decision_identity is not None
+                    and decision.operation_id != decision_identity
+                )
             ):
                 return "ALREADY_ADVANCED"
         if kind == "CORRECT_RETURN_FACE_READY":
