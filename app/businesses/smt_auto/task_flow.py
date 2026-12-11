@@ -230,11 +230,17 @@ class TaskFlow:
             return False
         rounds.sort(key=lambda r: r.round_no)
         last = rounds[-1]
-        if work.terminal_basis != {
-            "kind": "NO_WORK",
-            "round_id": last.id,
-            "operation_id": last.operation_id,
-        }:
+        terminal = work.terminal_basis or {}
+        if (
+            terminal.get("round_id") != last.id
+            or terminal.get("operation_id") != last.operation_id
+            or terminal.get("kind") not in ("NO_WORK", "SOURCE_RACKS_EXHAUSTED")
+        ):
+            return False
+        source_racks_exhausted = terminal["kind"] == "SOURCE_RACKS_EXHAUSTED"
+        if source_racks_exhausted and (
+            work.business_type != "inbound" or last.request_data.get("source_racks") != []
+        ):
             return False
         inbound = work.business_type == "inbound"
         expected_model = AutoInboundDecisionRound if inbound else AutoOutboundDecisionRound
@@ -290,7 +296,16 @@ class TaskFlow:
             except (ValueError, TypeError):
                 return False
             if round_ is last:
-                if decision.result != "NO_WORK":
+                if source_racks_exhausted:
+                    if (
+                        decision.result != "WAIT"
+                        or round_.wait_recorded_at_ms != round_.consumed_at_ms
+                        or round_.retry_after_ms != decision.retry_after_ms
+                        or round_.next_eligible_at_ms
+                        != round_.wait_recorded_at_ms + decision.retry_after_ms
+                    ):
+                        return False
+                elif decision.result != "NO_WORK":
                     return False
             elif (
                 decision.result != "WAIT"

@@ -239,7 +239,24 @@ class WorkPlans:
             .order_by(model.round_no.desc())
             .limit(1)
         )
-        if round_ is None or not round_.unresolved:
+        if round_ is None:
+            return round_
+        if not round_.unresolved:
+            if (
+                inbound
+                and subject.terminal_basis is None
+                and round_.request_data.get("source_racks") == []
+                and (round_.response_snapshot or {}).get("data", {}).get("result") == "WAIT"
+                and await self._last_inbound_source_wait_ready(session, subject)
+            ):
+                subject.terminal_basis = {
+                    "kind": "SOURCE_RACKS_EXHAUSTED",
+                    "round_id": round_.id,
+                    "operation_id": round_.operation_id,
+                }
+                subject.terminal_at_ms = now_ms
+                await self._invalidate(session, work_line_id)
+                await session.flush()
             return round_
         expected = {
             "task_id": subject.task_id,
@@ -321,6 +338,18 @@ class WorkPlans:
             round_.wait_recorded_at_ms = now_ms
             round_.retry_after_ms = data["retry_after_ms"]
             round_.next_eligible_at_ms = now_ms + data["retry_after_ms"]
+            last_source_wait = bool(
+                inbound
+                and expected["source_racks"] == []
+                and await self._last_inbound_source_wait_ready(session, subject)
+            )
+            if last_source_wait:
+                subject.terminal_basis = {
+                    "kind": "SOURCE_RACKS_EXHAUSTED",
+                    "round_id": round_.id,
+                    "operation_id": round_.operation_id,
+                }
+                subject.terminal_at_ms = now_ms
         elif data["result"] == "NO_WORK":
             subject.terminal_basis = {
                 "kind": "NO_WORK",
@@ -370,6 +399,38 @@ class WorkPlans:
         await self._invalidate(session, work_line_id)
         await session.flush()
         return round_
+
+    async def _last_inbound_source_wait_ready(self, session, subject):
+        if self.inbound is None:
+            return False
+        has_plates = await session.scalar(
+            select(AutoInboundPlate.id).where(AutoInboundPlate.bin_work_id == subject.id).limit(1)
+        )
+        if has_plates is not None and not await self.inbound.bin_closed(session, subject):
+            return False
+        members = tuple(
+            await session.scalars(
+                select(AutoInboundSourceMember).where(
+                    AutoInboundSourceMember.task_id == subject.task_id,
+                    AutoInboundSourceMember.withdrawn_at_ms.is_(None),
+                    AutoInboundSourceMember.withdrawn_by_input_id.is_(None),
+                )
+            )
+        )
+        if not members:
+            return True
+        if all(not member.rack_job_id and not member.preparation_action_id for member in members):
+            return True
+        from .rack_ports import AutoRackPorts
+
+        ports = AutoRackPorts(self.dispatch, inbound=self.inbound)
+        for member in members:
+            if not member.rack_job_id or not member.preparation_action_id:
+                return False
+            demand, handoff = await ports.facts(session, job_id=member.rack_job_id)
+            if demand.state != "NONE" or handoff.state != "CLEAR":
+                return False
+        return True
 
     async def _lock_line(self, session, work_line_id):
         return await lock_line(session, self.dispatch, work_line_id)
