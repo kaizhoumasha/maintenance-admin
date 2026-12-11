@@ -128,6 +128,9 @@ async def test_storage_failure_rolls_back_receipt_scan_and_pending(coarse_scan):
 
 @pytest.mark.parametrize("issue", ["wrong_business", "missing_position"])
 async def test_business_configuration_rejection_is_diagnostic_only(coarse_scan, issue):
+    from app.integrations.ecs_callback.envelope import EcsEventEnvelope
+    from app.integrations.ecs_callback.receiver import event_identity
+
     scan = coarse_scan
     if issue == "wrong_business":
         async with scan.factory.begin() as session:
@@ -139,7 +142,9 @@ async def test_business_configuration_rejection_is_diagnostic_only(coarse_scan, 
             line = await session.get(WorkLine, scan.line_ids[0])
             line.position_bindings = {}
         reason = "WORKLINE_CONFIGURATION_INCOMPLETE"
-    response = await scan.post(scan.event())
+    body = scan.event()
+    response = await scan.post(body)
+    digest = event_identity(EcsEventEnvelope.model_validate(body))
     assert response.status_code == 200
     assert await scan.rows() == []
     async with scan.factory() as session:
@@ -148,7 +153,7 @@ async def test_business_configuration_rejection_is_diagnostic_only(coarse_scan, 
         receipt = await session.scalar(
             select(CallbackReceipt).where(
                 CallbackReceipt.active.is_(True),
-                CallbackReceipt.operation_id == response.json()["digest"],
+                CallbackReceipt.operation_id == digest,
             )
         )
         assert receipt.diagnostic == [{"reason_code": reason}]
