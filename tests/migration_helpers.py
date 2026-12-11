@@ -1,4 +1,6 @@
 import os
+import subprocess
+import sys
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from uuid import uuid4
@@ -12,8 +14,14 @@ from app.database import create_database_engine
 from tests.helpers import run_alembic
 
 
-async def upgrade_postgres_to_head(url):
-    result = await run_alembic(url, "upgrade", "head")
+def upgrade_postgres_to_head(url):
+    result = subprocess.run(
+        [sys.executable, "-m", "alembic", "upgrade", "head"],
+        env={**os.environ, "DATABASE_URL": url},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
     assert result.returncode == 0, result.stdout + result.stderr
 
 
@@ -52,7 +60,7 @@ async def state_migration(request, tmp_path, sqlite_migration_start):
         assert target.database and "migration" in target.database
         assert main is None or target.database != make_url(main).database
         url = await _clone_database(url)
-        await upgrade_postgres_to_head(url)
+        upgrade_postgres_to_head(url)
     engine = create_database_engine(url)
 
     async def migrate(direction, _revision):
@@ -104,7 +112,7 @@ def drop_migration_templates():
 async def cloned_revision_database(pg_url, _revision, *, downgrade_base):
     url = await _clone_database(pg_url)
     try:
-        await upgrade_postgres_to_head(url)
+        upgrade_postgres_to_head(url)
         yield url
     finally:
         admin = create_async_engine(pg_url, isolation_level="AUTOCOMMIT")
