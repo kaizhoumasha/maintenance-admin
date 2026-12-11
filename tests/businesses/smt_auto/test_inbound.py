@@ -984,9 +984,6 @@ async def test_departure_acceptance_allows_last_source_release(inbound_host, mon
     host = inbound_host
     host.work_plans.inbound = host.inbound
 
-    async def facts(self, session, *, job_id):
-        return SimpleNamespace(state="NONE"), SimpleNamespace(state="BLOCKED")
-
     async def progress(session, *, job_id):
         action = SimpleNamespace(
             id="depart",
@@ -1002,7 +999,6 @@ async def test_departure_acceptance_allows_last_source_release(inbound_host, mon
             actions=(action,),
         )
 
-    monkeypatch.setattr(AutoRackPorts, "facts", facts)
     monkeypatch.setattr(host.dispatch, "progress", progress)
     async with host.factory.begin() as session:
         work = await session.get(AutoBinWork, host.work_id)
