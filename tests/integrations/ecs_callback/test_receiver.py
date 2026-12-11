@@ -69,9 +69,7 @@ async def test_receipts_are_searchable_by_original_device_without_truncation(
         response = await receive(callback_store, json.dumps({**base, "device_code": code}).encode())
         assert response.status_code == 200
     before = receipt_values(await receipts(callback_store))
-    replay = await receive(
-        callback_store, json.dumps({**base, "device_code": codes[0]}).encode()
-    )
+    replay = await receive(callback_store, json.dumps({**base, "device_code": codes[0]}).encode())
     assert replay.outcome == "duplicate"
     assert receipt_values(await receipts(callback_store)) == before
     async with callback_store() as session:
