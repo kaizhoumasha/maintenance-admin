@@ -927,6 +927,95 @@ async def test_exhausted_source_handoff_does_not_wait_for_independent_put_report
         assert handoff.state == "CLEAR"
 
 
+@pytest.mark.parametrize("inbound_host", [("ARM02", "ARM01", "new")], indirect=True)
+async def test_empty_source_wait_closes_last_bin_without_next_work_plan(inbound_host, monkeypatch):
+    host = inbound_host
+    host.work_plans.inbound = host.inbound
+
+    async def not_ready(session, subject):
+        return False
+
+    async with host.factory.begin() as session:
+        work = await session.get(AutoBinWork, host.work_id)
+        round_ = await host.work_plans.start_bin(
+            session, work_line_id=1, arrival_id=work.arrival_id, now_ms=20
+        )
+        assert round_.request_data["source_racks"] == []
+        assert await host.work_plans._last_inbound_source_wait_ready(session, work)
+    await host.settle("putaway.work_plan@v1", {"result": "WAIT", "retry_after_ms": 10})
+    ready = host.work_plans._last_inbound_source_wait_ready
+    monkeypatch.setattr(host.work_plans, "_last_inbound_source_wait_ready", not_ready)
+    async with host.factory.begin() as session:
+        work = await session.get(AutoBinWork, host.work_id)
+        await host.work_plans.consume_bin(
+            session, work_line_id=1, arrival_id=work.arrival_id, now_ms=30
+        )
+        assert work.terminal_basis is None
+    monkeypatch.setattr(host.work_plans, "_last_inbound_source_wait_ready", ready)
+    async with host.factory.begin() as session:
+        work = await session.get(AutoBinWork, host.work_id)
+        await host.work_plans.consume_bin(
+            session, work_line_id=1, arrival_id=work.arrival_id, now_ms=40
+        )
+        assert work.terminal_basis == {
+            "kind": "SOURCE_RACKS_EXHAUSTED",
+            "round_id": round_.id,
+            "operation_id": round_.operation_id,
+        }
+        assert (
+            await host.work_plans.start_bin(
+                session, work_line_id=1, arrival_id=work.arrival_id, now_ms=50
+            )
+            is None
+        )
+        from app.businesses.smt_auto.task_flow import TaskFlow
+
+        flow = TaskFlow(
+            host.requests, roller=host.roller, dispatch=host.dispatch, inbound=host.inbound
+        )
+        assert (
+            await flow.release_bin(session, work_line_id=1, arrival_id=work.arrival_id, now_ms=50)
+            == "RELEASING"
+        )
+
+
+@pytest.mark.parametrize("inbound_host", [("ARM02", "ARM01", "new")], indirect=True)
+async def test_departure_acceptance_allows_last_source_release(inbound_host, monkeypatch):
+    host = inbound_host
+    host.work_plans.inbound = host.inbound
+
+    async def progress(session, *, job_id):
+        action = SimpleNamespace(
+            id="depart",
+            kind="DEPART",
+            phase="ACCEPTED",
+            completion_rule="ACCEPTED_DEPARTURE",
+            acceptance_basis={"http_status": 202, "code": "RECEIVED"},
+            accepted_at_ms=10,
+        )
+        return SimpleNamespace(
+            closure_reason="DEPARTURE_ACK",
+            current_action_id="depart",
+            actions=(action,),
+        )
+
+    monkeypatch.setattr(host.dispatch, "progress", progress)
+    async with host.factory.begin() as session:
+        work = await session.get(AutoBinWork, host.work_id)
+        members = list(
+            await session.scalars(
+                select(AutoInboundSourceMember).where(
+                    AutoInboundSourceMember.task_id == work.task_id
+                )
+            )
+        )
+        for member in members:
+            member.rack_job_id = f"job-{member.id}"
+            member.preparation_action_id = f"action-{member.id}"
+        await session.flush()
+        assert await host.work_plans._last_inbound_source_wait_ready(session, work)
+
+
 async def test_same_rack_new_plan_member_reuses_original_admission(ready_inbound):
     from app.businesses.smt_auto.source_flow import SourceFlow
 
