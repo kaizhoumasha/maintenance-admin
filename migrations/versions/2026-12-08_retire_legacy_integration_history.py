@@ -2,7 +2,6 @@
 
 from alembic import op
 from alembic.util import CommandError
-from sqlalchemy import text
 
 revision = "retire_legacy_history_v1"
 down_revision = "coarse_rack_face_optional_v1"
@@ -11,7 +10,6 @@ depends_on = None
 
 TABLES = ("integration_reference", "integration_record", "integration_exchange")
 SCHEMA = "enterprise_backend"
-
 
 
 def upgrade() -> None:

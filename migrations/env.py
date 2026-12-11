@@ -103,7 +103,6 @@ def _include_name(name, kind, parent):
     }
 
 
-
 def _run(connection) -> None:
     sqlite = connection.dialect.name == "sqlite"
     with connection.begin():

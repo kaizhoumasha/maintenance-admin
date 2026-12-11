@@ -434,10 +434,7 @@ class SmtAutoService(AutoTaskService):
             if (
                 not subject.pending
                 or not decision.unresolved
-                or (
-                    decision_identity is not None
-                    and decision.operation_id != decision_identity
-                )
+                or (decision_identity is not None and decision.operation_id != decision_identity)
             ):
                 return "ALREADY_ADVANCED"
         if kind == "CORRECT_RETURN_FACE_READY":

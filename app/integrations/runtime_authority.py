@@ -6,6 +6,7 @@ from sqlalchemy import inspect, text
 
 PREVIOUS_QUERY_REVISION = "http_exchange_query_views"
 QUERY_REVISION = "http_exchange_initiator"
+LEGACY_TABLES = ("integration_exchange", "integration_record", "integration_reference")
 
 
 @lru_cache(maxsize=1)

@@ -1,7 +1,7 @@
 """Reconcile protocol runtime evidence before allowing its independent use."""
 
 import sqlalchemy as sa
-from alembic import context, op
+from alembic import op
 from alembic.util import CommandError
 
 from migrations.http_exchange_runtime_v1 import reconcile
@@ -26,7 +26,6 @@ LEGACY_FOREIGN_KEYS = {
     },
 }
 LEGACY_TABLES = ("integration_exchange", "integration_record", "integration_reference")
-
 
 
 def upgrade():

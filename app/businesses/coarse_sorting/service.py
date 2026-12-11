@@ -1542,7 +1542,14 @@ class CoarseSortingService:
 
     async def _original_put_settled(self, session, put, job, allocation):
         result = await self._original_put_result(session, put, job)
-        return result is not None and (
+        if result is None:
+            return False
+        command = await self.capabilities.ecs.get_command(
+            session, owner=OWNER, command_code=put["command_code"]
+        )
+        if command is not None and command.needs_reconciliation:
+            return False
+        return (
             result["result"] == "SUCCESS"
             or self._put_report(job, put, allocation, result) is not None
         )
