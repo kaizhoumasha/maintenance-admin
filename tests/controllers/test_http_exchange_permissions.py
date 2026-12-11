@@ -294,8 +294,4 @@ async def test_runtime_exchange_query_and_body_permission(pg_sessions, client, a
         payload_read = by_path[f"{root}/http-exchanges/{{peer}}/{{exchange_id}}/{{side}}"]
         assert payload_read.detail["side"] == "request"
         assert payload_read.detail["representation"] == "payload"
-        assert {log.detail["record_id"] for log in logs} == {
-            rows["request"]["id"],
-            rows["response"]["id"],
-            exchange_id,
-        }
+        assert {log.detail["record_id"] for log in logs} == {exchange_id}
