@@ -235,7 +235,9 @@ async def test_runtime_exchange_query_and_body_permission(pg_sessions, client, a
         },
     )
     assert filtered.status_code == 200 and filtered.json()["items"] == [rows["response"]]
-    paths = {side: f"{root}/records/{row['id']}/body" for side, row in rows.items()}
+    paths = {
+        side: f"{root}/http-exchanges/WMS/{exchange_id}/{side}" for side in ("request", "response")
+    }
     auth_factory = app.state.audit_session_factory
     async with auth_factory.begin() as session:
         permission = await session.scalar(
