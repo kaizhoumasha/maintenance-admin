@@ -24,7 +24,7 @@ def without_event_id(payload):
 def command_evidence(reel, actions, views):
     for stage in actions:
         view = views[stage]
-        if view is None or view.needs_reconciliation:
+        if view is None:
             return "COMMAND_EVIDENCE_UNAVAILABLE"
         if not view.result:
             continue

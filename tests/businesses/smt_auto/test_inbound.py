@@ -344,7 +344,7 @@ async def test_one_normal_plate_original_public_physical_report_chain(inbound_ho
         reel_diameter=330.2,
         reel_totalthickness=0,
     )
-    decision = dict(result="ACCEPT", target=target)
+    decision = dict(result="ACCEPT", target=target, detailMessage="OK")
     await host.settle("putaway.material.decide@v1", decision)
     async with host.factory.begin() as session:
         plate = await host.inbound.advance(session, work_line_id=1, plate_id=plate_id, now_ms=60)
@@ -542,7 +542,7 @@ async def test_pick_requires_original_source_binding_and_arrival(ready_inbound, 
         assert await session.scalar(select(func.count()).select_from(EcsCommand)) == 0
 
 
-async def decide_exhaustion(host, *, consume=True):
+async def decide_exhaustion(host, *, consume=True, detail_message=None):
     async with host.factory.begin() as session:
         plate = await host.inbound.advance(
             session, work_line_id=1, plate_id=host.plate_id, now_ms=40
@@ -563,6 +563,8 @@ async def decide_exhaustion(host, *, consume=True):
         reel_totalthickness=0,
     )
     decision = dict(result="ACCEPT", target=target, source_rack_exhausted=True)
+    if detail_message is not None:
+        decision["detailMessage"] = detail_message
     await host.settle("putaway.material.decide@v1", decision)
     if consume:
         async with host.factory.begin() as session:
@@ -897,7 +899,7 @@ async def test_original_exception_continues_after_current_gate_returns(
 
 async def test_exhausted_source_handoff_does_not_wait_for_independent_put_report(ready_inbound):
     host = ready_inbound
-    await decide_exhaustion(host)
+    await decide_exhaustion(host, detail_message="OK")
     async with host.factory.begin() as session:
         plate = await session.get(AutoInboundPlate, host.plate_id)
         demand, handoff = await AutoRackPorts(host.dispatch, inbound=host.inbound).facts(

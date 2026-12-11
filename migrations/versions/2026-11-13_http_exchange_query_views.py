@@ -1,7 +1,6 @@
 """Switch metadata views to HTTP exchange tables and independent runtime facts."""
 
 from alembic import op
-from alembic.util import CommandError
 from sqlalchemy import text
 
 from migrations.http_exchange_views_v1 import create_http_views
@@ -61,12 +60,6 @@ def upgrade():
 
 def downgrade():
     bind = op.get_bind()
-    if bind.dialect.name == "postgresql" and bind.scalar(
-        text("SELECT to_regclass('enterprise_backend.integration_history_retirement') IS NOT NULL")
-    ):
-        raise CommandError(
-            "retired integration history requires restoring the pre-retirement backup"
-        )
     _replace(create_views)
     schema = "enterprise_backend" if bind.dialect.name == "postgresql" else None
     for name in HTTP_TABLES:

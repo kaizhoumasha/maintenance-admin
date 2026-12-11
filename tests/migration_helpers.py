@@ -63,58 +63,8 @@ def upgrade_postgres_to_head(url):
         )
     finally:
         Path(contract_path).unlink(missing_ok=True)
-    retirement_fd, retirement_path = tempfile.mkstemp(
-        prefix="integration-history-retirement-", suffix=".json"
-    )
-    os.close(retirement_fd)
-    Path(retirement_path).write_text(
-        json.dumps(
-            {
-                **{
-                    name: "DRAINED"
-                    for name in (
-                        "api",
-                        "sender",
-                        "worker",
-                        "beat",
-                        "background",
-                        "one_off",
-                        "manual",
-                        "database_transactions",
-                    )
-                },
-                **{name: "RETIRED" for name in ("cleanup", "backfill", "scripts")},
-                **{
-                    name: "test-fixture"
-                    for name in (
-                        "isolated_acceptance",
-                        "integration_acceptance",
-                        "running_version",
-                        "backup",
-                    )
-                },
-            }
-        )
-    )
-    try:
-        subprocess.run(
-            [
-                sys.executable,
-                "-m",
-                "scripts.retire_http_exchange_legacy",
-                "--evidence",
-                retirement_path,
-                "--cleanup",
-                "--apply",
-            ],
-            cwd=Path(__file__).parents[1],
-            env={**os.environ, "DATABASE_URL": url},
-            check=True,
-        )
-    finally:
-        Path(retirement_path).unlink(missing_ok=True)
     subprocess.run(
-        [sys.executable, "-m", "alembic", "-x", "fence_legacy_writes=true", "upgrade", "head"],
+        [sys.executable, "-m", "alembic", "upgrade", "head"],
         cwd=Path(__file__).parents[1],
         env={**os.environ, "DATABASE_URL": url},
         check=True,

@@ -1,10 +1,10 @@
 # 部署到联调服务器(单机 Compose)
 
-> 当前旧三表退役变更必须先完成 [旧三表退役验证](testing/integration-history-retirement.md) 中的备份、清理准入和证据留存。本文早期制品 A/B 历史段落仅供追溯。
+> 本文早期制品 A/B 历史段落仅供追溯。
 
 三张 HTTP 往来表的发布按[启用新写入、删除旧表与恢复](integrations/integration-history.md#启用新写入)执行。存量 PostgreSQL 的最终对账和写入围栏必须在同一维护窗口完成，普通升级命令会拒绝直接切换。
 
-当前旧三表退役变更尚未证明生产部署。已有数据库必须先按 [旧三表退役验证](testing/integration-history-retirement.md) 完成备份、停写、清理准入和实际验收，不能直接裸跑 `upgrade head`。本文保留的日期化部署记录不证明本次变更已部署。
+本文保留的日期化部署记录不证明本次变更已部署。
 
 默认访问地址为 **[http://100.96.0.2](http://100.96.0.2)**，Swagger 为 **[http://100.96.0.2/docs](http://100.96.0.2/docs)**。客户端需能通过 Cloudflare WARP 访问该地址，不需要 SSH 转发；SSH 运维入口仍为 `ssh CANTAISYS@100.96.0.2`。本项目与现有 WES 共机独立运行。实际部署从[第 6 节](#6-发布准备与旧制品保存)开始，使用固定制品，不在联调服务器重新构建。第 1–5 节保留通用说明及本地构建演练命令；联调服务器上的应用操作统一使用第 6 节的 `dc` 函数，完整加载发布和站点配置。
 
@@ -494,6 +494,87 @@ curl --noproxy '*' --fail http://100.96.0.2/openapi.json -o /dev/null
 
 启用粗分尾段时，沿用现有共享联调服务，在包外为 API、worker 和 Beat 配置同一套站点参数。环境变量、旧候选队列隔离和升级检查见 [WES 联调装配](superpowers/plans/2026-11-06-coarse-sorting-staged-implementation.md#wes-联调装配)。
 
+#### 非迁移代码的快速更新(联调专用)
+
+联调服务器可以将宿主机上的源码只读挂载到 `api`、`worker`、`beat` 和 `migrate` 的 `/app` 对应目录，用于不涉及数据库迁移的 Python 代码或测试脚本联调。该模式只适用于联调服务器，不生成或替换发布制品，不改变 PostgreSQL、Redis、项目名、数据卷和共享配置。固定镜像流程仍是发布和回退基线。
+
+在 `/srv/enterprise-backend/shared/docker-compose.source.yml` 创建包外覆盖文件：
+
+```yaml
+services:
+  api:
+    volumes:
+      - /srv/enterprise-backend/shared/source/app:/app/app:ro
+      - /srv/enterprise-backend/shared/source/migrations:/app/migrations:ro
+      - /srv/enterprise-backend/shared/source/scripts:/app/scripts:ro
+  worker:
+    volumes:
+      - /srv/enterprise-backend/shared/source/app:/app/app:ro
+      - /srv/enterprise-backend/shared/source/migrations:/app/migrations:ro
+      - /srv/enterprise-backend/shared/source/scripts:/app/scripts:ro
+  beat:
+    volumes:
+      - /srv/enterprise-backend/shared/source/app:/app/app:ro
+      - /srv/enterprise-backend/shared/source/migrations:/app/migrations:ro
+      - /srv/enterprise-backend/shared/source/scripts:/app/scripts:ro
+  migrate:
+    volumes:
+      - /srv/enterprise-backend/shared/source/app:/app/app:ro
+      - /srv/enterprise-backend/shared/source/migrations:/app/migrations:ro
+      - /srv/enterprise-backend/shared/source/scripts:/app/scripts:ro
+```
+
+首次启用前创建目录并确认容器用户可以读取：
+
+```bash
+mkdir -p /srv/enterprise-backend/shared/source/{app,migrations,scripts}
+chown -R CANTAISYS:CANTAISYS /srv/enterprise-backend/shared/source
+```
+
+首次启用挂载或修改挂载定义时，必须先逐个重建 `api`、`worker`、`beat`，让 Compose 将卷加入现有容器；每个服务 healthy 或可响应后再处理下一个，避免同时中断全部应用。挂载已经生效后，后续只覆盖源码并 `restart` 这三个服务即可。
+
+从构建机同步代码时只更新对应目录，不覆盖共享 `.env`、站点配置、ACL 或发布目录：
+
+```bash
+rsync -a --delete app/ CANTAISYS@100.96.0.2:/srv/enterprise-backend/shared/source/app/
+rsync -a --delete migrations/ CANTAISYS@100.96.0.2:/srv/enterprise-backend/shared/source/migrations/
+rsync -a --delete scripts/ CANTAISYS@100.96.0.2:/srv/enterprise-backend/shared/source/scripts/
+```
+
+在服务器上加载同一项目配置，先校验合并结果，再只重启应用进程：
+
+```bash
+cd /srv/enterprise-backend/current
+. /srv/enterprise-backend/shared/compose.sh
+source_dc() {
+  docker compose -p "$COMPOSE_PROJECT_NAME" \
+    --env-file /srv/enterprise-backend/shared/.env --env-file image.env \
+    -f docker-compose.yml -f docker-compose.release.yml -f docker-compose.site.yml \
+    -f /srv/enterprise-backend/shared/docker-compose.integration.yml \
+    -f /srv/enterprise-backend/shared/docker-compose.source.yml \
+    --profile app "$@"
+}
+source_dc config --quiet
+source_dc restart api
+source_dc restart worker
+source_dc restart beat
+source_dc ps api worker beat
+source_dc exec -T api python -c "import urllib.request as u; print(u.urlopen('http://localhost:8000/ready').read().decode())"
+source_dc exec -T worker celery -A app.tasks.celery_app inspect ping --timeout=5
+```
+
+`source_dc` 必须沿用当前发布目录、项目名、环境文件和数据卷，只额外加载源码覆盖文件。代码挂载只影响应用进程，数据库、Redis、nginx、WES 容器不会被重启。
+
+首次启用挂载时，在上面定义 `source_dc` 后逐个执行以下命令，每个服务 healthy 或可响应后再处理下一个：
+
+```bash
+source_dc up -d --no-deps --no-build --pull never --force-recreate api
+source_dc up -d --no-deps --no-build --pull never --force-recreate worker
+source_dc up -d --no-deps --no-build --pull never --force-recreate beat
+```
+
+以下情况禁止使用源码挂载快速路径：新增或修改依赖、Dockerfile、Python 运行时、环境变量、Compose 配置、nginx、前端构建产物、Alembic migration，或需要回退到可审计发布制品时。此时必须使用下一节的固定镜像发布流程。即使本次没有新增 migration，也不能跳过现有数据库迁移状态检查。
+
 先在构建机从选定干净提交生成、验收新的 amd64 固定制品，上传到新的 `releases/<新发布标识>`，不要覆盖当前目录或标签。在服务器提前加载新镜像、核对基础设施引用与 `shared` 站点文件兼容，并记录本项目及 WES 容器基线。共享 `.env`、站点覆盖文件和 `shared/redis/users.acl` 沿用；它们不随新包覆盖，不更换项目名、数据卷或数据库凭据。加载配置前确认 ACL 存在、`.env` 保留 `REDIS_PASSWORD`；保留两个仅绑定 Cloudflare WARP IP 的数据库映射、nginx 的 Cloudflare WARP/内网双地址映射和四个应用服务的带密码 Redis URL，不能退回无密码基础配置。
 
 更新前核对 API、worker、beat、migrate 的合并配置：`DATABASE_URL` 主机/端口必须为 `postgres:5432`，`REDIS_URL` 必须为 `redis:6379`，并保留数据库名、密码和 Redis DB `0`。不要将本地工具使用的 `100.96.0.2:25432` / `100.96.0.2:26379` 回填到应用配置，也不要将含密码的完整合并配置打印到普通日志。
@@ -509,7 +590,7 @@ scripts/backup_pg.sh
 
 备份失败保持应用停止，先排除故障，不继续升级。下面 `<新发布标识>` 替换后，在新目录逐条执行，任一步失败即停止后续操作：
 
-若本次更新涉及旧三表退役，先执行[旧三表退役验证](testing/integration-history-retirement.md)的完整停写清单、备份和删除准入；下列通用 `upgrade head` 不能跳过退役证据和数据库依赖检查。
+迁移使用当前发布包中的 Alembic 迁移链。
 
 ```bash
 cd '/srv/enterprise-backend/releases/<新发布标识>'
@@ -572,7 +653,7 @@ curl --noproxy '*' --fail --head http://100.96.0.2:18081/
 
 在鉴权方案落地前，网关必须限制 WMS 来源，禁止向公网无保护开放该接口。完成设计第 3 步并确认所有实例已加载实际 Transport 接收能力、所有任务创建者(API、worker、脚本)均已升级之前，不得启用真实回调；滚动升级时先暂停网关回调入口，全部实例就绪后再恢复，避免旧实例将合法业务消息永久记录为不支持。详细协议和后续启用条件见[回调接收设计](superpowers/specs/2026-10-22-transport-callback-design.md)。
 
-请求体上限为 256 KiB；独立诊断观察最多保存 48 KiB 的字节预览（原 base64 序列化预算为 64 KiB），按进程限量、尽力写入，不影响协议响应，迁移前兼容路径统一存为 IntegrationRecord，退役迁移完成后以新运行证据表为准。`CALLBACK_SNAPSHOT_RETENTION_DAYS` 默认为 7，必须为正整数，由现有 Celery beat 每日清理过期诊断正文；原受理资格不随诊断正文清理，而是按 `RELIABLE_RETENTION_DAYS`（默认 90 天）管理，必要恢复证据继续保护。`INTEGRATION_HISTORY_RETENTION_DAYS` 默认90天，仅控制普通历史摘要与索引，详见[旧三表退役验证](testing/integration-history-retirement.md)。`TRANSPORT_STUCK_ALERT_MINUTES`（默认 120，必须为正整数，按现场 SOP 调整）：beat 每 10 分钟扫描创建后超过该时长仍无确定终态的 Transport 任务，输出结构化告警日志 `transport task stuck`（含 `transport_task_id`、`cycle_id`、`reason`、`waiting_minutes`），不改任务状态；`reason` 为 `SUBMIT_NOT_DELIVERED`（提交已过期或被拒）、`RESULT_MISSING`（已提交无结果）、`RESULT_WAITING_FOR_POSITIONS`（料箱成功结果等不到位置事件）、`OUTCOME_UNKNOWN`。仍卡住的任务每次扫描都会重复告警，直到结果到达或任务创建超过 7 天（视为已搁置，不再告警）。非空统一历史拒绝自动降级，不能通过删除收据或证据绕过门禁。
+请求体上限为 256 KiB；独立诊断观察最多保存 48 KiB 的字节预览（原 base64 序列化预算为 64 KiB），按进程限量、尽力写入，不影响协议响应，迁移前兼容路径统一存为 IntegrationRecord，退役迁移完成后以新运行证据表为准。`CALLBACK_SNAPSHOT_RETENTION_DAYS` 默认为 7，必须为正整数，由现有 Celery beat 每日清理过期诊断正文；原受理资格不随诊断正文清理，而是按 `RELIABLE_RETENTION_DAYS`（默认 90 天）管理，必要恢复证据继续保护。`INTEGRATION_HISTORY_RETENTION_DAYS` 默认90天，仅控制普通历史摘要与索引。`TRANSPORT_STUCK_ALERT_MINUTES`（默认 120，必须为正整数，按现场 SOP 调整）：beat 每 10 分钟扫描创建后超过该时长仍无确定终态的 Transport 任务，输出结构化告警日志 `transport task stuck`（含 `transport_task_id`、`cycle_id`、`reason`、`waiting_minutes`），不改任务状态；`reason` 为 `SUBMIT_NOT_DELIVERED`（提交已过期或被拒）、`RESULT_MISSING`（已提交无结果）、`RESULT_WAITING_FOR_POSITIONS`（料箱成功结果等不到位置事件）、`OUTCOME_UNKNOWN`。仍卡住的任务每次扫描都会重复告警，直到结果到达或任务创建超过 7 天（视为已搁置，不再告警）。
 
 ### Schema 隔离
 
@@ -587,7 +668,7 @@ PostgreSQL 固定使用 `enterprise_backend` schema；数据库名称与 schema 
 
 既有站点操作顺序：确认数据库和白名单归属 → 停本项目 API/worker/beat（不停止共享 PostgreSQL 或其他系统）→ 记录本项目和其他系统表的 OID、行数及内容摘要 → 用新版本运行 `uv run alembic upgrade head` → 对比迁移前后对象/数据及其他系统表不变 → 用新版本启动应用 → 检查 `alembic current`、`alembic check`、`/ready`、worker 响应和业务查询。只运行一个迁移进程；保留原数据卷、数据库名及连接凭证，不重跑管理员种子。
 
-上一段是 schema 隔离的原操作顺序；若同时交付旧三表退役，迁移步骤须替换为[旧三表退役验证](testing/integration-history-retirement.md)的独立门禁与命令，不能跳过退役证据和清理步骤。
+上一段是 schema 隔离的原操作顺序。
 
 ### 数据库改名
 

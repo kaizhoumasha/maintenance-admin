@@ -99,7 +99,6 @@ def _include_name(name, kind, parent):
     # Operator-managed tables are outside Alembic.
     return kind != "table" or name not in {
         "coarse_sorting_mock_round",
-        "integration_history_retirement",
         "xray_mock_decisions",
     }
 
@@ -138,8 +137,7 @@ def _run(connection) -> None:
             context.run_migrations()
         command = getattr(context.config.cmd_opts, "cmd", None)
         if command and command[0].__name__ == "upgrade":
-            options = context.get_x_argument(as_dictionary=True)
-            use_runtime = options.get("fence_legacy_writes") == "true"
+            use_runtime = True
             from app.integrations.runtime_authority import (
                 PREVIOUS_QUERY_REVISION,
                 QUERY_REVISION,

@@ -163,7 +163,6 @@ class TaskFlow:
             or view.device_code != work.device_code
             or view.status != "SUCCEEDED"
             or view.hold_reason
-            or view.needs_reconciliation
             or view.result is None
         ):
             return None

@@ -30,11 +30,8 @@ async def test_applied_pick_reconciliation_remains_readable_for_material_flow():
     assert await outbound._arm_result(
         None, key="pick-key", code="pick", device_code="ARM03", phase="pick"
     )
-    assert (
-        await outbound._arm_result(
-            None, key="pick-key", code="pick", device_code="ARM03", phase="put"
-        )
-        is None
+    assert await outbound._arm_result(
+        None, key="pick-key", code="pick", device_code="ARM03", phase="put"
     )
 
 

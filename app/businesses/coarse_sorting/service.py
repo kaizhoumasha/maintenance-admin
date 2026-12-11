@@ -305,7 +305,7 @@ class CoarseSortingService:
                         move_result=observed,
                     )
                 return await save("MOVE_RECONCILIATION_REQUIRED", move_result=observed)
-            if observed["needs_reconciliation"] or observed["status"] in {
+            if observed["status"] in {
                 "RECONCILING",
                 "REJECTED",
                 "EXPIRED",
@@ -505,7 +505,6 @@ class CoarseSortingService:
             and command.get("task_type") == "MOVE_FORWARD"
             and command.get("device_code") == row["conveyor_device_code"]
             and command.get("status") == "SUCCEEDED"
-            and command.get("needs_reconciliation") is False
             and result.get("command_code") == row["command_code"]
             and result.get("device_code") == row["conveyor_device_code"]
             and result.get("result") == "SUCCESS"
@@ -891,7 +890,6 @@ class CoarseSortingService:
         if (
             command.status != "SUCCEEDED"
             or command.delivery_status != "DONE"
-            or command.needs_reconciliation
             or result.get("result") != "SUCCESS"
         ):
             return await save("NG_RECONCILIATION_REQUIRED")
@@ -1299,8 +1297,7 @@ class CoarseSortingService:
             if result is None:
                 reason = (
                     "AWAITING_PUT_RESULT"
-                    if not command.needs_reconciliation
-                    and command.status in {"QUEUED", "DISPATCHING", "WAITING_RESULT"}
+                    if command.status in {"QUEUED", "DISPATCHING", "WAITING_RESULT"}
                     else "PUT_RECONCILIATION_REQUIRED"
                 )
                 return await save(reason)
@@ -1515,9 +1512,8 @@ class CoarseSortingService:
                     raise
 
     def _put_outcome_matches(self, put, command):
-        return not command.needs_reconciliation and (
-            (command.status == "SUCCEEDED" and self._put_completed(put, command.result))
-            or (command.status == "FAILED" and self._put_failed(put, command.result))
+        return (command.status == "SUCCEEDED" and self._put_completed(put, command.result)) or (
+            command.status == "FAILED" and self._put_failed(put, command.result)
         )
 
     async def _original_put_result(self, session, put, job):
@@ -1546,7 +1542,14 @@ class CoarseSortingService:
 
     async def _original_put_settled(self, session, put, job, allocation):
         result = await self._original_put_result(session, put, job)
-        return result is not None and (
+        if result is None:
+            return False
+        command = await self.capabilities.ecs.get_command(
+            session, owner=OWNER, command_code=put["command_code"]
+        )
+        if command is not None and command.needs_reconciliation:
+            return False
+        return (
             result["result"] == "SUCCESS"
             or self._put_report(job, put, allocation, result) is not None
         )

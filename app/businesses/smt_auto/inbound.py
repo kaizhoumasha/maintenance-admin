@@ -262,7 +262,6 @@ class Inbound:
             or view.device_code != command.get("device_code")
             or view.task_type != "PICK_AND_PUT"
             or view.hold_reason
-            or view.needs_reconciliation
             or view.result is None
         ):
             return None
@@ -652,7 +651,7 @@ class Inbound:
             not isinstance(data, dict)
             or data.get("result") != "ACCEPT"
             or (not round_.unresolved and plate.final_decision_round_id != round_.id)
-            or set(data) - {"result", "target", "source_rack_exhausted"}
+            or set(data) - {"result", "target", "source_rack_exhausted", "detailMessage"}
             or ("source_rack_exhausted" in data and data["source_rack_exhausted"] is not True)
         ):
             return plate
@@ -767,7 +766,6 @@ class Inbound:
             or view.task_type != "PICK_AND_PUT"
             or view.status != "FAILED"
             or view.hold_reason
-            or view.needs_reconciliation
             or view.result is None
         ):
             return None

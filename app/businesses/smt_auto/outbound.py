@@ -82,7 +82,6 @@ class Outbound:
             or view.device_code != device_code
             or view.task_type != "PICK_AND_PUT"
             or view.hold_reason
-            or (view.needs_reconciliation and (phase != "pick" or empty))
             or view.result is None
         ):
             return None
@@ -645,7 +644,6 @@ class Outbound:
             and view.delivery_status == "DONE"
             and view.status == "WAITING_RESULT"
             and not view.hold_reason
-            and not view.needs_reconciliation
         )
 
     async def _platform_handoff(self, session, work_line_id, plate, rack_arm_code, normal):
