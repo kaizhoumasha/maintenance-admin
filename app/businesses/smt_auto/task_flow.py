@@ -809,8 +809,10 @@ class TaskFlow:
                 .order_by(AutoTaskRequest.id)
             )
         )
-        if task.status == "CANCELLED" and not task.pending and not any(
-            request.unresolved for request in confirmations
+        if (
+            task.status == "CANCELLED"
+            and not task.pending
+            and not any(request.unresolved for request in confirmations)
         ):
             completion = confirmations[-1] if confirmations else None
             if (

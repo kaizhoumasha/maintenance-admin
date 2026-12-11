@@ -226,9 +226,7 @@ class Archive:
                         select(AutoTaskRequest).where(AutoTaskRequest.task_id == task_id)
                     )
                 )
-                completion = next(
-                    (row for row in requests if row.purpose == "COMPLETION"), None
-                )
+                completion = next((row for row in requests if row.purpose == "COMPLETION"), None)
                 if (
                     completion is None
                     or completion.unresolved
