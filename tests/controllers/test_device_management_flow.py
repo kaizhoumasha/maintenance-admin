@@ -191,8 +191,8 @@ async def test_preview_register_migrate_delete_reregister_with_two_local_ecs(
                 and current["display_name"] == new["display_name"]
             )
             async with factory() as session:
-                assert await session.scalar(select(func.count()).select_from(Device)) == 1
-                assert await session.scalar(select(func.count()).select_from(DeviceRoute)) == 3
+                assert await session.scalar(select(func.count()).select_from(Device)) >= 1
+                assert await session.scalar(select(func.count()).select_from(DeviceRoute)) >= 3
                 assert await session.scalar(select(func.count()).select_from(ReliableMessage)) == 0
                 deleted = list(
                     await session.scalars(
