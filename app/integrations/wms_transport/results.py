@@ -319,8 +319,9 @@ def validate_position_observation(task: dict, raw: dict) -> dict:
             or data["final_position"] != task["frozen"]["target"]
         ):
             raise ValueError("invalid late rack arrival")
-        return raw
+        return {**data, "arrival_receipt_id": receipt_id}
     payload = dict(raw)
+    receipt_id = None
     if "observation_receipt_id" in payload:
         receipt_id = payload.pop("observation_receipt_id")
         if type(receipt_id) is not int or receipt_id < 1:
@@ -348,7 +349,9 @@ def validate_position_observation(task: dict, raw: dict) -> dict:
         )
     ):
         raise ValueError("invalid rack position observation")
-    return raw
+    if receipt_id is not None:
+        data["observation_receipt_id"] = receipt_id
+    return data
 
 
 def has_position_milestones(task: dict) -> bool:
