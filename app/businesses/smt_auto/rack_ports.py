@@ -371,6 +371,7 @@ class AutoRackPorts:
                 )
                 else progress.release_requested or progress.state != "ACTIVE"
             )
+            cancelled_and_clear = task.status == "CANCELLED" and not physical and not blocked_inputs
             if valid and not blocked_inputs and not physical and not unsafe_progress:
                 handoff = "CLEAR"
             elif physical:
@@ -381,7 +382,7 @@ class AutoRackPorts:
                     for r in members
                     if r.withdrawn_by_input_id is None and r.withdrawn_at_ms is None
                 ]
-                if active:
+                if active and not cancelled_and_clear:
                     demand = "CONTINUE"
                     if origin.source_kind == "AUTO_INBOUND_SOURCE" and self.inbound is not None:
                         if all(
@@ -396,7 +397,7 @@ class AutoRackPorts:
                             ]
                         ):
                             demand = "NONE"
-                elif (
+                elif cancelled_and_clear or (
                     not physical
                     and not blocked_inputs
                     and all(self._withdrawn(r, rows[AutoTaskInput]) for r in members)

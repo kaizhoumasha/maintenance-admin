@@ -160,6 +160,16 @@ class SmtAutoService(AutoTaskService):
                         AutoTaskRequest.unresolved,
                     )
                     .exists(),
+                    (AutoTask.status == "CANCELLED")
+                    & AutoTask.closed_at_ms.is_(None)
+                    & select(AutoTaskRequest.id)
+                    .where(
+                        AutoTaskRequest.task_id == AutoTask.task_id,
+                        AutoTaskRequest.purpose == "COMPLETION",
+                        AutoTaskRequest.unresolved.is_(False),
+                        AutoTaskRequest.completion_result["result"].as_string() == "COMPLETED",
+                    )
+                    .exists(),
                 )
             ),
             "BIN": select(AutoBinWork.id).where(AutoBinWork.pending),

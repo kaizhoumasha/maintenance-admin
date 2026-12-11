@@ -318,6 +318,17 @@ async def test_cancelled_other_task_work_does_not_block_current_handoff(rack_hos
     assert (demand.state, handoff.state) == ("CONTINUE", "CLEAR")
 
 
+async def test_cancelled_task_releases_clear_inbound_source(rack_host):
+    db, ports, dispatch, binding, auth, original, member = rack_host
+    job = await ports.register(db, original, authorization=auth, original_binding=binding)
+    task = await db.get(AutoTask, "task")
+    task.status = "CANCELLED"
+
+    demand, handoff = await ports.facts(db, job_id=job)
+
+    assert (demand.state, handoff.state) == ("NONE", "CLEAR")
+
+
 @pytest.mark.parametrize(
     "source_branch,old_obligation",
     [
