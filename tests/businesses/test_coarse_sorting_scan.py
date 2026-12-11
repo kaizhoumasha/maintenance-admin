@@ -146,7 +146,10 @@ async def test_business_configuration_rejection_is_diagnostic_only(coarse_scan, 
         from app.models import CallbackReceipt
 
         receipt = await session.scalar(
-            select(CallbackReceipt).where(CallbackReceipt.active.is_(True))
+            select(CallbackReceipt).where(
+                CallbackReceipt.active.is_(True),
+                CallbackReceipt.operation_id == response.json()["digest"],
+            )
         )
         assert receipt.diagnostic == [{"reason_code": reason}]
 
