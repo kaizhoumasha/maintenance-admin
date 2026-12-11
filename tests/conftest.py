@@ -5,7 +5,6 @@ import time
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 
-from sqlalchemy import update
 from sqlalchemy.engine import make_url
 
 os.environ.setdefault("DATABASE_URL", "sqlite+aiosqlite://")
@@ -48,9 +47,7 @@ from app.models import (  # noqa: E402
     DeviceRoute,
     Menu,
     Permission,
-    ReliableMessage,
     Role,
-    TransportTask,
     User,
     WorkLine,
     role_permission,
@@ -218,8 +215,6 @@ async def callback_db(request, tmp_path, monkeypatch, sqlite_tables):
         if request.param == "postgres":
             await engine.dispose()
             await migration_database_ddl(base_url, make_url(database_url).database, create=False)
-            return
-        await engine.dispose()
 
 
 @pytest.fixture
