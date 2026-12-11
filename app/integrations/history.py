@@ -158,6 +158,14 @@ async def link_receipt(
 
 
 async def record_consumption(session, *, owner_domain, action_id, source, consumed_at):
+    await _save_retention_hold(
+        session,
+        source.kind,
+        str(source.identity),
+        "BUSINESS_ACTION",
+        owner_domain,
+        str(action_id),
+    )
     return None
 
 
