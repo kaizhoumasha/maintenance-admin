@@ -18,7 +18,7 @@ from app.core.identifiers import validate_uuid7
 from app.integrations.wms_request.adapter import mock_signature
 from app.models import WorkLine
 
-from .contracts import CountOk, LabelVariables, PositiveNumber, RackAccept, Strict
+from .contracts import CountOk, LabelVariables, PositiveNumber, RackAccept, Strict, Text
 from .definition import DEFINITION
 from .mock_storage import MockDecision
 from .racks import RackPoint
@@ -63,6 +63,7 @@ def _qr_code(old_barcode: str, qty: int) -> tuple[str, str]:
 
 class RandomMockSettings(Strict):
     reel_thickness: PositiveNumber
+    rack_barcode_prefix: Text | None = None
 
 
 class XrayWmsMock:
@@ -70,11 +71,17 @@ class XrayWmsMock:
         self.targets = {}
         self.random_settings = {}
         self.fixed_lines = set()
+        self.prefix_racks = {}
         for line, raw_targets in targets.items():
             if set(raw_targets) == {"random"}:
                 self.random_settings[line] = RandomMockSettings.model_validate(
                     raw_targets["random"]
                 )
+                if self.random_settings[line].rack_barcode_prefix:
+                    point = RackPoint.model_validate(rack_settings.get(line))
+                    if not point.fixed_test_rack:
+                        raise ValueError(f"{line}: barcode prefix requires a fixed test rack")
+                    self.prefix_racks[line] = point
                 continue
             if (
                 line not in rack_settings
@@ -149,9 +156,21 @@ class XrayWmsMock:
     async def _answer_random(self, session, payload, operation_id, raw, timestamp):
         digest = sha256(raw).hexdigest()
         async with session.begin():
+            if (
+                isinstance(payload, outlet.PutTargetDecide)
+                and payload.workline_code in self.prefix_racks
+            ):
+                # Serialize slot allocation across Mock API processes.
+                line = await session.scalar(
+                    select(WorkLine)
+                    .where(WorkLine.line_code == payload.workline_code)
+                    .with_for_update()
+                )
+            else:
+                line = None
             original = await session.get(MockDecision, operation_id)
             if original is None:
-                data = await self._decide_random(session, payload, operation_id)
+                data = await self._decide_random(session, payload, operation_id, line)
                 label = data.get("label_variables")
                 insert = (
                     pg_insert if session.get_bind().dialect.name == "postgresql" else sqlite_insert
@@ -177,21 +196,28 @@ class XrayWmsMock:
                 return (*CONFLICT, timestamp)
             return 200, "DECIDED", original.data, original.timestamp
 
-    async def _decide_random(self, session, payload, operation_id):
+    async def _decide_random(self, session, payload, operation_id, line):
+        settings = self.random_settings[payload.workline_code]
         if isinstance(payload, pkg.PkgDecide):
-            if randbelow(20) == 0:
+            if (
+                not payload.barcode.startswith(settings.rack_barcode_prefix)
+                if settings.rack_barcode_prefix
+                else randbelow(20) == 0
+            ):
                 return {"result": "BYPASS_COUNT"}
             return {
                 "result": "COUNT_REQUIRED",
-                "reel_thickness": self.random_settings[payload.workline_code].reel_thickness,
+                "reel_thickness": settings.reel_thickness,
             }
         if isinstance(payload, count.CountDecide):
             return self._count_reply(payload, operation_id)
         if isinstance(payload, outlet.PutTargetDecide) and payload.mode == "BYPASS":
             return TRANSIT
         if isinstance(payload, outlet.PutTargetDecide):
-            decisions = await session.scalars(
-                select(MockDecision).where(MockDecision.workline_code == payload.workline_code)
+            decisions = list(
+                await session.scalars(
+                    select(MockDecision).where(MockDecision.workline_code == payload.workline_code)
+                )
             )
             original_barcode = next(
                 (
@@ -203,7 +229,45 @@ class XrayWmsMock:
             )
             if original_barcode is None:
                 raise ValueError("outlet barcode was not issued for this workline")
-            return TRANSIT
+            point = self.prefix_racks.get(payload.workline_code)
+            if point is None or not original_barcode.startswith(settings.rack_barcode_prefix):
+                return TRANSIT
+            if (
+                line is None
+                or not line.is_enabled
+                or line.business_code != DEFINITION.code
+                or line.position_bindings.get("RETURN_RACK") != point.location_code
+            ):
+                return WAIT
+            face, slots = next(iter(point.slots.items()))
+            occupied = {
+                locator["slot_id"]
+                for item in decisions
+                if (locator := item.data.get("target_locator"))
+                and locator.get("rack_id") == point.fixed_test_rack
+                and locator.get("rack_face") == face
+            }
+            for slot_id, slot in sorted(
+                slots.items(), key=lambda item: (item[1].rack_layer, item[1].rack_column)
+            ):
+                if slot_id in occupied:
+                    continue
+                return RackAccept.model_validate(
+                    {
+                        "result": "ACCEPT",
+                        "target_locator": {
+                            "type": "RACK_SLOT",
+                            "location_code": point.location_code,
+                            "rack_id": point.fixed_test_rack,
+                            "rack_face": face,
+                            "slot_id": slot_id,
+                            **slot.model_dump(),
+                        },
+                        "reel_diameter": 7,
+                        "reel_thickness": settings.reel_thickness,
+                    }
+                ).model_dump(mode="json")
+            return WAIT
         candidates = await session.scalars(
             select(MockDecision)
             .where(

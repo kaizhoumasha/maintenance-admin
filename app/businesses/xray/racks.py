@@ -205,11 +205,22 @@ class XrayRacks:
         code = point.config.location_code
         fixed = point.config.fixed_test_rack
         if fixed:
+            targets = self.mock_targets[reel.workline_code]
+            prefix_settings = targets.get("random", {})
+            prefix = prefix_settings.get("rack_barcode_prefix")
+            authorized = (
+                barcode is not None
+                and barcode.startswith(prefix)
+                and plan.get("reel_diameter") == 7
+                and plan.get("reel_thickness") == prefix_settings["reel_thickness"]
+                if prefix
+                else plan == targets.get(barcode)
+            )
             if (
                 plan["result"] != "ACCEPT"
                 or location["rack_id"] != fixed
                 or plan.get("target_preparation") is not None
-                or plan != self.mock_targets[reel.workline_code].get(barcode)
+                or not authorized
             ):
                 return "FIXED_TEST_RACK_TARGET_MISMATCH", None
             if await self.dispatch.has_conflicting_responsibility(

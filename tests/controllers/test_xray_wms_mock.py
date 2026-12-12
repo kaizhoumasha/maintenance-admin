@@ -12,6 +12,7 @@ from app.controllers.dev_mock_wms import router
 from app.core.database import get_session
 from app.core.identifiers import uuid7
 from app.integrations.wms_request.adapter import MOCK_SIGNATURE_HEADER, mock_signature
+from app.models import WorkLine
 
 BARCODES = (
     "PTEST-PART-01,Q3000,MTEST-MPN-01,D260101,LTEST-LOT-01,STEST-SERIAL-01",
@@ -369,12 +370,26 @@ async def random_mock_peers(callback_db):
         async with callback_db() as session:
             yield session
 
-    def make_peer(thickness=8.1):
+    def make_peer(thickness=8.1, *, prefix=None):
         app = FastAPI()
         targets = {
             line: {"random": {"reel_thickness": thickness}} for line in ("XRAY", "XRAY-OTHER")
         }
-        app.state.xray_wms_mock = XrayWmsMock(targets, {})
+        racks = {}
+        if prefix:
+            targets["XRAY"]["random"]["rack_barcode_prefix"] = prefix
+            racks["XRAY"] = {
+                "location_code": "POINT",
+                "location_id": "POINT",
+                "fixed_test_rack": "610027",
+                "slots": {
+                    "A": {
+                        f"A-{column:02}": {"rack_layer": 1, "rack_column": column}
+                        for column in range(1, 11)
+                    }
+                },
+            }
+        app.state.xray_wms_mock = XrayWmsMock(targets, racks)
         app.dependency_overrides[get_session] = session_override
         app.include_router(router, prefix="/api/v1")
         return app
@@ -400,6 +415,45 @@ async def random_mock_peers(callback_db):
     finally:
         async with engine.begin() as connection:
             await connection.run_sync(MockBase.metadata.drop_all)
+
+
+async def test_prefix_mock_reserves_each_slot_once_and_waits_when_full(
+    random_mock_peers, callback_db
+):
+    make_peer, decide = random_mock_peers
+    async with callback_db.begin() as session:
+        session.add(
+            WorkLine(
+                line_code="XRAY",
+                line_name="XRAY",
+                business_code="xray",
+                position_bindings={"RETURN_RACK": "POINT"},
+            )
+        )
+    prefix = "P100-0277-000HF"
+    app = make_peer(10.0, prefix=prefix)
+    other = await decide(app, "pkg", "OTHER", scanned_at=1)
+    assert other.json()["data"]["result"] == "BYPASS_COUNT"
+    for column in range(1, 12):
+        barcode = f"{prefix},Q854,MPN,D2623,LLOT,SSERIAL^{column - 1}"
+        decision = await decide(app, "pkg", barcode, scanned_at=1)
+        assert decision.json()["data"] == {"result": "COUNT_REQUIRED", "reel_thickness": 10.0}
+        counted = await decide(
+            app, "count", barcode, actual_qty=854, template_id="XX123456789", observed_at=1
+        )
+        qr = counted.json()["data"]["label_variables"]["QrCode"]
+        args = dict(operation_id=str(uuid7()), mode="COUNTED", observed_at=1, new_barcode=qr)
+        response = await decide(app, "put_target", qr, **args)
+        data = response.json()["data"]
+        if column == 11:
+            assert data["result"] == "WAIT"
+        else:
+            assert data["target_locator"]["rack_id"] == "610027"
+            assert data["target_locator"]["rack_column"] == column
+            assert data["reel_diameter"] == 7
+        app = make_peer(10.0, prefix=prefix)
+        replay = await decide(app, "put_target", qr, **args)
+        assert replay.json() == response.json()
 
 
 async def test_random_same_intake_replays_across_workers_and_restart(
