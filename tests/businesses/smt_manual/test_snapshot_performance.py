@@ -1,7 +1,5 @@
-import json
 from datetime import UTC, datetime
 from hashlib import sha256
-from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -38,53 +36,6 @@ class _Session:
     async def scalars(self, statement):
         self.calls.append(("scalars", str(statement)))
         return _ScalarResult()
-
-
-class _HistorySession:
-    def __init__(self, fixture):
-        self.fixture = fixture
-        self.calls = 0
-
-    async def scalars(self, statement):
-        self.calls += 1
-        if self.calls == 1:
-            return _ScalarResult([SimpleNamespace(id=7, device_code="SCAN-1")])
-        if self.calls == 2:
-
-            def created(value):
-                return datetime.fromtimestamp(value / 1000, UTC)
-
-            return _ScalarResult(
-                [
-                    SimpleNamespace(
-                        device_code=self.fixture["command"]["device_code"],
-                        interaction_kind=self.fixture["command"]["interaction_kind"],
-                        command_code=self.fixture["command"]["command_code"],
-                        started_at=created(self.fixture["command"]["created_at_ms"]),
-                        response_observed_at=None,
-                        request_payload=self.fixture["command"]["input"],
-                        response_payload=None,
-                    ),
-                    SimpleNamespace(
-                        device_code=self.fixture["event"]["device_code"],
-                        interaction_kind=self.fixture["event"]["interaction_kind"],
-                        command_code=None,
-                        started_at=created(self.fixture["event"]["created_at_ms"]),
-                        response_observed_at=None,
-                        request_payload=self.fixture["event"]["event"],
-                        response_payload={"code": 200, "message": "ACK"},
-                    ),
-                    SimpleNamespace(
-                        device_code=self.fixture["result"]["device_code"],
-                        interaction_kind=self.fixture["result"]["interaction_kind"],
-                        command_code=self.fixture["result"]["command_code"],
-                        started_at=created(self.fixture["result"]["created_at_ms"]),
-                        response_observed_at=created(4000),
-                        request_payload=self.fixture["result"]["response"],
-                        response_payload={"code": 200, "message": "ACK"},
-                    ),
-                ]
-            )
 
 
 class _TaskSession:
@@ -157,76 +108,202 @@ async def test_partial_positions_refresh_does_not_read_task_or_history():
 
 
 @pytest.mark.asyncio
-async def test_scan_history_fixture_keeps_command_event_result_order():
-    fixture = json.loads((Path(__file__).parent / "fixtures" / "snapshot_history.json").read_text())
-    session = _HistorySession(fixture)
-    line = SimpleNamespace(device_bindings={"SCAN1": "SCAN-1"}, position_bindings={})
+async def test_scan_history_groups_commands_by_original_event(db):
+    import json
 
-    scans, _ = await _scans(session, line, 3)
+    from app.models import EcsCommand, EcsHttpExchange, EcsResultEvidence
+    from app.models.http_exchange import ReliableDeliveryAttempt
 
-    assert [item["kind"] for item in scans[0]["interactions"]] == ["RESULT", "EVENT"]
-    result = scans[0]["interactions"][0]
-    assert result["body"] == fixture["command"]["input"]
-    assert result["wes_request"] == fixture["command"]["input"]
-    assert result["ecs_result"] == fixture["result"]["response"]
-    assert result["ecs_ack"] is None
-    assert scans[0]["interactions"][1]["body"] == fixture["event"]["event"]
+    def at(seconds):
+        return datetime.fromtimestamp(seconds, UTC)
 
+    def exchange(kind, seconds, body, **extra):
+        wire = json.dumps(body).encode()
+        defaults = {
+            "initiator": "PEER",
+            "response_wire_state": "UNAVAILABLE",
+            "attempt_state": "RESPONSE_PREPARED",
+        }
+        row = EcsHttpExchange(
+            id=uuid4(),
+            device_code="SCAN-1",
+            interaction_kind=kind,
+            traffic_source="PEER",
+            started_at=at(seconds),
+            finished_at=at(seconds),
+            http_method="POST",
+            endpoint_path="/callback",
+            request_wire=wire,
+            request_wire_state="FULL",
+            request_wire_sha256=sha256(wire).hexdigest(),
+            request_wire_bytes=len(wire),
+            **(defaults | extra),
+        )
+        db.add(row)
+        return row.id
 
-@pytest.mark.asyncio
-async def test_scan_history_reads_active_ecs_http_projection():
-    class Session:
-        def __init__(self):
-            self.calls = 0
-
-        async def scalars(self, statement):
-            self.calls += 1
-            if self.calls == 1:
-                return _ScalarResult([SimpleNamespace(id=7, device_code="SCAN-1")])
-            return _ScalarResult(
-                [
-                    SimpleNamespace(
-                        device_code="SCAN-1",
-                        interaction_kind="COMMAND",
-                        command_code="CMD-1",
-                        started_at=datetime.fromtimestamp(1, UTC),
-                        response_observed_at=None,
-                        request_payload={"device_code": "SCAN-1"},
-                        response_payload={"code": 200, "message": "ACK"},
-                    ),
-                    SimpleNamespace(
-                        device_code="SCAN-1",
-                        interaction_kind="EVENT",
-                        command_code=None,
-                        started_at=datetime.fromtimestamp(2, UTC),
-                        response_observed_at=None,
-                        request_payload={"event_type": "SCAN_COMPLETED"},
-                        response_payload={"code": 200, "message": "ACK"},
-                    ),
-                    SimpleNamespace(
-                        device_code="SCAN-1",
-                        interaction_kind="RESULT",
-                        command_code="CMD-1",
-                        started_at=datetime.fromtimestamp(3, UTC),
-                        response_observed_at=datetime.fromtimestamp(4, UTC),
-                        request_payload={"result": "SUCCESS"},
-                        response_payload={"code": 200, "message": "ACK"},
-                    ),
-                ]
+    event_id = exchange(
+        "EVENT",
+        2,
+        {"data": {"bin_code": "BIN-1"}},
+        receipt_id=7,
+        event_type="SCAN_COMPLETED",
+        handling_outcome="ACCEPTED",
+    )
+    exchange(
+        "EVENT",
+        3,
+        {"data": {"bin_code": "BIN-1"}},
+        receipt_id=8,
+        event_type="SCAN_COMPLETED",
+        handling_outcome="ACCEPTED",
+    )
+    exchange(
+        "EVENT",
+        6,
+        {"data": {"bin_code": "BIN-1"}},
+        receipt_id=7,
+        replayed_from_id=event_id,
+        event_type="SCAN_COMPLETED",
+        handling_outcome="REPLAYED",
+    )
+    report_id = exchange(
+        "RESULT",
+        4,
+        {"result": "SUCCESS", "data": {"actual_qty": 1}},
+        receipt_id=9,
+        command_code="CMD-1",
+        handling_outcome="ACCEPTED",
+    )
+    exchange(
+        "RESULT",
+        5,
+        {"result": "FAILED"},
+        receipt_id=10,
+        command_code="CMD-1",
+        handling_outcome="REJECTED",
+    )
+    command_id, ack_id = uuid4(), uuid4()
+    ack_wire = b'{"code":200,"message":"ACK"}'
+    exchange("COMMAND", 1, {"params": {"bin_code": "BIN-1"}}, command_code="CMD-1", initiator="WES")
+    send_id = exchange(
+        "COMMAND",
+        3,
+        {"params": {"bin_code": "BIN-1"}},
+        command_code="CMD-1",
+        initiator="WES",
+        response_wire=ack_wire,
+        response_wire_state="FULL",
+        response_wire_sha256=sha256(ack_wire).hexdigest(),
+        response_wire_bytes=len(ack_wire),
+    )
+    db.add(
+        ReliableDeliveryAttempt(
+            message_id=1,
+            lease_id="lease",
+            id=send_id,
+            protocol="ecs-command",
+            exchange_id=command_id,
+            request_record_id=uuid4(),
+            response_record_id=ack_id,
+            operation="ecs.command",
+            operation_id="CMD-1",
+            peer_endpoint="http://ecs",
+            traffic_source="PEER",
+            http_method="POST",
+            endpoint_path="/command",
+            started_at=at(3),
+            response_observed_at=at(4),
+        )
+    )
+    exchange(
+        "COMMAND",
+        3,
+        {"params": {"bin_code": "BIN-1"}},
+        command_code="CMD-2",
+        initiator="WES",
+        attempt_state="NOT_SENT",
+    )
+    for code, event, parent, digest in (
+        ("CMD-1", 7, None, "result-1"),
+        ("CMD-2", 7, "CMD-1", None),
+        ("LEGACY", None, None, None),
+    ):
+        wire = b'{"params":{"bin_code":"BIN-1"}}'
+        db.add(
+            EcsCommand(
+                id=command_id if code == "CMD-1" else uuid4(),
+                command_code=code,
+                owner_domain="smt_manual",
+                call_key=code,
+                call_key_digest=code,
+                input_raw=wire,
+                request_wire=wire,
+                request_sha256=sha256(wire).hexdigest(),
+                device_code="SCAN-1",
+                task_type="MOVE_FORWARD",
+                route={},
+                target="ecs",
+                delivery_snapshot={},
+                expires_at=at(60),
+                created_at=at(3),
+                status="PENDING",
+                delivery_status="PENDING",
+                blocked=False,
+                needs_reconciliation=False,
+                source_event_receipt_id=event,
+                trigger_command_code=parent,
+                trigger_result_id="result-1" if parent else None,
+                dispatch_started_at=at(3) if code == "CMD-2" else None,
+                applied_result_id=digest,
+                ack_record_id=ack_id if code == "CMD-1" else None,
+                ack_wire=ack_wire if code == "CMD-1" else None,
             )
+        )
+    db.add(
+        EcsResultEvidence(
+            command_code="CMD-1",
+            semantic_digest="result-1",
+            effective_payload={"result": "SUCCESS", "data": {"actual_qty": 1}},
+            applied=True,
+            http_status=200,
+            response_wire=b"{}",
+            response_sha256=sha256(b"{}").hexdigest(),
+            occurred_at=at(4),
+            receipt_id=9,
+        )
+    )
+    await db.flush()
+    line = SimpleNamespace(device_bindings={"SCAN1": "SCAN-1"})
 
-    session = Session()
-    line = SimpleNamespace(device_bindings={"SCAN1": "SCAN-1"}, position_bindings={})
+    scans, _ = await _scans(db, line, 3)
 
-    scans, _ = await _scans(session, line, 3)
-
-    assert [item["kind"] for item in scans[0]["interactions"]] == ["RESULT", "EVENT"]
-    result = scans[0]["interactions"][0]
-    assert result["body"] == {"device_code": "SCAN-1"}
-    assert result["wes_request"] == {"device_code": "SCAN-1"}
-    assert result["ecs_ack"] == {"code": 200, "message": "ACK"}
-    assert result["ecs_result"] == {"result": "SUCCESS"}
-    assert scans[0]["interactions"][1]["body"] == {"event_type": "SCAN_COMPLETED"}
+    unlinked, linked = scans[0]["events"]
+    assert unlinked["commands"] == []
+    assert linked["event"]["exchange_id"] == event_id
+    assert linked["event"]["data"] == {"bin_code": "BIN-1"}
+    first, followup = linked["commands"]
+    assert first["command_code"] == "CMD-1"
+    assert first["submit"]["request"] == {
+        "sent_at_ms": 3000,
+        "exchange_id": send_id,
+        "params": {"bin_code": "BIN-1"},
+    }
+    assert first["submit"]["ack"] == {
+        "received_at_ms": 4000,
+        "exchange_id": send_id,
+        "payload": {"code": 200, "message": "ACK"},
+    }
+    assert first["callback"]["exchange_id"] == report_id
+    assert first["callback"]["result"] == "SUCCESS"
+    assert followup["trigger_command_code"] == "CMD-1"
+    assert followup["submit"]["request"] == {
+        "sent_at_ms": None,
+        "exchange_id": None,
+        "params": {"bin_code": "BIN-1"},
+    }
+    assert followup["submit"]["ack"] is None
+    assert followup["callback"] is None
 
 
 # Value: protects=stable empty rack buckets;

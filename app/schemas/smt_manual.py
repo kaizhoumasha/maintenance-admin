@@ -32,11 +32,57 @@ class SmtManualPosition(BaseModel):
     in_transit: int = 0
 
 
+class SmtManualScanEvent(BaseModel):
+    receipt_id: str | None
+    event_type: str
+    received_at_ms: int | None
+    exchange_id: UUID | None
+    data: dict | None
+
+
+class SmtManualScanRequest(BaseModel):
+    sent_at_ms: int | None
+    exchange_id: UUID | None
+    params: dict | None
+
+
+class SmtManualScanAck(BaseModel):
+    received_at_ms: int | None
+    exchange_id: UUID | None
+    payload: dict | None
+
+
+class SmtManualScanCallback(BaseModel):
+    received_at_ms: int | None
+    exchange_id: UUID | None
+    result: str | None
+    data: dict | None
+
+
+class SmtManualScanSubmit(BaseModel):
+    request: SmtManualScanRequest
+    ack: SmtManualScanAck | None
+
+
+class SmtManualScanCommand(BaseModel):
+    command_code: str
+    device_code: str
+    task_type: str
+    trigger_command_code: str | None
+    submit: SmtManualScanSubmit
+    callback: SmtManualScanCallback | None
+
+
+class SmtManualScanTrace(BaseModel):
+    event: SmtManualScanEvent
+    commands: list[SmtManualScanCommand]
+
+
 class SmtManualScan(BaseModel):
     code: str
     device_id: int | None
     device_code: str | None
-    interactions: list[dict] = Field(default_factory=list)
+    events: list[SmtManualScanTrace] = Field(default_factory=list)
 
 
 class SmtManualRackInteraction(BaseModel):

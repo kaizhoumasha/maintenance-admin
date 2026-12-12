@@ -1,7 +1,9 @@
 import json
 from datetime import UTC, datetime
+from hashlib import sha256
 
 from sqlalchemy import case, exists, func, select
+from sqlalchemy.orm import aliased
 
 from app.businesses._components.bin_roller.models import BinReturn
 from app.businesses._components.rack_dispatch.models import RackAction, RackJob
@@ -11,12 +13,15 @@ from app.core.clock import unix_ms
 from app.core.errors import AppError, ErrorCode
 from app.models import (
     Device,
+    EcsCommand,
     EcsHttpExchange,
+    EcsResultEvidence,
     TransportHttpExchange,
     TransportTask,
     WmsHttpExchange,
     WorkLine,
 )
+from app.models.http_exchange import ReliableDeliveryAttempt
 from app.models.workline_position import WorkLinePosition
 from app.schemas.smt_manual import SmtManualPosition, SmtManualRackAction, SmtManualRackRow
 
@@ -477,90 +482,183 @@ def _exchange_body(exchange, side: str):
     return _json_body(getattr(exchange, f"{side}_wire", None))
 
 
-async def _scans(session, line, workline_id: int):
-    devices = list(
-        (await session.scalars(select(Device).where(Device.work_line_id == workline_id))).all()
+def _scan_ms(value):
+    if value is None:
+        return None
+    return unix_ms(value if value.tzinfo is not None else value.replace(tzinfo=UTC))
+
+
+def _scan_body_data(exchange):
+    if exchange is None:
+        return None
+    if isinstance(exchange.request_payload, dict):
+        return exchange.request_payload
+    data = (_json_body(exchange.request_wire) or {}).get("data")
+    return data if isinstance(data, dict) else None
+
+
+def _scan_wire_ref(exchange, side):
+    if exchange is not None and getattr(exchange, f"{side}_wire_state") == "FULL":
+        return exchange.id
+    return None
+
+
+async def _scan_commands(session, receipt_ids):
+    grouped = {receipt_id: [] for receipt_id in receipt_ids}
+    if not grouped:
+        return grouped
+
+    command = EcsCommand
+    evidence = EcsResultEvidence
+    attempt = ReliableDeliveryAttempt
+    outbound = aliased(EcsHttpExchange)
+    callback = aliased(EcsHttpExchange)
+    exchange = EcsHttpExchange
+    first_send = (
+        select(exchange.id)
+        .where(
+            exchange.interaction_kind == "COMMAND",
+            exchange.attempt_state.not_in(("NOT_SENT", "OPEN")),
+            exchange.command_code == command.command_code,
+            exchange.device_code == command.device_code,
+        )
+        .order_by(exchange.started_at, exchange.id)
+        .limit(1)
+        .correlate(command)
+        .scalar_subquery()
     )
+    original_result = (
+        select(exchange.id)
+        .where(
+            exchange.interaction_kind == "RESULT",
+            exchange.command_code == command.command_code,
+            exchange.device_code == command.device_code,
+            exchange.receipt_id == evidence.receipt_id,
+            exchange.handling_outcome == "ACCEPTED",
+            exchange.replayed_from_id.is_(None),
+        )
+        .order_by(exchange.started_at, exchange.id)
+        .limit(1)
+        .correlate(command, evidence)
+        .scalar_subquery()
+    )
+    rows = await session.execute(
+        select(command, evidence, outbound, callback, attempt.response_observed_at)
+        .outerjoin(
+            evidence,
+            (evidence.command_code == command.command_code)
+            & (evidence.semantic_digest == command.applied_result_id)
+            & evidence.applied.is_(True),
+        )
+        .outerjoin(
+            attempt,
+            (attempt.response_record_id == command.ack_record_id)
+            & (attempt.exchange_id == command.id)
+            & (attempt.protocol == "ecs-command"),
+        )
+        .outerjoin(outbound, outbound.id == func.coalesce(attempt.id, first_send))
+        .outerjoin(callback, callback.id == original_result)
+        .where(
+            command.owner_domain == "smt_manual",
+            command.source_event_receipt_id.in_(receipt_ids),
+        )
+        .order_by(command.created_at, command.command_code)
+    )
+    for cmd, applied, send, report, ack_at in rows:
+        frozen = _json_body(cmd.request_wire) or {}
+        result = applied.effective_payload if applied else {}
+        report_data = _scan_body_data(report)
+        grouped[cmd.source_event_receipt_id].append(
+            {
+                "command_code": cmd.command_code,
+                "device_code": cmd.device_code,
+                "task_type": cmd.task_type,
+                "trigger_command_code": cmd.trigger_command_code,
+                "submit": {
+                    "request": {
+                        "sent_at_ms": _scan_ms(send.started_at) if send else None,
+                        "exchange_id": _scan_wire_ref(send, "request"),
+                        "params": frozen.get("params"),
+                    },
+                    "ack": {
+                        "received_at_ms": _scan_ms(ack_at),
+                        "exchange_id": _scan_wire_ref(send, "response") if ack_at else None,
+                        "payload": _json_body(cmd.ack_wire),
+                    }
+                    if cmd.ack_record_id is not None
+                    else None,
+                },
+                "callback": {
+                    "received_at_ms": _scan_ms(
+                        report.started_at if report else applied.occurred_at
+                    ),
+                    "exchange_id": _scan_wire_ref(report, "request"),
+                    "result": result.get("result"),
+                    "data": report_data if report_data is not None else result.get("data"),
+                }
+                if applied is not None
+                else None,
+            }
+        )
+    return grouped
+
+
+async def _scans(session, line, workline_id: int):
+    devices = await session.scalars(select(Device).where(Device.work_line_id == workline_id))
     by_code = {device.device_code: device for device in devices}
     roles = ("SCAN1", "SCAN2", "SCAN3", "SCAN4")
     codes = {line.device_bindings.get(role) for role in roles} - {None}
-    exchanges = list(
-        (
+    exchange = EcsHttpExchange
+    events = {}
+    for code in sorted(codes):
+        events[code] = (
             await session.scalars(
-                select(EcsHttpExchange)
+                select(exchange)
                 .where(
-                    EcsHttpExchange.device_code.in_(codes),
-                    EcsHttpExchange.interaction_kind.in_(("COMMAND", "EVENT", "RESULT")),
+                    exchange.device_code == code,
+                    exchange.interaction_kind == "EVENT",
+                    exchange.event_type == "SCAN_COMPLETED",
+                    exchange.replayed_from_id.is_(None),
+                    exchange.handling_outcome.is_distinct_from("REPLAYED"),
                 )
-                .order_by(EcsHttpExchange.started_at.desc(), EcsHttpExchange.id.desc())
-                .limit(max(1, len(codes)) * 20)
+                .order_by(exchange.started_at.desc(), exchange.id.desc())
+                .limit(10)
             )
         ).all()
+    commands = await _scan_commands(
+        session,
+        {row.receipt_id for rows in events.values() for row in rows if row.receipt_id is not None},
     )
-    grouped = {code: [] for code in codes}
-    lifecycles = {}
-    for exchange in exchanges:
-        kind = exchange.interaction_kind
-        at = exchange.started_at
-        if kind == "RESULT" and exchange.response_observed_at:
-            at = exchange.response_observed_at
-        at_ms = int(at.timestamp() * 1000) if at else None
-        if exchange.device_code not in grouped:
-            continue
-        if kind == "EVENT":
-            grouped[exchange.device_code].append(
-                {
-                    "kind": kind,
-                    "at_ms": at_ms,
-                    "body": _exchange_body(exchange, "request"),
-                    "command_code": exchange.command_code,
-                }
-            )
-            continue
-        if exchange.command_code is None:
-            continue
-        lifecycle = lifecycles.setdefault(
-            (exchange.device_code, exchange.command_code),
-            {
-                "kind": "COMMAND",
-                "at_ms": at_ms,
-                "body": None,
-                "command_code": exchange.command_code,
-                "wes_request": None,
-                "ecs_ack": None,
-                "ecs_result": None,
-            },
-        )
-        lifecycle["at_ms"] = max(lifecycle["at_ms"] or 0, at_ms or 0)
-        if kind == "COMMAND":
-            lifecycle["kind"] = "RESULT" if lifecycle["ecs_result"] is not None else "COMMAND"
-            if lifecycle["wes_request"] is None:
-                lifecycle["wes_request"] = _exchange_body(exchange, "request")
-                lifecycle["ecs_ack"] = _exchange_body(exchange, "response")
-        elif kind == "RESULT":
-            lifecycle["kind"] = "RESULT"
-            if lifecycle["ecs_result"] is None:
-                lifecycle["ecs_result"] = _exchange_body(exchange, "request")
-        lifecycle["body"] = lifecycle["wes_request"]
-    for (code, _), lifecycle in lifecycles.items():
-        grouped[code].append(lifecycle)
     scans = []
+    revision = []
     for role in roles:
         code = line.device_bindings.get(role)
         device = by_code.get(code)
-        interactions = sorted(
-            grouped.get(code, []),
-            key=lambda item: (item["at_ms"] is None, -(item["at_ms"] or 0)),
-        )[:10]
+        items = []
+        for row in events.get(code, ()):
+            related = commands.get(row.receipt_id, [])
+            items.append(
+                {
+                    "event": {
+                        "receipt_id": str(row.receipt_id) if row.receipt_id is not None else None,
+                        "event_type": row.event_type,
+                        "received_at_ms": _scan_ms(row.started_at),
+                        "exchange_id": _scan_wire_ref(row, "request"),
+                        "data": _scan_body_data(row),
+                    },
+                    "commands": related,
+                }
+            )
+            revision.append((row.id, row.request_wire_state, related))
         scans.append(
             {
                 "code": role,
                 "device_id": device.id if device else None,
                 "device_code": code,
-                "interactions": interactions,
+                "events": items,
             }
         )
-    return scans, _revision(*(len(item["interactions"]) for item in scans))
+    return scans, sha256(repr(revision).encode()).hexdigest()
 
 
 async def read_snapshot(session, workline_id: int, sections: set[str] | None):
