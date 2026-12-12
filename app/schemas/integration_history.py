@@ -43,6 +43,47 @@ class HistoryPage[T](BaseModel):
     until_at: UtcTime | None
 
 
+class CommandSourceEvent(BaseModel):
+    receipt_id: int
+    protocol: Literal["ecs-event", "wms-callback"]
+    operation: str
+    operation_id: str
+    device_code: str | None
+    event_type: str | None
+    received_at: UtcTime
+
+
+class CommandResultReference(BaseModel):
+    command_code: str
+    applied_result_id: str
+    receipt_id: int | None
+
+
+class CommandTraceItem(BaseModel):
+    command_code: str
+    owner_domain: str
+    device_code: str
+    task_type: str
+    created_at: UtcTime
+    status: str
+    delivery_status: str
+    needs_reconciliation: bool
+    trigger_result: CommandResultReference | None
+    applied_result: CommandResultReference | None
+
+
+class CommandTraceDetail(CommandTraceItem):
+    source_event: CommandSourceEvent | None
+
+
+class EventCommandTrace(BaseModel):
+    source_event: CommandSourceEvent
+    items: list[CommandTraceItem]
+    total: int
+    start: int
+    end: int
+
+
 HttpInitiator = Literal["WES", "PEER"]
 
 

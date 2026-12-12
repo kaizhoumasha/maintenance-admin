@@ -270,6 +270,8 @@ def _reference(kind, namespace, value):
     h = EXCHANGE.c
     if (kind, namespace) == ("RELIABLE_MESSAGE", "id"):
         return h.message_id.cast(Text) == value
+    if (kind, namespace) == ("CALLBACK_RECEIPT", "id"):
+        return h.receipt_id.cast(Text) == value
     if (kind, namespace) == ("TRANSPORT_TASK", "id"):
         return (h.transport_task_id == value) & (h.task_match_state == "MATCHED")
     if (kind, namespace) == ("EXCHANGE", "integration"):

@@ -10,7 +10,7 @@ from app.models import ReliableMessage
 from tests.helpers import EcsMove, read_history_body
 
 
-async def prepare(ecs, key="call"):
+async def prepare(ecs, key="call", **lineage):
     async with ecs.factory.begin() as session:
         return await ecs.service.create(
             session,
@@ -19,6 +19,7 @@ async def prepare(ecs, key="call"):
             device_code="D1",
             timeout_ms=30000,
             command=EcsMove.model_validate({"qty": 1}),
+            **lineage,
         )
 
 
@@ -46,6 +47,237 @@ async def make_store(ecs):
     return MessageStore(
         ecs.factory, lifecycles={PROTOCOL: EcsLifecycle(ecs.service)}, records=history_records
     )
+
+
+async def source_receipt(ecs, session, *, protocol, operation_id="start", owner=None):
+    from datetime import UTC, datetime
+
+    from app.integrations.callback_receipts import insert_receipt
+
+    wms = protocol == "wms-callback"
+    return await insert_receipt(
+        session,
+        operation="test.task.issued@v1" if wms else "ecs.event",
+        operation_id=operation_id,
+        owner_domain=owner or ecs.owner.domain,
+        protocol=protocol,
+        raw_digest="digest",
+        effective_digest=None,
+        compare_mode="RAW",
+        status_code=202 if wms else 200,
+        body={"message": "ACK"},
+        resp_timestamp=1,
+        created_at=datetime.now(UTC),
+    )
+
+
+@pytest.mark.parametrize("protocol", ["wms-callback", "ecs-event"])
+async def test_command_lineage_survives_result_and_replay(ecs, protocol):
+    from app.integrations.ecs_command import TriggerResult
+    from app.integrations.ecs_command.result import receive_ecs_result
+
+    async with ecs.factory.begin() as session:
+        receipt_id = await source_receipt(ecs, session, protocol=protocol)
+        other_receipt_id = await source_receipt(
+            ecs, session, protocol=protocol, operation_id="other-start"
+        )
+    root = await prepare(ecs, source_event_receipt_id=receipt_id)
+    assert (
+        await prepare(ecs, source_event_receipt_id=receipt_id)
+    ).command_code == root.command_code
+
+    store = await make_store(ecs)
+    (claim,) = await store.claim(1, ecs.targets)
+    assert await store.before_send(claim, ecs.targets["ecs"])
+    async with ecs.factory.begin() as session:
+        response = await receive_ecs_result(session, result_body(root.command_code), ecs.service)
+    assert response.status_code == 200
+    async with ecs.factory() as session:
+        applied = await ecs.service.get_command(
+            session, owner=ecs.owner, command_code=root.command_code
+        )
+        by_call = await ecs.service.get_by_call(session, owner=ecs.owner, call_key="call")
+        assert applied.applied_result_id and by_call.applied_result_id == applied.applied_result_id
+    trigger = TriggerResult(root.command_code, applied.applied_result_id)
+    follow_up = await prepare(ecs, key="follow", trigger_result=trigger)
+    replay = await prepare(
+        ecs, key="follow", trigger_result=trigger, source_event_receipt_id=receipt_id
+    )
+    assert replay.command_code == follow_up.command_code != root.command_code
+    with pytest.raises(ValueError, match="source event differs"):
+        await prepare(
+            ecs, key="other", trigger_result=trigger, source_event_receipt_id=other_receipt_id
+        )
+    with pytest.raises(ValueError, match="different event or trigger result"):
+        await prepare(
+            ecs, key="follow", trigger_result=trigger, source_event_receipt_id=other_receipt_id
+        )
+    with pytest.raises(ValueError, match="different event or trigger result"):
+        await prepare(ecs, key="follow", source_event_receipt_id=receipt_id)
+
+
+async def test_history_lists_branches_and_exact_result_references(ecs, client, admin, monkeypatch):
+    from app.integrations.ecs_command import TriggerResult
+    from app.integrations.ecs_command.result import receive_ecs_result
+    from app.main import app
+
+    monkeypatch.setattr(app.state, "integration_history_session_factory", ecs.factory)
+    async with ecs.factory.begin() as session:
+        receipt_id = await source_receipt(ecs, session, protocol="wms-callback")
+    root = await prepare(ecs, source_event_receipt_id=receipt_id)
+    store = await make_store(ecs)
+    (claim,) = await store.claim(1, ecs.targets)
+    assert await store.before_send(claim, ecs.targets["ecs"])
+    async with ecs.factory.begin() as session:
+        result = await receive_ecs_result(session, result_body(root.command_code), ecs.service)
+        assert result.status_code == 200
+    async with ecs.factory() as session:
+        applied = await ecs.service.get_command(
+            session, owner=ecs.owner, command_code=root.command_code
+        )
+    trigger = TriggerResult(root.command_code, applied.applied_result_id)
+    left = await prepare(ecs, "left", trigger_result=trigger)
+    right = await prepare(ecs, "right", trigger_result=trigger)
+    legacy = await prepare(ecs, "legacy")
+    prefix = "/api/v1/integrations"
+    path = f"{prefix}/events/{receipt_id}/ecs-commands"
+    assert (await client.get(path)).status_code == 401
+    first = await client.get(path, params={"start": 1, "end": 1}, headers=admin)
+    assert first.status_code == 200, first.text
+    page = first.json()
+    assert page["total"] == 3
+    assert page["source_event"]["protocol"] == "wms-callback"
+    [initial] = page["items"]
+    assert initial["command_code"] == root.command_code
+    assert initial["trigger_result"] is None
+    assert initial["applied_result"]["receipt_id"] == result.receipt_id
+    rest = await client.get(path, params={"start": 2, "end": 3}, headers=admin)
+    assert {item["command_code"] for item in rest.json()["items"]} == {
+        left.command_code,
+        right.command_code,
+    }
+    for code in (left.command_code, right.command_code, legacy.command_code):
+        detail = await client.get(f"{prefix}/ecs/commands/{code}", headers=admin)
+        assert detail.status_code == 200, detail.text
+        body = detail.json()
+        if code == legacy.command_code:
+            assert body["source_event"] is body["trigger_result"] is None
+        else:
+            assert body["source_event"]["receipt_id"] == receipt_id
+            assert body["trigger_result"] == initial["applied_result"]
+    assert (
+        await client.get(f"{prefix}/events/{result.receipt_id}/ecs-commands", headers=admin)
+    ).status_code == 404
+
+
+@pytest.mark.parametrize(
+    "child_state", ["pending", "stopped_without_dispatch", "stopped_after_gate"]
+)
+async def test_cleanup_retains_event_and_result_while_command_chain_is_unresolved(ecs, child_state):
+    from datetime import UTC, datetime, timedelta
+    from types import SimpleNamespace
+
+    from app.core.identifiers import uuid7
+    from app.integrations.ecs_callback.receiver import EcsResponse
+    from app.integrations.ecs_command import TriggerResult
+    from app.integrations.ecs_command.result import receive_ecs_result
+    from app.integrations.http_exchanges import capture_callback, cleanup_exchanges
+    from app.models import EcsHttpExchange
+    from app.reliable.types import ScopeRef
+    from app.services.ecs_command_history import get_command_trace
+
+    async with ecs.factory.begin() as session:
+        source_id = await source_receipt(ecs, session, protocol="ecs-event")
+        unlinked_id = await source_receipt(
+            ecs, session, protocol="ecs-event", operation_id="unlinked"
+        )
+    root = await prepare(ecs, source_event_receipt_id=source_id)
+    store = await make_store(ecs)
+    (claim,) = await store.claim(1, ecs.targets)
+    assert await store.before_send(claim, ecs.targets["ecs"])
+    raw_result = result_body(root.command_code)
+    async with ecs.factory.begin() as session:
+        result = await receive_ecs_result(session, raw_result, ecs.service)
+        assert result.status_code == 200
+    async with ecs.factory() as session:
+        applied = await ecs.service.get_command(
+            session, owner=ecs.owner, command_code=root.command_code
+        )
+    scope = ScopeRef(ecs.owner.domain, "TASK", "trace")
+    child = await prepare(
+        ecs,
+        "child",
+        scope=scope,
+        trigger_result=TriggerResult(root.command_code, applied.applied_result_id),
+    )
+    if child_state == "stopped_after_gate":
+        (claim,) = await store.claim(1, ecs.targets)
+        assert await store.before_send(claim, ecs.targets["ecs"])
+    if child_state != "pending":
+        async with ecs.factory.begin() as session:
+            (stopped,) = await ecs.outbox.stop_scope(session, scope, reason="TASK_CANCELLED")
+        assert stopped.dispatch == (
+            "MAY_HAVE_DISPATCHED" if child_state == "stopped_after_gate" else "NEVER_DISPATCHED"
+        )
+
+    now = datetime.now(UTC)
+    event_exchange, result_exchange, unlinked_exchange = uuid7(), uuid7(), uuid7()
+    for identity, source, raw, reply in (
+        (
+            event_exchange,
+            "ecs_event",
+            b'{"device_code":"D1","event_type":"SCAN_COMPLETED"}',
+            EcsResponse(200, {"code": 200, "message": "ACK"}, "received", receipt_id=source_id),
+        ),
+        (result_exchange, "ecs_result", raw_result, result),
+        (
+            unlinked_exchange,
+            "ecs_event",
+            b'{"device_code":"D1","event_type":"SCAN_COMPLETED"}',
+            EcsResponse(200, {"code": 200, "message": "ACK"}, "received", receipt_id=unlinked_id),
+        ),
+    ):
+        await capture_callback(
+            ecs.factory,
+            identity=identity,
+            source=source,
+            request=SimpleNamespace(
+                method="POST", headers={}, url=SimpleNamespace(path="/callback")
+            ),
+            started_at=now - timedelta(days=100),
+            raw=raw,
+            limit=1000,
+            result=reply,
+        )
+    await cleanup_exchanges(ecs.factory, 90, now=now + timedelta(days=100))
+    async with ecs.factory() as session:
+        retained = child_state != "stopped_without_dispatch"
+        assert (await session.get(EcsHttpExchange, event_exchange) is not None) == retained
+        assert (await session.get(EcsHttpExchange, result_exchange) is not None) == retained
+        trace = await get_command_trace(session, child.command_code)
+        assert trace.source_event.receipt_id == source_id
+        assert trace.trigger_result.receipt_id == result.receipt_id
+        assert await session.get(EcsHttpExchange, unlinked_exchange) is None
+
+
+async def test_unowned_or_unapplied_evidence_cannot_create_command_lineage(ecs):
+    from app.integrations.ecs_command import TriggerResult
+
+    async with ecs.factory.begin() as session:
+        unowned = await source_receipt(ecs, session, protocol="ecs-event", owner="someone_else")
+        wrong_protocol = await source_receipt(
+            ecs, session, protocol="ecs-result", operation_id="result"
+        )
+    root = await prepare(ecs)
+    for invalid in (unowned, wrong_protocol):
+        with pytest.raises(ValueError, match="source event receipt"):
+            await prepare(ecs, key="invalid", source_event_receipt_id=invalid)
+    with pytest.raises(ValueError, match="is not an applied result"):
+        await prepare(
+            ecs, key="invalid", trigger_result=TriggerResult(root.command_code, "unapplied")
+        )
+    async with ecs.factory() as session:
+        assert await ecs.service.get_by_call(session, owner=ecs.owner, call_key="invalid") is None
 
 
 async def test_finished_nonacceptance_replaces_open_of_same_lease(ecs):

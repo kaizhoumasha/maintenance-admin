@@ -9,7 +9,7 @@ Dynamic local HTTP JSON is parsed by the trusted adapter into the same core.
 from importlib import import_module
 from typing import TYPE_CHECKING
 
-from .contracts import PROTOCOL_RETRY_WINDOW
+from .contracts import PROTOCOL_RETRY_WINDOW, TriggerResult
 from .declaration import compile_commands, ecs_command
 
 if TYPE_CHECKING:
@@ -37,6 +37,7 @@ __all__ = [
     "CommandOwner",
     "EcsCommands",
     "RoleRoutes",
+    "TriggerResult",
     "configure_ecs",
     "compile_commands",
     "ecs_command",

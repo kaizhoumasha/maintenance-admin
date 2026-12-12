@@ -4,6 +4,7 @@ from pydantic import Field
 from sqlalchemy import select
 
 from app.integrations.ecs_callback import CallbackPayload, EcsEventContext, ecs_event
+from app.models import WorkLine
 
 from ..models import OpeningAction, OpeningTask
 
@@ -16,26 +17,40 @@ class ScanCompletedData(CallbackPayload):
 
 @ecs_event("SCAN_COMPLETED", device_role="ARM02", data=ScanCompletedData)
 async def scan_completed(ctx: EcsEventContext, payload: ScanCompletedData) -> None:
-    action = await ctx.session.scalar(
-        select(OpeningAction)
-        .where(OpeningAction.command_code == payload.source_command_code)
-        .with_for_update()
+    original_action = select(OpeningAction).where(
+        OpeningAction.command_code == payload.source_command_code,
+        OpeningAction.kind == "PICK_AND_PUT",
     )
-    if action is None or action.kind != "PICK_AND_PUT":
+    task_id = await ctx.session.scalar(original_action.with_only_columns(OpeningAction.task_id))
+    if task_id is None:
         ctx.note("OPENING_ACTION_NOT_FOUND", source_command_code=payload.source_command_code)
         return
-    if action.state not in {"SENT", "APPLIED"} or action.device_code != ctx.device_code:
+    original_line = select(WorkLine.id).where(
+        WorkLine.id == ctx.work_line_id,
+        WorkLine.line_code == OpeningTask.workline_code,
+    )
+    # Match scan_pending's task-before-action lock order.
+    task = await ctx.session.scalar(
+        select(OpeningTask)
+        .where(OpeningTask.task_id == task_id, original_line.exists())
+        .with_for_update()
+    )
+    if task is None or task.state != "STARTED":
+        ctx.note("OPENING_TASK_NOT_FOUND", task_id=task_id)
+        return
+    action = await ctx.session.scalar(
+        original_action.where(OpeningAction.task_id == task_id).with_for_update()
+    )
+    if action is None:
+        ctx.note("OPENING_ACTION_NOT_FOUND", source_command_code=payload.source_command_code)
+        return
+    arm01 = ctx.binding.device_bindings.get("ARM01")
+    if action.state not in {"SENT", "APPLIED"} or action.device_code != arm01:
         ctx.note("OPENING_ACTION_NOT_ELIGIBLE", source_command_code=payload.source_command_code)
         return
     if action.carton_id is not None:
         if action.carton_id != payload.barcode:
             ctx.note("OPENING_CARTON_CONFLICT", carton_id=action.carton_id)
-        return
-    task = await ctx.session.scalar(
-        select(OpeningTask).where(OpeningTask.task_id == action.task_id).with_for_update()
-    )
-    if task is None or task.state != "STARTED":
-        ctx.note("OPENING_TASK_NOT_FOUND", task_id=action.task_id)
         return
     action.carton_id = payload.barcode
     cover_type = (action.request_data or {}).get("cover_type")

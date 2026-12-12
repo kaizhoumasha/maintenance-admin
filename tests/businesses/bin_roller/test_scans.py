@@ -52,6 +52,7 @@ async def test_scan_direction_uses_only_local_suffix_and_current_task(
     async with flow.factory() as session:
         arrival = (await flow.rows(session, "scan_arrival"))[0]
         command = await flow.command(session, arrival["command_code"])
+        assert command.source_event_receipt_id == response.receipt_id
         assert command.task_type == want
         assert command.owner_domain == "first"
         assert command.device_code == flow.devices[point]

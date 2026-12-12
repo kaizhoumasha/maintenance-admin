@@ -3,7 +3,7 @@ from hashlib import sha256
 from typing import Annotated, Literal
 from uuid import UUID
 
-from fastapi import BackgroundTasks, Depends, Query, Request, Response
+from fastapi import BackgroundTasks, Depends, Path, Query, Request, Response
 from fastapi.responses import JSONResponse
 from sqlalchemy import select, text
 
@@ -13,7 +13,10 @@ from app.core.request_context import get_trace_id
 from app.core.routing import new_router
 from app.database import SCHEMA
 from app.models import User
+from app.schemas.base import PageParams
 from app.schemas.integration_history import (
+    CommandTraceDetail,
+    EventCommandTrace,
     ExchangeDetail,
     ExchangeListParams,
     ExchangeSummary,
@@ -24,7 +27,7 @@ from app.schemas.integration_history import (
     RecordListParams,
     RecordSummary,
 )
-from app.services import audit_service, http_exchange_history
+from app.services import audit_service, ecs_command_history, http_exchange_history
 from app.services.http_exchange_diagnostics import EXCHANGES
 
 router = new_router(prefix="/integrations", tags=["integration-history"])
@@ -42,6 +45,35 @@ async def _reader(request):
         else:
             await session.connection(execution_options={"schema_translate_map": {SCHEMA: None}})
         yield session
+
+
+@router.get(
+    "/ecs/commands/{command_code}",
+    response_model=CommandTraceDetail,
+    responses=error_responses(404, 503),
+)
+async def get_ecs_command_trace(
+    request: Request,
+    command_code: Annotated[str, Path(pattern=r"^[A-Za-z0-9_-]+$", max_length=128)],
+    user: Annotated[User, Depends(read_history)],
+):
+    async with _reader(request) as session:
+        return await ecs_command_history.get_command_trace(session, command_code)
+
+
+@router.get(
+    "/events/{receipt_id}/ecs-commands",
+    response_model=EventCommandTrace,
+    responses=error_responses(404, 503),
+)
+async def list_event_ecs_commands(
+    request: Request,
+    receipt_id: Annotated[int, Path(ge=1, le=2**63 - 1)],
+    params: Annotated[PageParams, Query()],
+    user: Annotated[User, Depends(read_history)],
+):
+    async with _reader(request) as session:
+        return await ecs_command_history.list_event_commands(session, receipt_id, params)
 
 
 @router.get(

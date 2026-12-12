@@ -8,6 +8,7 @@ from sqlalchemy import (
     JSON,
     BigInteger,
     Boolean,
+    CheckConstraint,
     DateTime,
     Index,
     Integer,
@@ -69,6 +70,10 @@ class EcsCommand(Base):
     __tablename__ = "ecs_command"
     __table_args__ = (
         Index("ecs_command_call_key", "owner_domain", "call_key_digest", unique=True),
+        Index(
+            "ecs_command_source_event_idx", "source_event_receipt_id", "created_at", "command_code"
+        ),
+        Index("ecs_command_trigger_idx", "trigger_command_code", "trigger_result_id"),
     )
     command_code: Mapped[str] = mapped_column(Text, primary_key=True)
     id: Mapped[UUID] = mapped_column(Uuid, unique=True)
@@ -91,6 +96,15 @@ class EcsCommand(Base):
     hold_reason: Mapped[str | None] = mapped_column(Text)
     blocked: Mapped[bool] = mapped_column(Boolean)
     needs_reconciliation: Mapped[bool] = mapped_column(Boolean)
+    source_event_receipt_id: Mapped[int | None] = mapped_column(BigInteger)
+    trigger_command_code: Mapped[str | None] = mapped_column(Text)
+    trigger_result_id: Mapped[str | None] = mapped_column(
+        Text,
+        CheckConstraint(
+            "(trigger_command_code IS NULL) = (trigger_result_id IS NULL)",
+            name="trigger_pair",
+        ),
+    )
     applied_result_id: Mapped[str | None] = mapped_column(Text)
     ack_record_id: Mapped[UUID | None] = mapped_column(Uuid)
     ack_wire: Mapped[bytes | None] = mapped_column(LargeBinary)

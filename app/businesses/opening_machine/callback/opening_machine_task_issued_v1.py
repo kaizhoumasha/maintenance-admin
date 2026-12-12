@@ -20,6 +20,9 @@ class TaskIssued(CallbackPayload):
 
 
 async def accept(ctx: CallbackContext, payload: TaskIssued):
+    from app.businesses.runtime import bind_callback_business
+
+    bind_callback_business(ctx, "opening_machine")
     existing = await ctx.session.scalar(
         select(OpeningTask).where(OpeningTask.task_id == payload.task_id)
     )
@@ -45,6 +48,7 @@ async def accept(ctx: CallbackContext, payload: TaskIssued):
                     requested_sets=payload.requested_sets,
                     dispatch_sequence=payload.dispatch_sequence,
                     pending=True,
+                    source_event_receipt_id=ctx.receipt_id,
                 )
             )
             await ctx.session.flush()
