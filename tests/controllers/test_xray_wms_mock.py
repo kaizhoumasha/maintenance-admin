@@ -10,9 +10,9 @@ from app.controllers.dev_mock_wms import router
 from app.core.database import get_session
 from app.core.identifiers import uuid7
 from app.integrations.wms_request.adapter import MOCK_SIGNATURE_HEADER, mock_signature
-from app.integrations.xray_mock.mock_storage import MockBase
-from app.integrations.xray_mock.mock_wms import XrayWmsMock
 from app.models import WorkLine
+from app.xray_mock.mock_storage import MockBase
+from app.xray_mock.mock_wms import XrayWmsMock
 
 BARCODES = (
     "PTEST-PART-01,Q3000,MTEST-MPN-01,D260101,LTEST-LOT-01,STEST-SERIAL-01",
@@ -490,7 +490,7 @@ async def test_random_same_intake_replays_across_workers_and_restart(
         assert upper == 20
         return draw
 
-    monkeypatch.setattr("app.integrations.xray_mock.mock_wms.randbelow", choose)
+    monkeypatch.setattr("app.xray_mock.mock_wms.randbelow", choose)
     rejected = await decide(
         apps[0], "pkg", "UNSIGNED", operation_id=original_id, scanned_at=1, signed=False
     )

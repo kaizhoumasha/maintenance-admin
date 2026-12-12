@@ -76,7 +76,7 @@ def build_runtime(
             if settings.ENVIRONMENT == "local" and settings.XRAY_WMS_MOCK_TARGETS:
                 from functools import partial
 
-                from app.integrations.xray_mock.composition import configure
+                from app.xray_mock.composition import configure
 
                 build_service = partial(build_service, configure_wms=configure)
         service = build_service(capabilities)
