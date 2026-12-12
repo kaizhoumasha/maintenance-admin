@@ -7,9 +7,9 @@ from app.businesses._components.bin_roller.models import BinReturn
 from app.businesses._components.rack_dispatch.models import RackAction, RackJob
 from app.businesses._components.sorting_task.models import SortingTaskRecord
 from app.businesses.smt_manual.models import ManualBin
+from app.core.clock import unix_ms
 from app.core.errors import AppError, ErrorCode
 from app.models import (
-    CallbackReceipt,
     Device,
     EcsHttpExchange,
     TransportHttpExchange,
@@ -225,6 +225,7 @@ async def _racks(session, line):
                     RackAction.owner_domain == "smt_manual",
                     RackAction.work_line_id == line.id,
                     RackAction.job_id.in_([job.id for job in jobs]),
+                    RackAction.kind.in_(("ENTER", "ROTATE", "DEPART")),
                     ~action_exists,
                 )
                 .order_by(RackAction.job_id, RackAction.kind, RackAction.ordinal.desc())
@@ -235,58 +236,57 @@ async def _racks(session, line):
     by_job: dict[str, list[RackAction]] = {}
     for action in actions:
         by_job.setdefault(action.job_id, []).append(action)
-    task_ids = {action.transport_task_id for action in actions if action.transport_task_id}
-    transport_tasks = (
-        {
-            task.transport_task_id: task
-            for task in (
-                await session.scalars(
-                    select(TransportTask).where(TransportTask.transport_task_id.in_(task_ids))
-                )
-            ).all()
-        }
-        if task_ids
-        else {}
-    )
-    receipt_ids = {
-        task.applied_result_receipt_id
-        for task in transport_tasks.values()
-        if task.applied_result_receipt_id
-    }
-    receipts = (
-        {
-            receipt.receipt_id: receipt
-            for receipt in (
-                await session.scalars(
-                    select(CallbackReceipt).where(
-                        CallbackReceipt.receipt_id.in_(receipt_ids),
+    tasks = {action.transport_task_id: action for action in actions if action.transport_task_id}
+    exchange = TransportHttpExchange
+    submissions = {}
+    reports = {}
+    if tasks:
+        rows = await session.execute(
+            select(
+                exchange.id,
+                exchange.transport_task_id,
+                exchange.interaction_kind,
+                exchange.message_id,
+                exchange.started_at,
+                exchange.response_observed_at,
+                exchange.request_wire_state,
+                exchange.response_wire_state,
+            )
+            .outerjoin(TransportTask, TransportTask.transport_task_id == exchange.transport_task_id)
+            .where(
+                exchange.transport_task_id.in_(tasks),
+                (exchange.interaction_kind == "SUBMIT")
+                | (
+                    (exchange.interaction_kind == "RESULT_CALLBACK")
+                    & (exchange.task_match_state == "MATCHED")
+                    & (exchange.handling_outcome == "ACCEPTED")
+                    & (
+                        (exchange.receipt_id == TransportTask.applied_result_receipt_id)
+                        | TransportTask.applied_result_receipt_id.is_(None)
                     )
-                )
-            ).all()
+                ),
+            )
+            .order_by(
+                case((exchange.protocol_verdict == "DELIVERED", 0), else_=1),
+                exchange.started_at.desc(),
+                exchange.id.desc(),
+            )
+        )
+        for row in rows:
+            task_id = row.transport_task_id
+            if row.interaction_kind == "RESULT_CALLBACK":
+                reports.setdefault(task_id, row)
+            elif row.message_id == tasks[task_id].submit_message_id:
+                submissions.setdefault(task_id, row)
+
+    def interaction(row, at, wire_state):
+        if at is not None and at.tzinfo is None:
+            at = at.replace(tzinfo=UTC)
+        return {
+            "at_ms": unix_ms(at) if at is not None else None,
+            "exchange_id": row.id if wire_state == "FULL" else None,
         }
-        if receipt_ids
-        else {}
-    )
-    callback_exchanges = (
-        {
-            exchange.transport_task_id: exchange
-            for exchange in (
-                await session.scalars(
-                    select(TransportHttpExchange)
-                    .where(
-                        TransportHttpExchange.transport_task_id.in_(task_ids),
-                        TransportHttpExchange.interaction_kind == "RESULT_CALLBACK",
-                    )
-                    .order_by(
-                        TransportHttpExchange.transport_task_id,
-                        TransportHttpExchange.started_at,
-                    )
-                )
-            ).all()
-        }
-        if task_ids
-        else {}
-    )
+
     result = _empty_racks()
     for job in jobs:
         point = point_codes.get(job.point)
@@ -294,41 +294,22 @@ async def _racks(session, line):
             continue
         mapped = {}
         for action in by_job.get(job.id, ()):
-            dispatch = "none"
-            if action.submit_operation_id:
-                dispatch = "accepted" if action.accepted_at_ms else "sending"
-            if action.phase in ("REVIEW",) and action.outcome is None:
-                dispatch = "uncertain"
-            task = transport_tasks.get(action.transport_task_id)
-            receipt = receipts.get(task.applied_result_receipt_id) if task else None
-            callback_exchange = callback_exchanges.get(action.transport_task_id)
-            outcome_status = (action.outcome or {}).get("status")
-            if outcome_status in ("FAILED", "CANCELLED"):
-                dispatch = "failed"
-            elif action.phase == "REVIEW" and action.outcome is None:
-                dispatch = "uncertain"
-            arrived = receipt is not None
-            callback = (
-                _exchange_body(callback_exchange, "request")
-                if callback_exchange is not None
-                else None
-            ) or action.outcome
+            submit = submissions.get(action.transport_task_id)
+            report = reports.get(action.transport_task_id)
             mapped[action.kind.lower()] = SmtManualRackAction(
-                dispatch=dispatch,
-                arrival=(
-                    "arrived"
-                    if receipt is not None and receipt.resp_timestamp is not None
-                    else "time_unavailable"
-                    if arrived
-                    else "waiting"
-                )
-                if dispatch == "accepted"
-                else "none",
-                dispatched_at_ms=action.accepted_at_ms,
-                arrived_at_ms=receipt.resp_timestamp if receipt else None,
-                request=action.request,
-                callback=callback,
-                failure=callback if dispatch == "failed" else None,
+                submit={
+                    "request": interaction(submit, submit.started_at, submit.request_wire_state),
+                    "response": interaction(
+                        submit, submit.response_observed_at, submit.response_wire_state
+                    )
+                    if submit.response_observed_at is not None
+                    else None,
+                }
+                if submit
+                else None,
+                callback=interaction(report, report.started_at, report.request_wire_state)
+                if report
+                else None,
             )
         result[point].append(
             SmtManualRackRow(
@@ -341,7 +322,14 @@ async def _racks(session, line):
                 actual_face=job.actual_face,
             )
         )
-    revision = _revision(len(jobs), *(job.facts_revision for job in jobs[:10]))
+    revision = _revision(
+        len(jobs),
+        *(job.facts_revision for job in jobs),
+        *(
+            (row.id, row.response_observed_at, row.request_wire_state, row.response_wire_state)
+            for row in (*submissions.values(), *reports.values())
+        ),
+    )
     return result, revision
 
 
