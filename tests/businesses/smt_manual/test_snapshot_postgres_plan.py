@@ -14,7 +14,8 @@ async def test_snapshot_hot_queries_have_database_limits(pg_url):
                     text(
                         "EXPLAIN (FORMAT TEXT) "
                         "SELECT task_id FROM enterprise_backend.sorting_task "
-                        "WHERE work_line_id = 3 AND status IN ('QUEUED','PREPARING','EXECUTING') "
+                        "WHERE work_line_id = 3 AND owner_domain = 'smt_manual' "
+                        "AND status IN ('QUEUED','PREPARING','EXECUTING') "
                         "ORDER BY issued_timestamp, dispatch_sequence, task_id LIMIT 1001"
                     )
                 )

@@ -1,0 +1,125 @@
+import pytest
+
+from app.businesses.smt_auto.models import AutoTask
+from app.businesses.smt_manual.models import ManualTask
+from app.main import app
+from app.models import WorkLine
+
+
+@pytest.fixture
+async def sorting_lines(client, monkeypatch):
+    factory = app.state.audit_session_factory
+    monkeypatch.setattr(app.state, "integration_history_session_factory", factory)
+    async with factory.begin() as session:
+        manual = WorkLine(line_code="MANUAL", line_name="手工作业", business_code="smt_manual")
+        auto = WorkLine(line_code="AUTO", line_name="自动作业", business_code="smt_auto")
+        other = WorkLine(line_code="OTHER", line_name="其他", business_code="coarse_sorting")
+        session.add_all((manual, auto, other))
+        await session.flush()
+        for model, line, status, suffix, timestamp in (
+            (ManualTask, manual, "EXECUTING", "active", 5),
+            (AutoTask, auto, "QUEUED", "queued", 1),
+            (AutoTask, auto, "EXECUTING", "active", 2),
+            (AutoTask, auto, "COMPLETED", "finished", 0),
+            (ManualTask, auto, "QUEUED", "other-owner", 3),
+        ):
+            task_id = f"{line.line_code}-{suffix}"
+            session.add(
+                model(
+                    task_id=task_id,
+                    business_type="inbound",
+                    work_line_id=line.id,
+                    workline_code=line.line_code,
+                    issued_operation_id=task_id,
+                    issued_timestamp=timestamp,
+                    issued_data={},
+                    status=status,
+                    dispatch_sequence=timestamp,
+                    closed_at_ms=4 if status == "COMPLETED" else None,
+                )
+            )
+    return manual.id, auto.id, other.id
+
+
+async def test_sorting_task_returns_manual_snapshot(client, admin, sorting_lines):
+    manual, _, _ = sorting_lines
+    response = await client.get(f"/api/v1/work-lines/{manual}/sorting-task", headers=admin)
+    assert response.status_code == 200, response.text
+    snapshot = response.json()
+    assert snapshot["business_code"] == "smt_manual"
+    assert snapshot["task"]["task_id"] == "MANUAL-active"
+    assert set(snapshot["snapshot_revision"]) == {
+        "task",
+        "positions",
+        "scans",
+        "inlet",
+        "outlet",
+        "racks",
+    }
+
+
+async def test_sorting_task_auto_summary_is_scoped_and_supports_partial_refresh(
+    client, admin, sorting_lines
+):
+    _, auto, _ = sorting_lines
+    path = f"/api/v1/work-lines/{auto}/sorting-task"
+    response = await client.get(f"{path}?sections=task", headers=admin)
+    assert response.status_code == 200, response.text
+    snapshot = response.json()
+    assert snapshot["business_code"] == "smt_auto"
+    assert snapshot["task"]["task_id"] == "AUTO-active"
+    assert snapshot["task"]["other_open_count"] == 1
+    assert snapshot["recent_task"]["task_id"] == "AUTO-finished"
+    assert snapshot["positions"] is None
+    assert snapshot["work"] is None
+    assert set(snapshot["snapshot_revision"]) == {"task"}
+
+    response = await client.get(path, headers=admin)
+    assert response.status_code == 200, response.text
+    full = response.json()
+    assert full["task"] == snapshot["task"]
+    assert full["positions"] is not None
+    assert full["work"] is not None
+    assert full["outstanding"] is False
+
+
+async def test_sorting_task_rejects_unsupported_lines_and_sections(client, admin, sorting_lines):
+    manual, auto, other = sorting_lines
+    prefix = "/api/v1/work-lines"
+    for path, status in (
+        (f"{manual}/sorting-task?sections=work", 400),
+        (f"{auto}/sorting-task?sections=inlet", 400),
+        (f"{manual}/smt-manual", 404),
+        (f"{other}/sorting-task", 404),
+        ("999/sorting-task", 404),
+    ):
+        response = await client.get(f"{prefix}/{path}", headers=admin)
+        assert response.status_code == status, response.text
+
+
+async def test_sorting_task_auto_full_snapshot_reads_postgresql(
+    client, admin, monkeypatch, pg_sessions
+):
+    from app.core.identifiers import uuid7
+
+    monkeypatch.setattr(app.state, "integration_history_session_factory", pg_sessions)
+    async with pg_sessions.begin() as session:
+        line = WorkLine(
+            line_code=f"AUTO-{uuid7().hex}",
+            line_name="自动作业",
+            business_code="smt_auto",
+        )
+        session.add(line)
+        await session.flush()
+        workline_id = line.id
+
+    try:
+        response = await client.get(f"/api/v1/work-lines/{workline_id}/sorting-task", headers=admin)
+        assert response.status_code == 200, response.text
+        snapshot = response.json()
+        assert snapshot["business_code"] == "smt_auto"
+        assert snapshot["work"]["groups"] == []
+        assert set(snapshot["snapshot_revision"]) == {"task", "positions", "work"}
+    finally:
+        async with pg_sessions.begin() as session:
+            await session.delete(await session.get(WorkLine, workline_id))

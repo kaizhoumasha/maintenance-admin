@@ -3,25 +3,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, Field
 
-Section = Literal["task", "positions", "scans", "inlet", "outlet", "racks"]
-
-
-class SmtManualTask(BaseModel):
-    task_id: str
-    business_type: Literal["inbound", "outbound"]
-    status: Literal["PREPARING", "EXECUTING", "QUEUED"]
-    issued_timestamp: int
-    other_open_count: int
-    other_open_count_capped: bool = False
-
-
-class SmtManualRecentTask(BaseModel):
-    task_id: str
-    business_type: Literal["inbound", "outbound"]
-    status: Literal["COMPLETED", "CANCELLED"]
-    issued_timestamp: int
-    closed_at_ms: int | None
-    cancel_reason: str | None
+from app.schemas.sorting_task import SortingTaskSnapshot
 
 
 class SmtManualPosition(BaseModel):
@@ -110,16 +92,8 @@ class SmtManualRackRow(BaseModel):
     actual_face: str | None = None
 
 
-class SmtManualSnapshot(BaseModel):
-    observed_at_ms: int
-    snapshot_revision: dict[str, str]
-    work_line_id: int
-    line_code: str
-    line_name: str
-    is_enabled: bool
-    outstanding: bool | None
-    task: SmtManualTask | None
-    recent_task: SmtManualRecentTask | None
+class SmtManualSortingTaskSnapshot(SortingTaskSnapshot):
+    business_code: Literal["smt_manual"]
     positions: list[SmtManualPosition] | None
     scans: list[SmtManualScan] | None
     inlet: dict | None

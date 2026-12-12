@@ -5,7 +5,8 @@ from uuid import uuid4
 
 import pytest
 
-from app.businesses.smt_manual.snapshot import _scans, _task, read_snapshot
+from app.businesses._components.sorting_task.snapshot import read_open_task
+from app.businesses.smt_manual.snapshot import _scans, read_snapshot
 
 
 class _ScalarResult:
@@ -20,10 +21,10 @@ class _Session:
     def __init__(self):
         self.calls = []
 
-    async def get(self, model, value):
-        self.calls.append(("get", model.__name__))
+    @staticmethod
+    def line():
         return SimpleNamespace(
-            id=value,
+            id=3,
             business_code="smt_manual",
             line_code="KT16",
             line_name="KT16",
@@ -52,7 +53,7 @@ class _TaskSession:
 async def test_task_selection_counts_in_database_and_limits_selected_row():
     session = _TaskSession()
 
-    task, task_id, has_open, _ = await _task(session, 3)
+    task, task_id, has_open, _ = await read_open_task(session, 3, business_code="smt_manual")
 
     assert task is None
     assert task_id is None
@@ -85,7 +86,7 @@ async def test_task_selection_prioritizes_active_execution():
             plan_revision=0,
         ),
     ]
-    task, task_id, has_open, revision = await _task(session, 3)
+    task, task_id, has_open, revision = await read_open_task(session, 3, business_code="smt_manual")
 
     assert task["task_id"] == "preparing"
     assert task_id == "preparing"
@@ -97,13 +98,13 @@ async def test_task_selection_prioritizes_active_execution():
 async def test_partial_positions_refresh_does_not_read_task_or_history():
     session = _Session()
 
-    result = await read_snapshot(session, 3, {"positions"})
+    result = await read_snapshot(session, session.line(), {"positions"})
 
     assert result["positions"]
     assert result["task"] is None
     assert result["scans"] is None
     assert result["racks"] is None
-    assert len(session.calls) == 2
+    assert len(session.calls) == 1
     assert not any("sorting_task" in call[1] for call in session.calls if call[0] == "scalars")
 
 
@@ -470,7 +471,7 @@ async def test_snapshot_shows_recent_bin_moves_when_return_queue_is_empty(db):
         )
     await db.flush()
 
-    snapshot = await read_snapshot(db, line.id, {"inlet", "outlet"})
+    snapshot = await read_snapshot(db, line, {"inlet", "outlet"})
 
     assert snapshot["outlet"]["bins"] == []
     assert snapshot["outlet"]["return_batch"] is None
@@ -518,6 +519,6 @@ async def test_outlet_lists_unallocated_arrived_bins_in_fifo_order(db):
         )
     await db.flush()
 
-    snapshot = await read_snapshot(db, line.id, {"outlet"})
+    snapshot = await read_snapshot(db, line, {"outlet"})
 
     assert [row["bin_code"] for row in snapshot["outlet"]["bins"]] == ["BIN-3", "BIN-6"]
