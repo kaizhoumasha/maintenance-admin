@@ -338,12 +338,11 @@ class WorkPlans:
             round_.wait_recorded_at_ms = now_ms
             round_.retry_after_ms = data["retry_after_ms"]
             round_.next_eligible_at_ms = now_ms + data["retry_after_ms"]
-            last_source_wait = bool(
+            if (
                 inbound
                 and expected["source_racks"] == []
                 and await self._last_inbound_source_wait_ready(session, subject)
-            )
-            if last_source_wait:
+            ):
                 subject.terminal_basis = {
                     "kind": "SOURCE_RACKS_EXHAUSTED",
                     "round_id": round_.id,
@@ -417,9 +416,9 @@ class WorkPlans:
                 )
             )
         )
-        if not members:
-            return True
-        if all(not member.rack_job_id and not member.preparation_action_id for member in members):
+        if not members or all(
+            not member.rack_job_id and not member.preparation_action_id for member in members
+        ):
             return True
         for member in members:
             if not member.rack_job_id or not member.preparation_action_id:

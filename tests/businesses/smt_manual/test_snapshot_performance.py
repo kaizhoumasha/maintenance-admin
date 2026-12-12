@@ -1,7 +1,9 @@
 import json
 from datetime import UTC, datetime
+from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 
@@ -164,6 +166,7 @@ async def test_scan_history_fixture_keeps_command_event_result_order():
 
     assert [item["kind"] for item in scans[0]["interactions"]] == ["RESULT", "EVENT"]
     result = scans[0]["interactions"][0]
+    assert result["body"] == fixture["command"]["input"]
     assert result["wes_request"] == fixture["command"]["input"]
     assert result["ecs_result"] == fixture["result"]["response"]
     assert result["ecs_ack"] is None
@@ -219,6 +222,7 @@ async def test_scan_history_reads_active_ecs_http_projection():
 
     assert [item["kind"] for item in scans[0]["interactions"]] == ["RESULT", "EVENT"]
     result = scans[0]["interactions"][0]
+    assert result["body"] == {"device_code": "SCAN-1"}
     assert result["wes_request"] == {"device_code": "SCAN-1"}
     assert result["ecs_ack"] == {"code": 200, "message": "ACK"}
     assert result["ecs_result"] == {"result": "SUCCESS"}
@@ -241,3 +245,117 @@ async def test_rack_snapshot_has_empty_buckets_without_jobs():
 
     assert racks == {"FIVE_RACK": [], "TRANSFER_RACK": [], "RETURN_RACK": []}
     assert revision == "0"
+
+
+@pytest.mark.asyncio
+async def test_rack_action_reports_original_transport_exchange_times(db):
+    from app.businesses.smt_manual.snapshot import _racks
+    from app.models import TransportHttpExchange, TransportTask
+
+    task_id = "transport-rack-enter"
+    db.add(
+        TransportTask(
+            submission_exchange_id=uuid4(),
+            client_request_id="rack-enter",
+            transport_task_id=task_id,
+            operation_id="submit-rack-enter",
+            kind="RACK_MOVE",
+            input_digest="a" * 64,
+            workline_id="KT16",
+            created_at=datetime.fromtimestamp(1, UTC),
+            applied_result_receipt_id=5,
+        )
+    )
+    wire = b"{}"
+
+    def exchange(kind, seconds, **fields):
+        at = datetime.fromtimestamp(seconds, UTC)
+        row = TransportHttpExchange(
+            id=uuid4(),
+            transport_task_id=task_id,
+            task_match_state="MATCHED",
+            interaction_kind=kind,
+            initiator="WES" if kind == "SUBMIT" else "PEER",
+            traffic_source="PEER",
+            started_at=at,
+            finished_at=at,
+            http_method="POST",
+            endpoint_path="/transport",
+            attempt_state="RESPONSE_PREPARED",
+            request_wire=wire,
+            request_wire_state="FULL",
+            request_wire_sha256=sha256(wire).hexdigest(),
+            request_wire_bytes=len(wire),
+            **fields,
+        )
+        db.add(row)
+        return row.id
+
+    submit_id = exchange(
+        "SUBMIT",
+        2,
+        message_id=4,
+        lease_id="lease-1",
+        protocol_verdict="DELIVERED",
+        response_observed_at=datetime.fromtimestamp(3, UTC),
+        response_wire_state="PURGED",
+    )
+    exchange("SUBMIT", 4, message_id=99, lease_id="other-lease", response_wire_state="UNAVAILABLE")
+    report_id = exchange(
+        "RESULT_CALLBACK",
+        5,
+        receipt_id=5,
+        handling_outcome="ACCEPTED",
+        response_wire_state="UNAVAILABLE",
+    )
+    exchange(
+        "RESULT_CALLBACK",
+        6,
+        receipt_id=5,
+        handling_outcome="REPLAYED",
+        response_wire_state="UNAVAILABLE",
+    )
+    exchange(
+        "RESULT_CALLBACK",
+        7,
+        receipt_id=7,
+        handling_outcome="ACCEPTED",
+        response_wire_state="UNAVAILABLE",
+    )
+    await db.flush()
+
+    job = SimpleNamespace(
+        id="job",
+        point="KT16",
+        rack_id="R1",
+        initial_face="270",
+        facts_revision=1,
+        actual_face="270",
+        actual_position=None,
+    )
+    action = SimpleNamespace(
+        job_id=job.id,
+        kind="ENTER",
+        transport_task_id=task_id,
+        submit_message_id=4,
+    )
+
+    class Session:
+        execute = db.execute
+
+        async def scalars(self, statement):
+            params = statement.compile().params.values()
+            if "KT16" in params:
+                return _ScalarResult([job])
+            return _ScalarResult([action] if job.id in params or [job.id] in params else [])
+
+    line = SimpleNamespace(id=3, position_bindings={"FIVE_RACK": "KT16"})
+    racks, _ = await _racks(Session(), line)
+
+    assert racks["FIVE_RACK"][0].enter.model_dump() == {
+        "submit": {
+            "request": {"at_ms": 2000, "exchange_id": submit_id},
+            "response": {"at_ms": 3000, "exchange_id": None},
+        },
+        "callback": {"at_ms": 5000, "exchange_id": report_id},
+    }

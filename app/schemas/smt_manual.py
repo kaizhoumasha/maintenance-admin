@@ -1,4 +1,5 @@
 from typing import Literal
+from uuid import UUID
 
 from pydantic import BaseModel, Field
 
@@ -38,14 +39,19 @@ class SmtManualScan(BaseModel):
     interactions: list[dict] = Field(default_factory=list)
 
 
+class SmtManualRackInteraction(BaseModel):
+    at_ms: int | None
+    exchange_id: UUID | None
+
+
+class SmtManualRackSubmit(BaseModel):
+    request: SmtManualRackInteraction
+    response: SmtManualRackInteraction | None = None
+
+
 class SmtManualRackAction(BaseModel):
-    dispatch: Literal["none", "sending", "failed", "uncertain", "accepted"] = "none"
-    arrival: Literal["none", "waiting", "arrived", "time_unavailable"] = "none"
-    dispatched_at_ms: int | None = None
-    arrived_at_ms: int | None = None
-    request: dict | None = None
-    callback: dict | None = None
-    failure: dict | None = None
+    submit: SmtManualRackSubmit | None = None
+    callback: SmtManualRackInteraction | None = None
 
 
 class SmtManualRackRow(BaseModel):

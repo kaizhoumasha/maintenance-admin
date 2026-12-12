@@ -17,7 +17,6 @@ from app.diagnostics import log_exception
 from app.integrations.ecs_callback import EventApplicationRef
 from app.integrations.ecs_command.contracts import PauseReason
 from app.integrations.ecs_command.service import CommandOwner
-from app.integrations.wms_request.adapter import MOCK_DECISIONS_TARGET
 from app.models import Device, WorkLine
 from app.reliable.lifecycle import EvidencePersistenceError, database_failure_code
 from app.services.workline_service import business_configuration_issue
@@ -47,7 +46,6 @@ from .models import RackPreparation, Reel, ReelEvent, ReelOperation
 OWNER = CommandOwner(DEFINITION.code)
 COMMANDS = {"ENTRY": ApplyPkgDecision, "COUNT": ApplyCountDecision, "VERIFY": ApplyVerifyDecision}
 TIMEOUTS = {"COUNT_REQUIRED": 70000, "BYPASS_COUNT": 25000, "NG": 20000}
-MOCK_FACTS_TARGET = "xray-mock-wms-facts"
 logger = logging.getLogger(__name__)
 
 
@@ -57,13 +55,13 @@ def old_barcode(payload: dict) -> str | None:
 
 class XrayService:
     def __init__(
-        self, capabilities: Capabilities, transit_targets, requests, racks, mock_worklines=()
+        self, capabilities: Capabilities, transit_targets, requests, racks, wms_targets=None
     ):
         self.capabilities = capabilities
         self.transit_targets = transit_targets
         self.requests = requests
         self.racks = racks
-        self.mock_worklines = frozenset(mock_worklines)
+        self.wms_targets = wms_targets or {}
         self.components = {"rack_dispatch": racks.dispatch}
         self.clock = lambda: datetime.now(UTC)
 
@@ -807,9 +805,7 @@ class XrayService:
         rack_basis=None,
     ):
         identity = str(uuid7())
-        explicit_target = None
-        if reel.workline_code in self.mock_worklines:
-            explicit_target = MOCK_FACTS_TARGET if stage == "REPORT" else MOCK_DECISIONS_TARGET
+        explicit_target = self.wms_targets.get(reel.workline_code, {}).get(operation)
         reference = await self.capabilities.wms.send(
             session, payload, operation_id=identity, explicit_target=explicit_target
         )

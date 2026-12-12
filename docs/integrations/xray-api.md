@@ -1707,12 +1707,12 @@ ECS 对已接纳命令提供跨重启的接纳及结果恢复保证。同号同�
 
 #### XRAY-DEMO 固定测试数据
 
-合成固定值收录于 [专用 MOCK 配置](../../deploy/xray-wms-mock.example.env)，仅用于 `XRAY-DEMO` 接口联调。五层固定架为 `DEMO-RACK`，WES 工作位和 MOCK 的 `PUT_TO_RACK.target.location_id` 均为 `DEMO-RACK-POINT`。厚度和格位坐标为测试输入。
+合成固定值收录于 [专用 MOCK 配置](../../deploy/xray-wms-mock.example.env)，仅用于 `XRAY-DEMO` 接口联调。五层固定架为 `610027`，配置 A 面（90°）第 1 行第 1 至 10 列，WES 工作位和 MOCK 的 `PUT_TO_RACK.target.location_id` 均为 `DEMO-RACK-POINT`。厚度和格位坐标为测试输入。
 
 | 完整原码 | `reel_diameter` | `reel_thickness` | `rack_face` | `slot_id` | `rack_layer` | `rack_column` |
 | --- | --- | --- | --- | --- | --- | --- |
-| `PTEST-PART-01,Q3000,MTEST-MPN-01,D260101,LTEST-LOT-01,STEST-SERIAL-01` | 7 | 8.1 mm | A | A-03 | 2 | 3 |
-| `PTEST-PART-02,Q50000,MTEST-MPN-02,D260102,LTEST-LOT-02,STEST-SERIAL-02` | 7 | 9.2 mm | A | A-04 | 2 | 4 |
+| `PTEST-PART-01,Q3000,MTEST-MPN-01,D260101,LTEST-LOT-01,STEST-SERIAL-01` | 7 | 8.1 mm | A | A-09 | 1 | 9 |
+| `PTEST-PART-02,Q50000,MTEST-MPN-02,D260102,LTEST-LOT-02,STEST-SERIAL-02` | 7 | 9.2 mm | A | A-10 | 1 | 10 |
 
 | 接口 | 联调值 |
 | --- | --- |
@@ -1739,7 +1739,7 @@ ECS 对已接纳命令提供跨重启的接纳及结果恢复保证。同号同�
 
 清点标签的 `QQTYPC` 使用 WES 转发的设备实测 `actual_qty`，包括 0。完整条码可提供料号、厂家料号、日期和批次。短码等其他格式的原码使用测试占位值 `TEST-PART`、`TEST-MPN`、`260101`、`TEST-LOT`，原码和生成的 `SPKG` 仍关联到同一工作线。
 
-启用前，使用已启用该随机配置的本地联调环境，确认 `DATABASE_URL` 指向已完成应用迁移的目标数据库，再运行一次 `uv run python -m app.businesses.xray.mock_storage`。在已配置的容器或 Python 运行环境中，可直接运行 `python -m app.businesses.xray.mock_storage`。该命令创建随机模式保存原决定和发标记录的专用表，表由联调环境独立初始化，无需新增 Alembic 版本。
+启用前，使用已启用该随机配置的本地联调环境，确认 `DATABASE_URL` 指向已完成应用迁移的目标数据库，再运行一次 `uv run python -m app.xray_mock.mock_storage`。在已配置的容器或 Python 运行环境中，可直接运行 `python -m app.xray_mock.mock_storage`。该命令创建随机模式保存原决定和发标记录的专用表，表由联调环境独立初始化，无需新增 Alembic 版本。
 
 #### 共用路由与重发
 

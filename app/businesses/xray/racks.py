@@ -78,15 +78,17 @@ class PointState:
 
 
 class XrayRacks:
-    def __init__(self, dispatch: RackDispatch, configs: dict[str, RackPoint], mock_targets=None):
+    def __init__(
+        self, dispatch: RackDispatch, configs: dict[str, RackPoint], fixed_rack_authorizers=None
+    ):
         self.dispatch = dispatch
         self.configs = configs
-        self.mock_targets = mock_targets or {}
+        self.fixed_rack_authorizers = fixed_rack_authorizers or {}
         if any(
-            config.fixed_test_rack and line not in self.mock_targets
+            config.fixed_test_rack and line not in self.fixed_rack_authorizers
             for line, config in configs.items()
         ):
-            raise ValueError("Fixed X-Ray test racks require the local X-Ray WMS mock")
+            raise ValueError("Fixed X-Ray test racks require an authorization policy")
 
     async def lock_point(self, session, line, arm):
         if not line or not line.is_enabled or line.business_code != OWNER:
@@ -205,12 +207,8 @@ class XrayRacks:
         code = point.config.location_code
         fixed = point.config.fixed_test_rack
         if fixed:
-            if (
-                plan["result"] != "ACCEPT"
-                or location["rack_id"] != fixed
-                or plan.get("target_preparation") is not None
-                or plan != self.mock_targets[reel.workline_code].get(barcode)
-            ):
+            authorize = self.fixed_rack_authorizers[reel.workline_code]
+            if not authorize(barcode, plan, fixed):
                 return "FIXED_TEST_RACK_TARGET_MISMATCH", None
             if await self.dispatch.has_conflicting_responsibility(
                 session, point=code, rack_id=fixed

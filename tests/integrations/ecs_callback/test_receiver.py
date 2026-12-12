@@ -76,17 +76,15 @@ async def test_receipts_are_searchable_by_original_device_without_truncation(
         from app.models import CallbackReceipt
 
         receipt_table = CallbackReceipt
-    for code in codes:
-        matches = list(
-            await session.scalars(
-                select(receipt_table)
-                .where(
-                    (receipt_table.active.is_(True)),
+        for code in codes:
+            matches = list(
+                await session.scalars(
+                    select(receipt_table)
+                    .where(receipt_table.active.is_(True))
+                    .filter_by(device_code=code)
                 )
-                .filter_by(device_code=code)
             )
-        )
-        assert len(matches) == 1 and matches[0].device_code == code
+            assert len(matches) == 1 and matches[0].device_code == code
 
 
 @pytest.mark.parametrize("code", ["D\x00", "D\ud800"])
