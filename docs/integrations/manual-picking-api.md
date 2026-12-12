@@ -23,9 +23,9 @@
 
 ## SMT 手工工作线只读快照
 
-管理员可通过 `GET /api/v1/work-lines/{workline_id}/smt-manual` 查看指定 SMT 手工工作线的只读运行快照。接口要求管理员身份及 `asset:workline:read` 权限，工作线必须属于 `smt_manual` 业务。`scripts.seed_admin` 会写入 `Runtime → 人工作业` 菜单，使用同一权限。
+管理员可通过 `GET /api/v1/work-lines/{workline_id}/sorting-task` 查看 SMT 工作线的只读运行快照。接口要求管理员身份及 `asset:workline:read` 权限。后端根据工作线所属业务返回 `business_code` 为 `smt_manual` 或 `smt_auto` 的快照。`scripts.seed_admin` 会写入 `Runtime → 人工作业` 菜单，使用同一权限。
 
-可选的 `sections` 查询参数用于部分刷新，值为逗号分隔的 `task`、`positions`、`scans`、`inlet`、`outlet`、`racks`。省略参数时返回全部区域，空值或未知区域返回参数校验错误。响应区域按同一 PostgreSQL `REPEATABLE READ`、只读事务读取，任务和货架动作查询使用有界分页。完整快照的空区域固定返回空数组或空对象，部分刷新未请求的区域返回 `null`。
+手工快照的可选 `sections` 查询参数用于部分刷新，值为逗号分隔的 `task`、`positions`、`scans`、`inlet`、`outlet`、`racks`。省略参数时返回全部区域，空值或未知区域返回参数校验错误。响应区域按同一 PostgreSQL `REPEATABLE READ`、只读事务读取，任务和货架动作查询使用有界分页。完整快照的空区域固定返回空数组或空对象，部分刷新未请求的区域返回 `null`。
 
 `task` 区域同时返回当前任务和最近结束任务 `recent_task`。最近结束任务只包含 `COMPLETED`、`CANCELLED`，并返回 `closed_at_ms` 与取消原因。该终态身份和时间参与 `snapshot_revision.task`。
 
@@ -34,10 +34,22 @@
 `outlet.return_batch` 返回当前批次成员的顺序、箱号、状态和目标槽位，并显式回显 `history_limit=10` 与 `current_batch_limit=4`。出口 `bins` 是最多 10 条回流历史，当前批次成员最多 4 箱。
 
 ```text
-GET /api/v1/work-lines/17/smt-manual?sections=task,positions,racks
+GET /api/v1/work-lines/17/sorting-task?sections=task,positions,racks
 ```
 
 该接口只提供数据库事实投影。HTTP 成功、快照读取完成和各区域存在不代表设备、WMS 或 ECS 已确认应用，也不代表现场物理完成。快照合同与查询性能覆盖见[SMT 手工测试记录](../testing/smt-manual.md#snapshot-readonly-api)。
+
+前后端须在同一次发布切换中更新。发布时验证手工作业页通过 `/sorting-task` 成功读取快照，旧 `/smt-manual` 地址返回 404。回退时同步回退前后端。
+
+### SMT 自动工作线
+
+自动线支持 `sections=task,positions,work`。省略参数时返回全部三个区域，部分刷新时未请求的区域返回 `null`。
+
+- `task` 与 `recent_task` 沿用任务摘要。工作线的业务类型由响应字段 `business_code` 标识。
+- `positions` 显示工作线绑定的设备角色和位置。
+- ECS 已确认放盘失败时，盘料阶段为 `PUT_FAILED`。如原命令需要对账，`waiting_for` 为 `RECONCILIATION`。
+- `work.groups` 按原任务及料箱作业或来源架准备动作组织，包括仍在收尾的旧任务。盘料各自提供阶段、等待对象和原命令、决策、报告标识。货架与回流摘要在 `work.rack_jobs` 和 `work.returns`。
+- `work.per_resource_limit` 是每类资源的读取上限。达到上限并存在更多记录时，`work.truncated` 为 `true`。原始报文继续通过现有集成历史权限和审计入口读取。
 
 ## 目录
 

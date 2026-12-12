@@ -7,10 +7,17 @@ from sqlalchemy.orm import aliased
 
 from app.businesses._components.bin_roller.models import BinReturn
 from app.businesses._components.rack_dispatch.models import RackAction, RackJob
-from app.businesses._components.sorting_task.models import SortingTaskRecord
+from app.businesses._components.sorting_task.snapshot import (
+    parse_sections as parse_snapshot_sections,
+)
+from app.businesses._components.sorting_task.snapshot import (
+    read_task_summary,
+)
+from app.businesses._components.sorting_task.snapshot import (
+    snapshot_revision as _revision,
+)
 from app.businesses.smt_manual.models import ManualBin
 from app.core.clock import unix_ms
-from app.core.errors import AppError, ErrorCode
 from app.models import (
     Device,
     EcsCommand,
@@ -27,110 +34,12 @@ from app.schemas.smt_manual import SmtManualPosition, SmtManualRackAction, SmtMa
 
 SECTIONS = frozenset(("task", "positions", "scans", "inlet", "outlet", "racks"))
 RACK_POINTS = ("FIVE_RACK", "TRANSFER_RACK", "RETURN_RACK")
-MAX_OPEN_TASKS = 1001
 MAX_HISTORY_BINS = 10
 MAX_CURRENT_RETURN_MEMBERS = 4
 
 
 def parse_sections(value: str | None) -> set[str] | None:
-    if value is None:
-        return None
-    sections = {part.strip() for part in value.split(",") if part.strip()}
-    if not sections or not sections <= SECTIONS:
-        raise AppError(ErrorCode.INVALID_REQUEST, "快照区域参数无效")
-    return sections
-
-
-def _revision(*values) -> str:
-    return ":".join(str(value) for value in values)
-
-
-async def _context(session, workline_id: int):
-    line = await session.get(WorkLine, workline_id)
-    if line is None or line.business_code != "smt_manual":
-        raise AppError(ErrorCode.NOT_FOUND, "人工作业工作线不存在")
-    positions = list(
-        (
-            await session.scalars(
-                select(WorkLinePosition)
-                .where(WorkLinePosition.work_line_id == workline_id)
-                .order_by(WorkLinePosition.id)
-            )
-        ).all()
-    )
-    return line, positions
-
-
-async def _task(session, workline_id: int):
-    open_filter = (
-        SortingTaskRecord.work_line_id == workline_id,
-        SortingTaskRecord.status.in_(("QUEUED", "PREPARING", "EXECUTING")),
-    )
-    open_tasks = list(
-        (
-            await session.scalars(
-                select(SortingTaskRecord)
-                .where(*open_filter)
-                .order_by(
-                    case(
-                        (SortingTaskRecord.status.in_(("PREPARING", "EXECUTING")), 0),
-                        else_=1,
-                    ),
-                    SortingTaskRecord.issued_timestamp,
-                    SortingTaskRecord.dispatch_sequence,
-                    SortingTaskRecord.task_id,
-                )
-                .limit(MAX_OPEN_TASKS)
-            )
-        ).all()
-    )
-    selected = open_tasks[0] if open_tasks else None
-    open_count = len(open_tasks)
-    count_capped = open_count == MAX_OPEN_TASKS
-    payload = None
-    if selected:
-        payload = {
-            "task_id": selected.task_id,
-            "business_type": selected.business_type,
-            "status": selected.status,
-            "issued_timestamp": selected.issued_timestamp,
-            "other_open_count": max(0, open_count - 1),
-            "other_open_count_capped": count_capped,
-        }
-    revision = _revision(
-        selected.task_id if selected else "none",
-        selected.queue_revision if selected else 0,
-        selected.plan_revision if selected else 0,
-        selected.status if selected else "none",
-        open_count,
-        count_capped,
-    )
-    return payload, selected.task_id if selected else None, bool(open_count), revision
-
-
-async def _recent_task(session, workline_id: int):
-    task = await session.scalar(
-        select(SortingTaskRecord)
-        .where(
-            SortingTaskRecord.work_line_id == workline_id,
-            SortingTaskRecord.status.in_(("COMPLETED", "CANCELLED")),
-        )
-        .order_by(
-            SortingTaskRecord.closed_at_ms.desc().nullslast(),
-            SortingTaskRecord.task_id.desc(),
-        )
-        .limit(1)
-    )
-    if task is None:
-        return None
-    return {
-        "task_id": task.task_id,
-        "business_type": task.business_type,
-        "status": task.status,
-        "issued_timestamp": task.issued_timestamp,
-        "closed_at_ms": task.closed_at_ms,
-        "cancel_reason": task.cancel_reason,
-    }
+    return parse_snapshot_sections(value, SECTIONS)
 
 
 async def _positions(session, line, positions, *, include_racks: bool):
@@ -773,23 +682,26 @@ async def _bin_moves(session, workline_id: int, *, inlet: bool):
     return moves, sha256(repr(moves).encode()).hexdigest()
 
 
-async def read_snapshot(session, workline_id: int, sections: set[str] | None):
-    selected = sections or set(SECTIONS)
-    line, position_rows = await _context(session, workline_id)
-    task = task_id = task_open = task_revision = None
-    recent_task = None
+async def read_snapshot(session, line: WorkLine, sections: set[str] | None):
+    selected = sections or SECTIONS
+    workline_id = line.id
+    task = task_id = task_open = recent_task = None
     positions = scans = inlet = outlet = racks = None
     revisions = {}
     if "task" in selected or "racks" in selected:
-        task, task_id, task_open, task_revision = await _task(session, workline_id)
-        recent_task = await _recent_task(session, workline_id)
-        revisions["task"] = _revision(
-            task_revision,
-            recent_task["task_id"] if recent_task else "none",
-            recent_task["status"] if recent_task else "none",
-            recent_task["closed_at_ms"] if recent_task else None,
+        task, recent_task, task_id, task_open, revisions["task"] = await read_task_summary(
+            session, workline_id, business_code=line.business_code
         )
     if "positions" in selected or "racks" in selected:
+        position_rows = list(
+            (
+                await session.scalars(
+                    select(WorkLinePosition)
+                    .where(WorkLinePosition.work_line_id == workline_id)
+                    .order_by(WorkLinePosition.id)
+                )
+            ).all()
+        )
         positions, position_revision = await _positions(
             session, line, position_rows, include_racks="racks" in selected
         )
@@ -806,7 +718,7 @@ async def read_snapshot(session, workline_id: int, sections: set[str] | None):
         outlet, outlet_revision = await _outlet(session, workline_id)
         outlet["bin_moves"], moves_revision = await _bin_moves(session, workline_id, inlet=False)
         revisions["outlet"] = _revision(outlet_revision, moves_revision)
-    all_loaded = selected == set(SECTIONS)
+    all_loaded = selected == SECTIONS
     outstanding = None
     if all_loaded:
         open_rack = await session.scalar(
