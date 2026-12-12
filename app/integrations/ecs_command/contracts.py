@@ -74,6 +74,12 @@ class ResultEnvelope(BaseModel):
 
 
 @dataclass(frozen=True)
+class TriggerResult:
+    command_code: str
+    applied_result_id: str
+
+
+@dataclass(frozen=True)
 class CommandView:
     command_code: str
     status: str
@@ -85,6 +91,7 @@ class CommandView:
     message_id: int | None = field(default=None, kw_only=True)
     task_type: str | None = field(default=None, kw_only=True)
     device_code: str | None = field(default=None, kw_only=True)
+    applied_result_id: str | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True)

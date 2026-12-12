@@ -137,16 +137,15 @@ def require_component(ctx, key: str) -> object:
 
 
 def bind_callback_business(ctx, business_code: str) -> None:
-    """Bind a shared callback to the business established from its original record."""
+    """Bind a callback to a formal business target before the receiver saves its owner."""
     from app.integrations.wms_callback.registry import Rejected
 
-    runtime = require_runtime(ctx)
     target = catalog.input_target(business_code, ("wms_callback", ctx.operation, None))
     if (
         target is None
         or target.source != ctx.registration_source
-        or business_code not in runtime.services
         or (ctx.business_code is not None and ctx.business_code != business_code)
+        or (target.component_key is not None and business_code not in require_runtime(ctx).services)
     ):
         raise Rejected("INVALID_EVIDENCE")
     ctx._business_binding.business_code = business_code

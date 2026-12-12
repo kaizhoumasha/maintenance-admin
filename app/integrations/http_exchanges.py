@@ -19,9 +19,14 @@ from app.models.http_exchange import (
     WmsHttpExchange,
     http_projection_pending,
 )
-from app.models.integration_runtime import RuntimeRetentionHold
+from app.models.integration_runtime import (
+    EcsCommand,
+    EcsResultEvidence,
+    RuntimeRetentionHold,
+)
 from app.models.reliable import ReliableMessage
 from app.reliable.store import TERMINAL
+from app.reliable.types import MessageStatus
 
 logger = logging.getLogger(__name__)
 
@@ -703,6 +708,55 @@ async def capture_status(factory, *, origin, request, started_at, result, reason
     await save_observation(factory, EcsHttpExchange, values)
 
 
+def _retained_command_trace(exchange, cutoff):
+    if exchange is TransportHttpExchange:
+        return false()
+    command = EcsCommand.__table__
+    chain = command.alias("retained_trace_command")
+    retained = or_(
+        chain.c.created_at >= cutoff,
+        chain.c.status.not_in(("SUCCEEDED", "FAILED", "REJECTED", "EXPIRED"))
+        & or_(
+            chain.c.delivery_status != MessageStatus.ABANDONED,
+            chain.c.dispatch_started_at.is_not(None),
+        ),
+        chain.c.needs_reconciliation.is_(True),
+    )
+    source = (
+        select(chain.c.command_code)
+        .where(chain.c.source_event_receipt_id == exchange.receipt_id, retained)
+        .exists()
+    )
+    if exchange is EcsHttpExchange:
+        evidence = EcsResultEvidence.__table__
+        result = (
+            select(command.c.command_code)
+            .join(evidence, evidence.c.command_code == command.c.command_code)
+            .where(
+                command.c.command_code == exchange.command_code,
+                evidence.c.receipt_id == exchange.receipt_id,
+                evidence.c.applied.is_(True),
+                select(chain.c.command_code)
+                .where(
+                    or_(
+                        chain.c.source_event_receipt_id == command.c.source_event_receipt_id,
+                        chain.c.trigger_command_code == command.c.command_code,
+                    ),
+                    retained,
+                )
+                .exists(),
+            )
+            .exists()
+        )
+        source = or_(source, result)
+    return (
+        exchange.receipt_id.is_not(None)
+        & exchange.replayed_from_id.is_(None)
+        & (exchange.handling_outcome == "ACCEPTED")
+        & source
+    )
+
+
 async def cleanup_exchanges(factory, days, *, now=None, limit=500):
     cutoff = (now or datetime.now(UTC)) - timedelta(days=days)
     attempt = ReliableDeliveryAttempt
@@ -745,6 +799,7 @@ async def cleanup_exchanges(factory, days, *, now=None, limit=500):
                         model.started_at < cutoff,
                         model.finished_at.is_not(None),
                         model.message_id.is_(None),
+                        ~func.coalesce(_retained_command_trace(model, cutoff), false()),
                     )
                     .order_by(model.started_at, model.id)
                     .limit(limit)

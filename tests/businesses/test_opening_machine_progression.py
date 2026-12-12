@@ -1,5 +1,6 @@
 from datetime import UTC, datetime
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -12,8 +13,11 @@ from app.businesses.opening_machine.service import OpeningMachineService
 
 
 class _Session:
-    def __init__(self, task):
+    def __init__(self, task, *, line=None, action=None):
         self.task = task
+        self.line = line
+        self.action = action
+        self.added = []
 
     async def __aenter__(self):
         return self
@@ -24,34 +28,18 @@ class _Session:
     def begin(self):
         return self
 
+    async def execute(self, query):
+        return SimpleNamespace(
+            all=lambda: [SimpleNamespace(id=self.task.task_id, workline_code="OPEN-LINE-01")]
+        )
+
     async def scalars(self, query):
+        if query.column_descriptions[0]["name"] == "WorkLine":
+            return [self.line] if self.line is not None else []
         return SimpleNamespace(all=lambda: [self.task])
 
-
-class _StartedSession:
-    def __init__(self, task, cartons, line):
-        self.task = task
-        self.cartons = cartons
-        self.line = line
-        self.added = []
-        self._scalars_calls = 0
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, *args):
-        return False
-
-    def begin(self):
-        return self
-
-    async def scalars(self, query):
-        self._scalars_calls += 1
-        values = [self.task] if self._scalars_calls == 1 else self.cartons
-        return SimpleNamespace(all=lambda: values)
-
     async def scalar(self, query):
-        return self.line
+        return self.action
 
     def add(self, value):
         self.added.append(value)
@@ -112,8 +100,8 @@ def test_opening_machine_reads_all_declared_position_bindings():
     assert OpeningMachineService._positions(SimpleNamespace(position_bindings={})) is None
 
 
-@pytest.mark.asyncio
-async def test_scan_pending_reads_positions_into_pick_and_put_intent():
+@pytest.mark.parametrize("follow_up", [False, True])
+async def test_scan_pending_reads_positions_into_pick_and_put_intent(follow_up):
     task = SimpleNamespace(
         task_id="OPEN-002",
         workline_code="OPEN-LINE-01",
@@ -125,16 +113,12 @@ async def test_scan_pending_reads_positions_into_pick_and_put_intent():
         pending=True,
         started_operation_id="start-op",
         started_message_id=42,
-        upper_carton_id=None,
+        source_event_receipt_id=101,
+        upper_carton_id="U001" if follow_up else None,
         lower_carton_id=None,
     )
-    upper = SimpleNamespace(
-        carton_id="U001", cover_type="UPPER", product_code="548", state="AVAILABLE", available_pcs=4
-    )
-    lower = SimpleNamespace(
-        carton_id="L001", cover_type="LOWER", product_code="548", state="AVAILABLE", available_pcs=4
-    )
     line = SimpleNamespace(
+        line_code=task.workline_code,
         device_bindings={"ARM01": "OP-ARM01"},
         position_bindings={
             "UPPER_SOURCE": "STATION_A",
@@ -147,7 +131,8 @@ async def test_scan_pending_reads_positions_into_pick_and_put_intent():
             "OUTPUT_STATION": "STATION_OUTPUT01",
         },
     )
-    session = _StartedSession(task, [upper, lower], line)
+    action = SimpleNamespace(state="SENT", command_code="upper", carton_id="U001")
+    session = _Session(task, line=line, action=action if follow_up else None)
     sent = {}
 
     async def create(session, **kwargs):
@@ -157,7 +142,16 @@ async def test_scan_pending_reads_positions_into_pick_and_put_intent():
     service = OpeningMachineService(
         SimpleNamespace(
             session_factory=lambda: session,
-            ecs=SimpleNamespace(create=create),
+            ecs=SimpleNamespace(
+                create=create,
+                get_command=lambda *args, **kwargs: _async_value(
+                    SimpleNamespace(
+                        command_code="upper",
+                        applied_result_id="upper-result",
+                        result={"result": "SUCCESS"},
+                    )
+                ),
+            ),
             wms=SimpleNamespace(),
         ),
         TaskStarted,
@@ -165,7 +159,13 @@ async def test_scan_pending_reads_positions_into_pick_and_put_intent():
 
     assert await service.scan_pending() == 1
     assert sent["device_code"] == "OP-ARM01"
-    assert sent["command"].source.location_id == "STATION_A"
+    assert sent["source_event_receipt_id"] == 101
+    if follow_up:
+        assert sent["trigger_result"].command_code == "upper"
+        assert sent["trigger_result"].applied_result_id == "upper-result"
+    else:
+        assert sent["trigger_result"] is None
+    assert sent["command"].source.location_id == ("STATION_B" if follow_up else "STATION_A")
     assert sent["command"].target.location_id == "STATION_INPUT01"
     assert "carton_id" not in sent["command"].model_dump()
 
@@ -186,18 +186,14 @@ async def test_scan_completed_fills_carton_id_after_pick_and_put():
         task_id="OPEN-002", state="STARTED", upper_carton_id=None, lower_carton_id=None
     )
 
-    class Session:
-        def __init__(self):
-            self.calls = 0
-
-        async def scalar(self, query):
-            self.calls += 1
-            return action if self.calls == 1 else task
+    session = SimpleNamespace(scalar=AsyncMock(side_effect=[action.task_id, task, action]))
 
     notes = []
     ctx = SimpleNamespace(
-        session=Session(),
-        device_code="OP-ARM01",
+        session=session,
+        device_code="OP-ARM02",
+        binding=SimpleNamespace(device_bindings={"ARM01": "OP-ARM01"}),
+        work_line_id=1,
         note=lambda *args, **kwargs: notes.append(args),
     )
     await scan_completed(
@@ -210,13 +206,13 @@ async def test_scan_completed_fills_carton_id_after_pick_and_put():
     assert notes == []
 
 
-@pytest.mark.asyncio
-async def test_scan_completed_ignores_terminal_action_from_wrong_device():
+@pytest.mark.parametrize("state,arm01", [("FAILED", "OP-ARM01"), ("SENT", "OTHER-ARM01")])
+async def test_scan_completed_requires_active_action_from_bound_arm01(state, arm01):
     action = SimpleNamespace(
         id="action-1",
         task_id="OPEN-002",
         kind="PICK_AND_PUT",
-        state="FAILED",
+        state=state,
         carton_id=None,
         command_code="cmd-1",
         device_code="OP-ARM01",
@@ -224,13 +220,12 @@ async def test_scan_completed_ignores_terminal_action_from_wrong_device():
     )
     notes = []
 
-    class Session:
-        async def scalar(self, query):
-            return action
-
+    task = SimpleNamespace(state="STARTED")
     ctx = SimpleNamespace(
-        session=Session(),
+        session=SimpleNamespace(scalar=AsyncMock(side_effect=[action.task_id, task, action])),
         device_code="OP-ARM02",
+        binding=SimpleNamespace(device_bindings={"ARM01": arm01}),
+        work_line_id=1,
         note=lambda *args, **kwargs: notes.append(args),
     )
     await scan_completed(
@@ -266,41 +261,7 @@ async def test_scan_pending_waits_for_pick_result_before_next_cover():
         sequence_no=1,
         carton_id=None,
     )
-    line = SimpleNamespace(
-        device_bindings={"ARM01": "OP-ARM01"},
-        position_bindings={
-            "UPPER_SOURCE": "STATION_A",
-            "LOWER_SOURCE": "STATION_B",
-            "CARTON_INLET": "STATION_INPUT01",
-            "CARTON_SCAN": "STATION_SCAN1",
-            "PICKING_STATION": "STATION_CCD",
-            "REMAINING_BUFFER": "STATION_REMAININGBUFFER1",
-            "NG_BUFFER": "STATION_NGBUFFER1",
-            "OUTPUT_STATION": "STATION_OUTPUT01",
-        },
-    )
-
-    class Session:
-        def __init__(self):
-            self.scalar_calls = 0
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *args):
-            return False
-
-        def begin(self):
-            return self
-
-        async def scalars(self, query):
-            return SimpleNamespace(all=lambda: [task])
-
-        async def scalar(self, query):
-            self.scalar_calls += 1
-            return action if self.scalar_calls == 1 else line
-
-    session = Session()
+    session = _Session(task, action=action)
     command = SimpleNamespace(result=None)
     service = OpeningMachineService(
         SimpleNamespace(
@@ -335,22 +296,6 @@ async def test_scan_pending_waits_for_scan_after_successful_pick_result_without_
         carton_id=None,
     )
 
-    class Session:
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *args):
-            return False
-
-        def begin(self):
-            return self
-
-        async def scalars(self, query):
-            return SimpleNamespace(all=lambda: [task])
-
-        async def scalar(self, query):
-            return action
-
     created = False
 
     async def create(*args, **kwargs):
@@ -359,7 +304,7 @@ async def test_scan_pending_waits_for_scan_after_successful_pick_result_without_
 
     service = OpeningMachineService(
         SimpleNamespace(
-            session_factory=lambda: Session(),
+            session_factory=lambda: _Session(task, action=action),
             ecs=SimpleNamespace(
                 get_command=lambda *args, **kwargs: _async_value(
                     SimpleNamespace(result={"result": "SUCCESS"})

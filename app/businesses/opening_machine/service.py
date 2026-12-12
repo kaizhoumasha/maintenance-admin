@@ -1,7 +1,7 @@
 from sqlalchemy import select
 
 from app.core.identifiers import uuid7
-from app.integrations.ecs_command.service import CommandOwner
+from app.integrations.ecs_command import CommandOwner, TriggerResult
 from app.models import WorkLine
 
 from .definition import POSITION_ROLES
@@ -28,19 +28,43 @@ class OpeningMachineService:
         if type(limit) is not int or limit < 1:
             raise ValueError("limit must be a positive integer")
         async with self.capabilities.session_factory() as session, session.begin():
-            tasks = list(
-                (
-                    await session.scalars(
-                        select(OpeningTask)
-                        .where(OpeningTask.pending.is_(True))
-                        .order_by(OpeningTask.id)
-                        .limit(limit)
-                        .with_for_update()
-                    )
-                ).all()
+            candidates = (
+                await session.execute(
+                    select(OpeningTask.id, OpeningTask.workline_code)
+                    .where(OpeningTask.pending.is_(True))
+                    .order_by(OpeningTask.id)
+                    .limit(limit)
+                )
+            ).all()
+            if not candidates:
+                return 0
+
+            # ARM02 callbacks and ECS authorization both lock the workline.
+            lines = await session.scalars(
+                select(WorkLine)
+                .where(
+                    WorkLine.line_code.in_({row.workline_code for row in candidates}),
+                    WorkLine.business_code == "opening_machine",
+                    WorkLine.is_enabled.is_(True),
+                )
+                .order_by(WorkLine.id)
+                .with_for_update()
             )
+            lines_by_code = {line.line_code: line for line in lines}
+            tasks = (
+                await session.scalars(
+                    select(OpeningTask)
+                    .where(
+                        OpeningTask.id.in_([row.id for row in candidates]),
+                        OpeningTask.pending.is_(True),
+                    )
+                    .order_by(OpeningTask.id)
+                    .with_for_update()
+                )
+            ).all()
             for task in tasks:
                 action = None
+                trigger_result = None
                 ecs = getattr(self.capabilities, "ecs", None)
                 if ecs is not None and hasattr(ecs, "get_command"):
                     action = await session.scalar(
@@ -72,6 +96,7 @@ class OpeningMachineService:
                     task.pending = True
                     if action.carton_id is None:
                         continue
+                    trigger_result = TriggerResult(command.command_code, command.applied_result_id)
                 if task.state == "STARTING":
                     result = await self.capabilities.wms.get_result(
                         session,
@@ -87,13 +112,7 @@ class OpeningMachineService:
                 if task.state != "STARTED":
                     task.pending = False
                     continue
-                line = await session.scalar(
-                    select(WorkLine).where(
-                        WorkLine.line_code == task.workline_code,
-                        WorkLine.business_code == "opening_machine",
-                        WorkLine.is_enabled.is_(True),
-                    )
-                )
+                line = lines_by_code.get(task.workline_code)
                 positions = self._positions(line)
                 device_code = (line.device_bindings or {}).get("ARM01") if line else None
                 if not positions or not device_code:
@@ -119,6 +138,8 @@ class OpeningMachineService:
                     call_key=call_key,
                     device_code=device_code,
                     timeout_ms=30000,
+                    source_event_receipt_id=task.source_event_receipt_id,
+                    trigger_result=trigger_result,
                     command=PickAndPut(
                         cover_type=cover_type,
                         start_operation_id=task.started_operation_id,

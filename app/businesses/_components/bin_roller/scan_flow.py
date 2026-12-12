@@ -400,6 +400,7 @@ async def create_direction(roller, session, repo, row, point, device_code, comma
         timeout_ms=30000,
         command=command,
         scope=scope,
+        source_event_receipt_id=row[point.lower() + "_event_id"],
     )
     await repo.update(session, key, row["id"], **{column: view.command_code})
     return view.command_code
@@ -421,6 +422,7 @@ async def release_scan2(roller, session, *, arrival_id):
         device_code=event.envelope["device_code"],
         timeout_ms=30000,
         command=MoveForward(bin_code=event.envelope["data"]["bin_code"]),
+        source_event_receipt_id=row["scan2_event_id"],
         scope=ScopeRef(roller.context.domain, row["scope_kind"], row["scope_id"]),
     )
     await roller.repository(row["work_line_id"]).update(

@@ -67,6 +67,7 @@ async def get_command(session, *, owner_domain: str, command_code: str):
         message_id=row["message_id"],
         task_type=row["task_type"],
         device_code=row["device_code"],
+        applied_result_id=row["applied_result_id"],
     )
 
 

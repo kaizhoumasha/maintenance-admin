@@ -3,7 +3,7 @@ import json
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -11,12 +11,18 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.identifiers import uuid7
 from app.core.strict_json import canonical_digest
 from app.integrations.model_payload import validated_model_payload
-from app.models import EcsCommand, EcsResultEvidence
+from app.models import CallbackReceipt, EcsCommand, EcsResultEvidence
 from app.reliable import MessageDraft
 from app.reliable.lifecycle import ensure_savepoint_transaction
 from app.reliable.types import RETRY_ACK_TIMEOUT, DeliverySnapshot
 
-from .contracts import PROTOCOL_RETRY_WINDOW, CommandEnvelope, CommandView, merge_annexes
+from .contracts import (
+    PROTOCOL_RETRY_WINDOW,
+    CommandEnvelope,
+    CommandView,
+    TriggerResult,
+    merge_annexes,
+)
 from .declaration import command_declaration
 from .protocol import OPERATION, PROTOCOL
 from .routing import UnconfiguredRoutes, retry_window_error
@@ -29,6 +35,53 @@ class CommandOwner:
     def __post_init__(self):
         if not self.domain or "\x00" in self.domain:
             raise ValueError("invalid command owner")
+
+
+async def _resolve_source_event(session, owner_domain, source_event_receipt_id, trigger_result):
+    if trigger_result is not None:
+        parent = EcsCommand
+        evidence = EcsResultEvidence
+        predecessor = (
+            await session.execute(
+                select(parent.source_event_receipt_id)
+                .join(
+                    evidence,
+                    (evidence.command_code == parent.command_code)
+                    & (evidence.semantic_digest == parent.applied_result_id),
+                )
+                .where(
+                    parent.command_code == trigger_result.command_code,
+                    parent.owner_domain == owner_domain,
+                    parent.applied_result_id == trigger_result.applied_result_id,
+                    evidence.applied.is_(True),
+                )
+            )
+        ).one_or_none()
+        if predecessor is None:
+            raise ValueError("trigger result is not an applied result of this owner")
+        if (
+            source_event_receipt_id is not None
+            and source_event_receipt_id != predecessor.source_event_receipt_id
+        ):
+            raise ValueError("source event differs from trigger command source")
+        return predecessor.source_event_receipt_id
+
+    if source_event_receipt_id is not None:
+        receipt = CallbackReceipt
+        found = await session.scalar(
+            select(receipt.receipt_id).where(
+                receipt.receipt_id == source_event_receipt_id,
+                receipt.owner_domain == owner_domain,
+                receipt.status_code.between(200, 299),
+                or_(
+                    (receipt.protocol == "ecs-event") & (receipt.operation == "ecs.event"),
+                    receipt.protocol == "wms-callback",
+                ),
+            )
+        )
+        if found is None:
+            raise ValueError("source event receipt is not accepted for this owner")
+    return source_event_receipt_id
 
 
 class EcsCommands:
@@ -58,6 +111,8 @@ class EcsCommands:
         timeout_ms,
         command,
         scope=None,
+        source_event_receipt_id: int | None = None,
+        trigger_result: TriggerResult | None = None,
     ):
         if scope is not None and scope.owner_domain != owner.domain:
             raise ValueError("command scope owner mismatch")
@@ -91,6 +146,8 @@ class EcsCommands:
             resolve_route=resolve_route,
             scope=scope,
             unknown_policy=RETRY_ACK_TIMEOUT if owner.domain == "xray" else "HOLD",
+            source_event_receipt_id=source_event_receipt_id,
+            trigger_result=trigger_result,
         )
 
     async def _enqueue(
@@ -106,6 +163,8 @@ class EcsCommands:
         resolve_route,
         scope=None,
         unknown_policy="HOLD",
+        source_event_receipt_id: int | None = None,
+        trigger_result: TriggerResult | None = None,
     ):
         if (
             not isinstance(owner, CommandOwner)
@@ -114,6 +173,20 @@ class EcsCommands:
             or "\x00" in call_key
         ):
             raise ValueError("invalid business identity")
+        if source_event_receipt_id is not None and (
+            type(source_event_receipt_id) is not int or not 0 < source_event_receipt_id < 2**63
+        ):
+            raise ValueError("invalid event receipt identity")
+        if trigger_result is not None and (
+            not isinstance(trigger_result, TriggerResult)
+            or any(
+                not isinstance(value, str) or not value or "\x00" in value
+                for value in (trigger_result.command_code, trigger_result.applied_result_id)
+            )
+        ):
+            raise ValueError("invalid trigger result identity")
+        trigger_command_code = trigger_result.command_code if trigger_result else None
+        trigger_result_id = trigger_result.applied_result_id if trigger_result else None
         key = hashlib.sha256(call_key.encode()).hexdigest()
         raw_input = json.dumps(
             dict(device_code=device_code, task_type=task_type, timeout=timeout_ms, params=params),
@@ -129,6 +202,15 @@ class EcsCommands:
         def compare(row):
             if row.call_key != call_key or row.input_raw != raw_input:
                 raise ValueError("business identity has different input")
+            if (
+                row.trigger_command_code != trigger_command_code
+                or row.trigger_result_id != trigger_result_id
+                or (
+                    (trigger_result is None or source_event_receipt_id is not None)
+                    and row.source_event_receipt_id != source_event_receipt_id
+                )
+            ):
+                raise ValueError("business identity has different event or trigger result")
 
         row = await session.scalar(query)
         if row is not None:
@@ -141,6 +223,9 @@ class EcsCommands:
                 scope=scope,
             )
             return await self._view(session, row)
+        source_event_receipt_id = await _resolve_source_event(
+            session, owner.domain, source_event_receipt_id, trigger_result
+        )
         route = await resolve_route()
         if route.device_code != device_code or task_type not in route.commands:
             raise ValueError("route/device/action mismatch")
@@ -203,6 +288,9 @@ class EcsCommands:
             delivery_status="PENDING",
             blocked=False,
             needs_reconciliation=False,
+            source_event_receipt_id=source_event_receipt_id,
+            trigger_command_code=trigger_command_code,
+            trigger_result_id=trigger_result_id,
         )
         values = {key: value for key, value in values.items() if key in model.__table__.c}
         values.update(id=uuid7(), request_wire=raw)
@@ -275,6 +363,7 @@ class EcsCommands:
             message_id=message_id,
             task_type=row.task_type,
             device_code=row.device_code,
+            applied_result_id=row.applied_result_id,
         )
 
     async def get_command(

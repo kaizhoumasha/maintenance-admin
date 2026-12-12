@@ -11,13 +11,14 @@ from app.businesses._components.bin_roller.ports import RollerWorkRef
 async def test_release_requires_explicit_original_business_call(roller_scans, decision):
     flow = roller_scans
     flow.production.decision = decision
-    await flow.scan("SCAN2", "A000000001-C", timestamp=10)
+    event = await flow.scan("SCAN2", "A000000001-C", timestamp=10)
     async with flow.factory.begin() as session:
         row = (await flow.rows(session, "bin_passage"))[0]
         assert len(await flow.messages(session)) == 0
         assert row["production_record_id"]
         code = await flow.roller.release_scan2(session, arrival_id=row["id"])
         assert code == await flow.roller.release_scan2(session, arrival_id=row["id"])
+        assert (await flow.command(session, code)).source_event_receipt_id == event.receipt_id
         assert len(await flow.messages(session)) == 1
         result = await flow.roller.get_scan2_release_result(session, arrival_id=row["id"])
         assert result.command_code == code and result.result is None
