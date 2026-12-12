@@ -207,8 +207,7 @@ async def callback_db(request, tmp_path, monkeypatch, sqlite_tables):
     try:
         yield factory
     finally:
-        if request.param == "postgres":
-            await engine.dispose()
+        await engine.dispose()
 
 
 @pytest.fixture
