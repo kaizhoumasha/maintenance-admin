@@ -553,7 +553,7 @@ async def _scans(session, line, workline_id: int):
             lifecycle["kind"] = "RESULT"
             if lifecycle["ecs_result"] is None:
                 lifecycle["ecs_result"] = _exchange_body(exchange, "request")
-        lifecycle["body"] = lifecycle["ecs_result"] or lifecycle["wes_request"]
+        lifecycle["body"] = lifecycle["wes_request"]
     for (code, _), lifecycle in lifecycles.items():
         grouped[code].append(lifecycle)
     scans = []

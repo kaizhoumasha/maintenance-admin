@@ -164,6 +164,7 @@ async def test_scan_history_fixture_keeps_command_event_result_order():
 
     assert [item["kind"] for item in scans[0]["interactions"]] == ["RESULT", "EVENT"]
     result = scans[0]["interactions"][0]
+    assert result["body"] == fixture["command"]["input"]
     assert result["wes_request"] == fixture["command"]["input"]
     assert result["ecs_result"] == fixture["result"]["response"]
     assert result["ecs_ack"] is None
@@ -219,6 +220,7 @@ async def test_scan_history_reads_active_ecs_http_projection():
 
     assert [item["kind"] for item in scans[0]["interactions"]] == ["RESULT", "EVENT"]
     result = scans[0]["interactions"][0]
+    assert result["body"] == {"device_code": "SCAN-1"}
     assert result["wes_request"] == {"device_code": "SCAN-1"}
     assert result["ecs_ack"] == {"code": 200, "message": "ACK"}
     assert result["ecs_result"] == {"result": "SUCCESS"}
