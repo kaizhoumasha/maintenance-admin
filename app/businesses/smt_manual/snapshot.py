@@ -368,8 +368,14 @@ async def _outlet(session, workline_id: int):
                     BinReturn.owner_domain == "smt_manual",
                     BinReturn.work_line_id == workline_id,
                     BinReturn.closed_at.is_(None),
+                    BinReturn.is_current.is_(True),
+                    BinReturn.bin_code.is_not(None),
+                    BinReturn.first_scan4_event_id.is_not(None),
+                    BinReturn.return_state.in_(("WAITING", "READY")),
+                    BinReturn.selected_face_work_id.is_(None),
+                    BinReturn.transport_task_id.is_(None),
                 )
-                .order_by(BinReturn.first_scan4_received_at.desc().nullslast())
+                .order_by(BinReturn.first_scan4_received_at, BinReturn.fifo_visit_key, BinReturn.id)
                 .limit(MAX_HISTORY_BINS)
             )
         ).all()
@@ -661,6 +667,112 @@ async def _scans(session, line, workline_id: int):
     return scans, sha256(repr(revision).encode()).hexdigest()
 
 
+async def _bin_moves(session, workline_id: int, *, inlet: bool):
+    task = TransportTask
+    first_move = task.frozen["moves"][0]
+    source, target = (
+        ("RACK_BIN_SLOT", "HANDOFF_POSITION") if inlet else ("HANDOFF_POSITION", "RACK_BIN_SLOT")
+    )
+    tasks = (
+        await session.scalars(
+            select(task)
+            .where(
+                task.owner_domain == "smt_manual",
+                task.workline_id == str(workline_id),
+                task.kind == "BIN_MOVE",
+                first_move["source"]["kind"].as_string() == source,
+                first_move["target"]["kind"].as_string() == target,
+            )
+            .order_by(task.created_at.desc(), task.id.desc())
+            .limit(MAX_HISTORY_BINS)
+        )
+    ).all()
+    by_id = {
+        row.transport_task_id: {
+            "transport_task_id": row.transport_task_id,
+            "moves": row.frozen["moves"],
+            "submit": None,
+            "positions": [],
+            "callback": None,
+        }
+        for row in tasks
+    }
+    if not by_id:
+        return [], "0"
+
+    exchange = TransportHttpExchange
+    rows = await session.execute(
+        select(
+            exchange.id,
+            exchange.transport_task_id,
+            exchange.interaction_kind,
+            exchange.started_at,
+            exchange.response_observed_at,
+            exchange.request_wire_state,
+            exchange.response_wire_state,
+            exchange.request_payload,
+        )
+        .join(task, task.transport_task_id == exchange.transport_task_id)
+        .where(
+            exchange.transport_task_id.in_(by_id),
+            (
+                (exchange.interaction_kind == "SUBMIT")
+                & exchange.attempt_state.not_in(("NOT_SENT", "OPEN"))
+            )
+            | (
+                (exchange.task_match_state == "MATCHED")
+                & exchange.replayed_from_id.is_(None)
+                & (
+                    (
+                        (exchange.interaction_kind == "POSITION_CALLBACK")
+                        & (exchange.handling_outcome == "ACCEPTED")
+                    )
+                    | (
+                        (exchange.interaction_kind == "RESULT_CALLBACK")
+                        & (exchange.receipt_id == task.applied_result_receipt_id)
+                        & exchange.handling_outcome.in_(("ACCEPTED", "DEFERRED"))
+                    )
+                )
+            ),
+        )
+        .order_by(
+            case((exchange.protocol_verdict == "DELIVERED", 0), else_=1),
+            exchange.started_at.desc(),
+            exchange.id.desc(),
+        )
+    )
+    for row in rows:
+        move = by_id[row.transport_task_id]
+        request = {
+            "at_ms": _scan_ms(row.started_at),
+            "exchange_id": _scan_wire_ref(row, "request"),
+        }
+        if row.interaction_kind == "SUBMIT" and move["submit"] is None:
+            move["submit"] = {
+                "request": request,
+                "response": {
+                    "at_ms": _scan_ms(row.response_observed_at),
+                    "exchange_id": _scan_wire_ref(row, "response"),
+                }
+                if row.response_observed_at is not None
+                else None,
+            }
+        elif row.interaction_kind == "POSITION_CALLBACK":
+            payload = row.request_payload if isinstance(row.request_payload, dict) else {}
+            move["positions"].append(
+                request
+                | {
+                    "container_id": payload.get("container_id"),
+                    "milestone": payload.get("milestone"),
+                    "final_position": payload.get("final_position"),
+                }
+            )
+        elif row.interaction_kind == "RESULT_CALLBACK" and move["callback"] is None:
+            move["callback"] = request
+    moves = list(by_id.values())
+    return moves, sha256(repr(moves).encode()).hexdigest()
+
+
 async def read_snapshot(session, workline_id: int, sections: set[str] | None):
     selected = sections or set(SECTIONS)
     line, position_rows = await _context(session, workline_id)
@@ -687,9 +799,13 @@ async def read_snapshot(session, workline_id: int, sections: set[str] | None):
     if "scans" in selected:
         scans, revisions["scans"] = await _scans(session, line, workline_id)
     if "inlet" in selected:
-        inlet, revisions["inlet"] = await _inlet(session, workline_id, task_id)
+        inlet, inlet_revision = await _inlet(session, workline_id, task_id)
+        inlet["bin_moves"], moves_revision = await _bin_moves(session, workline_id, inlet=True)
+        revisions["inlet"] = _revision(inlet_revision, moves_revision)
     if "outlet" in selected:
-        outlet, revisions["outlet"] = await _outlet(session, workline_id)
+        outlet, outlet_revision = await _outlet(session, workline_id)
+        outlet["bin_moves"], moves_revision = await _bin_moves(session, workline_id, inlet=False)
+        revisions["outlet"] = _revision(outlet_revision, moves_revision)
     all_loaded = selected == set(SECTIONS)
     outstanding = None
     if all_loaded:

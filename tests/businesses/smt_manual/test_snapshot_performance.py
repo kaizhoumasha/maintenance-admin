@@ -436,3 +436,88 @@ async def test_rack_action_reports_original_transport_exchange_times(db):
         },
         "callback": {"at_ms": 5000, "exchange_id": report_id},
     }
+
+
+@pytest.mark.asyncio
+async def test_snapshot_shows_recent_bin_moves_when_return_queue_is_empty(db):
+    from app.models import TransportTask, WorkLine
+
+    line = WorkLine(line_code="KT16", line_name="KT16", business_code="smt_manual")
+    db.add(line)
+    await db.flush()
+    slot = {"kind": "RACK_BIN_SLOT", "rack_id": "R1", "rack_face": "90", "slot_id": "S1"}
+    handoff = {"kind": "HANDOFF_POSITION", "location_code": "CNV0302"}
+    for identifier, owner, workline, source, target in (
+        ("feed", "smt_manual", str(line.id), slot, handoff),
+        ("return", "smt_manual", str(line.id), handoff, slot),
+        ("other-line", "smt_manual", str(line.id + 1), handoff, slot),
+        ("other-business", "smt_auto", str(line.id), handoff, slot),
+    ):
+        db.add(
+            TransportTask(
+                submission_exchange_id=uuid4(),
+                client_request_id=identifier,
+                transport_task_id=identifier,
+                operation_id=identifier,
+                kind="BIN_MOVE",
+                input_digest="a" * 64,
+                workline_id=workline,
+                owner_domain=owner,
+                created_at=datetime.fromtimestamp(1, UTC),
+                outcome_status="SUCCEEDED",
+                frozen={"moves": [{"container_id": "BIN-1", "source": source, "target": target}]},
+            )
+        )
+    await db.flush()
+
+    snapshot = await read_snapshot(db, line.id, {"inlet", "outlet"})
+
+    assert snapshot["outlet"]["bins"] == []
+    assert snapshot["outlet"]["return_batch"] is None
+    assert [row["transport_task_id"] for row in snapshot["inlet"]["bin_moves"]] == ["feed"]
+    assert [row["transport_task_id"] for row in snapshot["outlet"]["bin_moves"]] == ["return"]
+    assert snapshot["outlet"]["bin_moves"][0]["moves"] == [
+        {"container_id": "BIN-1", "source": handoff, "target": slot}
+    ]
+
+
+@pytest.mark.asyncio
+async def test_outlet_lists_unallocated_arrived_bins_in_fifo_order(db):
+    from app.businesses._components.bin_roller.models import BinReturn
+    from app.models import WorkLine
+
+    line = WorkLine(line_code="KT16", line_name="KT16", business_code="smt_manual")
+    db.add(line)
+    await db.flush()
+    for number, state, arrived, current in (
+        (6, "READY", True, True),
+        (3, "WAITING", True, True),
+        (1, "WAITING", False, True),
+        (2, "OBSERVED", True, True),
+        (4, "READY", True, False),
+        (5, "WAIT_FACT", True, True),
+    ):
+        db.add(
+            BinReturn(
+                id=str(number),
+                owner_domain="smt_manual",
+                work_line_id=line.id,
+                scope_id="line-run",
+                bin_code=f"BIN-{number}",
+                return_state=state,
+                is_current=current,
+                scan3_event_id=number,
+                scan3_visit_key=f"scan3-{number}",
+                first_scan4_event_id=number + 10 if arrived else None,
+                first_scan4_received_at=datetime.fromtimestamp(number, UTC) if arrived else None,
+                fifo_visit_key=f"fifo-{number}" if arrived else None,
+                transport_task_id="settling" if state == "WAIT_FACT" else None,
+                client_request_id="settling" if state == "WAIT_FACT" else None,
+                caller={"workline_id": str(line.id)} if state == "WAIT_FACT" else None,
+            )
+        )
+    await db.flush()
+
+    snapshot = await read_snapshot(db, line.id, {"outlet"})
+
+    assert [row["bin_code"] for row in snapshot["outlet"]["bins"]] == ["BIN-3", "BIN-6"]
