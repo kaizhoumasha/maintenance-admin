@@ -416,9 +416,9 @@ class WorkPlans:
                 )
             )
         )
-        if not members:
-            return True
-        if all(not member.rack_job_id and not member.preparation_action_id for member in members):
+        if not members or all(
+            not member.rack_job_id and not member.preparation_action_id for member in members
+        ):
             return True
         for member in members:
             if not member.rack_job_id or not member.preparation_action_id:
