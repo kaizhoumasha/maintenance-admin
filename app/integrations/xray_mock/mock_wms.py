@@ -13,19 +13,26 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from app.businesses._components.rack_dispatch.service import XRAY_SOURCES
+from app.businesses.xray.contracts import (
+    CountOk,
+    LabelVariables,
+    PositiveNumber,
+    RackAccept,
+    Strict,
+    Text,
+)
+from app.businesses.xray.definition import DEFINITION
+from app.businesses.xray.racks import RackPoint
+from app.businesses.xray.request import inbound_xray_count_decide_v1 as count
+from app.businesses.xray.request import inbound_xray_pkg_decide_v1 as pkg
+from app.businesses.xray.request import inbound_xray_put_target_decide_v1 as outlet
+from app.businesses.xray.request import inbound_xray_verify_decide_v1 as verify
 from app.core.clock import unix_ms
 from app.core.identifiers import validate_uuid7
 from app.integrations.wms_request.adapter import mock_signature
 from app.models import WorkLine
 
-from .contracts import CountOk, LabelVariables, PositiveNumber, RackAccept, Strict, Text
-from .definition import DEFINITION
 from .mock_storage import MockDecision
-from .racks import RackPoint
-from .request import inbound_xray_count_decide_v1 as count
-from .request import inbound_xray_pkg_decide_v1 as pkg
-from .request import inbound_xray_put_target_decide_v1 as outlet
-from .request import inbound_xray_verify_decide_v1 as verify
 
 SAMPLE_BARCODE = re.compile(r"P[^,\x00]+,Q[0-9]+,M[^,\x00]+,D[^,\x00]+,L[^,\x00]+,S[^,\x00]+")
 SPKG_REVISION = re.compile(r"^(?P<base>.+)\^(?P<revision>[0-9]+)$")
@@ -64,6 +71,25 @@ def _qr_code(old_barcode: str, qty: int) -> tuple[str, str]:
 class RandomMockSettings(Strict):
     reel_thickness: PositiveNumber
     rack_barcode_prefix: Text | None = None
+
+
+def authorizes_fixed_rack(targets: dict, barcode: str | None, plan: dict, rack_id: str) -> bool:
+    if (
+        plan["result"] != "ACCEPT"
+        or plan["target_locator"]["rack_id"] != rack_id
+        or plan.get("target_preparation") is not None
+    ):
+        return False
+    settings = targets.get("random", {})
+    prefix = settings.get("rack_barcode_prefix")
+    if not prefix:
+        return plan == targets.get(barcode)
+    return (
+        barcode is not None
+        and barcode.startswith(prefix)
+        and plan.get("reel_diameter") == 7
+        and plan.get("reel_thickness") == settings["reel_thickness"]
+    )
 
 
 class XrayWmsMock:
