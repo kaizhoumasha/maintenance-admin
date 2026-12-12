@@ -417,6 +417,27 @@ async def random_mock_peers(callback_db):
             await connection.run_sync(MockBase.metadata.drop_all)
 
 
+def test_prefix_mock_rejects_overlapping_physical_slots_across_worklines():
+    targets = {
+        line: {"random": {"reel_thickness": 10.0, "rack_barcode_prefix": "P100"}}
+        for line in ("XRAY", "XRAY-OTHER")
+    }
+    racks = {
+        line: {
+            "location_code": line,
+            "location_id": line,
+            "fixed_test_rack": "610027",
+            "slots": {"A": {line: {"rack_layer": 1, "rack_column": 1}}},
+        }
+        for line in targets
+    }
+    with pytest.raises(ValueError, match="overlapping fixed rack slot"):
+        XrayWmsMock(targets, racks)
+
+    racks["XRAY-OTHER"]["slots"]["A"]["XRAY-OTHER"]["rack_column"] = 2
+    XrayWmsMock(targets, racks)
+
+
 async def test_prefix_mock_reserves_each_slot_once_and_waits_when_full(
     random_mock_peers, callback_db
 ):

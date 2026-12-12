@@ -98,6 +98,14 @@ class XrayWmsMock:
         self.random_settings = {}
         self.fixed_lines = set()
         self.prefix_racks = {}
+        slot_owners = {}
+
+        def claim_slot(line, rack_id, face, layer, column):
+            position = (rack_id, face, layer, column)
+            owner = slot_owners.setdefault(position, line)
+            if owner != line:
+                raise ValueError(f"{line} and {owner}: overlapping fixed rack slot {position}")
+
         for line, raw_targets in targets.items():
             if set(raw_targets) == {"random"}:
                 self.random_settings[line] = RandomMockSettings.model_validate(
@@ -107,6 +115,11 @@ class XrayWmsMock:
                     point = RackPoint.model_validate(rack_settings.get(line))
                     if not point.fixed_test_rack:
                         raise ValueError(f"{line}: barcode prefix requires a fixed test rack")
+                    for face, slots in point.slots.items():
+                        for slot in slots.values():
+                            claim_slot(
+                                line, point.fixed_test_rack, face, slot.rack_layer, slot.rack_column
+                            )
                     self.prefix_racks[line] = point
                 continue
             if (
@@ -135,6 +148,8 @@ class XrayWmsMock:
                     or (slot.rack_layer, slot.rack_column) != (loc.rack_layer, loc.rack_column)
                 ):
                     raise ValueError(f"{line}: X-Ray mock slot must match XRAY_RETURN_RACKS")
+                if point.fixed_test_rack:
+                    claim_slot(line, loc.rack_id, loc.rack_face, loc.rack_layer, loc.rack_column)
             self.targets[line] = mapped
             if point.fixed_test_rack:
                 self.fixed_lines.add(line)
