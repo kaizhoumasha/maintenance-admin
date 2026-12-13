@@ -1,4 +1,5 @@
 from typing import Literal
+from uuid import UUID
 
 from pydantic import BaseModel
 
@@ -10,6 +11,16 @@ class AutoSnapshotPosition(BaseModel):
     position_code: str | None = None
     device_code: str | None = None
     capacity: int | None = None
+
+
+class AutoPlatformScanEvent(BaseModel):
+    id: UUID
+    receipt_id: str | None
+    event_type: str
+    received_at_ms: int
+    exchange_id: UUID | None
+    handling_outcome: str | None
+    data: dict[str, str | int]
 
 
 class AutoSnapshotDecision(BaseModel):
@@ -53,6 +64,15 @@ class AutoSnapshotReport(BaseModel):
     response_observed_at_ms: int | None
     exchange_id: str | None
     consumed_at_ms: int | None
+
+
+class AutoArmCommand(BaseModel):
+    task_id: str
+    plate_id: int
+    barcode: str | None
+    step: Literal["pick", "put"]
+    created_at_ms: int
+    command: AutoSnapshotCommand
 
 
 class AutoSnapshotLocator(BaseModel):
@@ -152,3 +172,6 @@ class AutoSnapshotWork(BaseModel):
 class SmtAutoSnapshotFields(BaseModel):
     positions: list[AutoSnapshotPosition] | None
     work: AutoSnapshotWork | None
+    platform_scan: list[AutoPlatformScanEvent] | None = None
+    bin_arm: list[AutoArmCommand] | None = None
+    rack_arm: list[AutoArmCommand] | None = None

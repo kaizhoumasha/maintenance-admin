@@ -4,6 +4,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 from app.database import create_database_engine
 from app.models import Menu, Permission, Role, WorkLine, WorkLinePosition
 from scripts.seed_base import seed_base
+from scripts.seed_data import INITIAL_MENUS
 from tests.helpers import run_alembic
 
 
@@ -28,7 +29,9 @@ async def test_empty_database_builds_current_schema_and_seed_is_idempotent(tmp_p
             await seed_base(session)
         async with factory() as session:
             assert len((await session.scalars(select(Permission))).all()) == 37
-            assert len((await session.scalars(select(Menu))).all()) == 12
+            assert set(await session.scalars(select(Menu.name))) == {
+                menu["name"] for menu in INITIAL_MENUS
+            }
             assert len((await session.scalars(select(Role))).all()) == 1
             assert len((await session.scalars(select(WorkLinePosition))).all()) == 19
             assert (await session.get(WorkLine, 1)).line_name == "联调环境自定义名称"

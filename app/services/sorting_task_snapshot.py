@@ -23,9 +23,9 @@ async def read_sorting_task_snapshot(
         )
         return {**snapshot, "business_code": line.business_code}
 
-    selected = parse_sections(sections, auto_snapshot.AUTO_SECTIONS) or set(
-        auto_snapshot.AUTO_SECTIONS
-    )
+    selected = parse_sections(
+        sections, auto_snapshot.AUTO_SECTIONS | {"platform_scan", *auto_snapshot.ARM_SECTIONS}
+    ) or set(auto_snapshot.AUTO_SECTIONS)
     snapshot = await auto_snapshot.read_snapshot(session, line, selected)
     has_pending_work = snapshot.pop("has_pending_work", False)
     task = recent_task = None
@@ -39,7 +39,7 @@ async def read_sorting_task_snapshot(
             snapshot["snapshot_revision"]["task"],
         ) = await read_task_summary(session, line.id, business_code=line.business_code)
     outstanding = None
-    if selected == auto_snapshot.AUTO_SECTIONS:
+    if auto_snapshot.AUTO_SECTIONS <= selected:
         outstanding = not line.is_enabled and (task_open or has_pending_work)
     return {
         **snapshot,
