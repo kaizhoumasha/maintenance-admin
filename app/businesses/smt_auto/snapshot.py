@@ -3,7 +3,7 @@
 from collections import defaultdict
 from datetime import UTC
 
-from sqlalchemy import func, or_, select, tuple_
+from sqlalchemy import func, literal, or_, select, tuple_, union_all
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.businesses._components.bin_roller.composition import COMPONENT as BIN_ROLLER
@@ -12,7 +12,14 @@ from app.businesses._components.rack_dispatch.models import RackAction, RackJob
 from app.core.clock import unix_ms
 from app.core.strict_json import canonical_digest
 from app.integrations.http_exchanges import operation_uuid
-from app.models import EcsCommand, EcsResultEvidence, WmsHttpExchange, WorkLine, WorkLinePosition
+from app.models import (
+    EcsCommand,
+    EcsHttpExchange,
+    EcsResultEvidence,
+    WmsHttpExchange,
+    WorkLine,
+    WorkLinePosition,
+)
 from app.schemas.smt_auto_snapshot import AutoSnapshotLocator
 
 from .definition import DEFINITION
@@ -27,6 +34,8 @@ from .models import (
 
 OWNER = DEFINITION.code
 AUTO_SECTIONS = frozenset({"task", "positions", "work"})
+ARM_SECTIONS = {"bin_arm": "BIN_ARM", "rack_arm": "RACK_ARM"}
+DEVICE_HISTORY_LIMIT = 10
 WORK_LIMIT = 40
 ACTIVE = ("PREPARING", "EXECUTING")
 
@@ -65,7 +74,9 @@ async def _positions(session: AsyncSession, line: WorkLine):
     return positions
 
 
-async def _visible_rows(session, model, line_id):
+async def _visible_rows(session, model, line_id, recent_work_task_id):
+    live = or_(model.pending, AutoTask.status.in_(ACTIVE))
+    visible = or_(live, AutoTask.task_id == recent_work_task_id) if recent_work_task_id else live
     rows = await session.execute(
         select(model, AutoTask.status)
         .outerjoin(AutoTask, AutoTask.task_id == model.task_id)
@@ -73,9 +84,9 @@ async def _visible_rows(session, model, line_id):
             AutoTask.work_line_id == line_id
             if model is not AutoBinWork
             else model.work_line_id == line_id,
-            or_(model.pending, AutoTask.status.in_(ACTIVE)),
+            visible,
         )
-        .order_by(model.pending.desc(), model.id.desc())
+        .order_by(model.pending.desc(), live.desc().nullslast(), model.id.desc())
         .limit(WORK_LIMIT + 1)
     )
     return rows.all()
@@ -485,9 +496,28 @@ def _group(task_id, status, direction, **fields):
 
 
 async def _work(session, line_id):
-    bins = await _visible_rows(session, AutoBinWork, line_id)
-    inbound = await _visible_rows(session, AutoInboundPlate, line_id)
-    outbound = await _visible_rows(session, AutoOutboundPlate, line_id)
+    recent_work_task_id = await session.scalar(
+        select(AutoTask.task_id)
+        .where(
+            AutoTask.work_line_id == line_id,
+            AutoTask.owner_domain == OWNER,
+            AutoTask.status.in_(("COMPLETED", "CANCELLED")),
+            or_(
+                select(AutoBinWork.id).where(AutoBinWork.task_id == AutoTask.task_id).exists(),
+                select(AutoInboundPlate.id)
+                .where(AutoInboundPlate.task_id == AutoTask.task_id)
+                .exists(),
+                select(AutoOutboundPlate.id)
+                .where(AutoOutboundPlate.task_id == AutoTask.task_id)
+                .exists(),
+            ),
+        )
+        .order_by(AutoTask.closed_at_ms.desc().nullslast(), AutoTask.task_id.desc())
+        .limit(1)
+    )
+    bins = await _visible_rows(session, AutoBinWork, line_id, recent_work_task_id)
+    inbound = await _visible_rows(session, AutoInboundPlate, line_id, recent_work_task_id)
+    outbound = await _visible_rows(session, AutoOutboundPlate, line_id, recent_work_task_id)
     racks = await _rack_rows(session, line_id)
     returns = await _return_rows(session, line_id)
     truncated = any(len(rows) > WORK_LIMIT for rows in (bins, inbound, outbound, racks, returns))
@@ -666,19 +696,131 @@ async def _work(session, line_id):
     )
 
 
+async def _platform_scan_events(session: AsyncSession, line: WorkLine):
+    code = line.device_bindings.get("PLATFORM_SCANNER")
+    if not code:
+        return []
+    exchange = EcsHttpExchange
+    rows = await session.execute(
+        select(
+            exchange.id,
+            exchange.receipt_id,
+            exchange.event_type,
+            exchange.started_at,
+            exchange.request_wire_state,
+            exchange.handling_outcome,
+            exchange.request_payload,
+        )
+        .where(
+            exchange.device_code == code,
+            exchange.initiator == "PEER",
+            exchange.interaction_kind == "EVENT",
+            exchange.event_type == "SCAN_COMPLETED",
+            exchange.replayed_from_id.is_(None),
+            exchange.handling_outcome.is_distinct_from("REPLAYED"),
+        )
+        .order_by(exchange.started_at.desc(), exchange.id.desc())
+        .limit(DEVICE_HISTORY_LIMIT)
+    )
+    return [
+        dict(
+            id=str(row.id),
+            receipt_id=str(row.receipt_id) if row.receipt_id is not None else None,
+            event_type=row.event_type,
+            received_at_ms=unix_ms(row.started_at.replace(tzinfo=UTC))
+            if row.started_at.tzinfo is None
+            else unix_ms(row.started_at),
+            exchange_id=str(row.id) if row.request_wire_state == "FULL" else None,
+            handling_outcome=row.handling_outcome,
+            data={
+                key: value
+                for key, value in _object(row.request_payload).items()
+                if key in {"barcode", "location", "scan_revision", "previous_command_code"}
+                and type(value) in (str, int)
+            },
+        )
+        for row in rows
+    ]
+
+
+async def _arm_commands(session: AsyncSession, line: WorkLine, role: str):
+    code = line.device_bindings.get(role)
+    if not code:
+        return []
+
+    plate_commands = union_all(
+        *(
+            select(
+                plate.task_id,
+                plate.id.label("plate_id"),
+                plate.barcode,
+                literal(step).label("step"),
+                getattr(plate, f"{step}_command_code").label("command_code"),
+                getattr(plate, f"{step}_result_ref").label("result_ref"),
+                getattr(plate, f"{step}_result_snapshot").label("result_snapshot"),
+                getattr(plate, f"{step}_consumed_at_ms").label("consumed_at_ms"),
+            )
+            .join(AutoTask, AutoTask.task_id == plate.task_id)
+            .where(AutoTask.work_line_id == line.id, AutoTask.owner_domain == OWNER)
+            for plate in (AutoInboundPlate, AutoOutboundPlate)
+            for step in ("pick", "put")
+        )
+    ).subquery()
+    command = EcsCommand
+    rows = (
+        await session.execute(
+            select(plate_commands, command.created_at)
+            .join(command, command.command_code == plate_commands.c.command_code)
+            .where(command.owner_domain == OWNER, command.device_code == code)
+            .order_by(command.created_at.desc(), command.command_code.desc())
+            .limit(DEVICE_HISTORY_LIMIT)
+        )
+    ).all()
+    commands = await _command_metadata(session, {row.command_code for row in rows})
+    return [
+        dict(
+            task_id=row.task_id,
+            plate_id=row.plate_id,
+            barcode=row.barcode,
+            step=row.step,
+            created_at_ms=unix_ms(row.created_at.replace(tzinfo=UTC))
+            if row.created_at.tzinfo is None
+            else unix_ms(row.created_at),
+            command=_command(
+                commands, row.command_code, row.result_ref, row.result_snapshot, row.consumed_at_ms
+            ),
+        )
+        for row in rows
+    ]
+
+
 async def read_snapshot(session: AsyncSession, line: WorkLine, sections: set[str]):
     positions = await _positions(session, line) if "positions" in sections else None
     work = await _work(session, line.id) if "work" in sections else None
+    platform_scan = (
+        await _platform_scan_events(session, line) if "platform_scan" in sections else None
+    )
+    arm_commands = {
+        section: await _arm_commands(session, line, role) if section in sections else None
+        for section, role in ARM_SECTIONS.items()
+    }
     return dict(
         positions=positions,
         work=work,
+        platform_scan=platform_scan,
+        **arm_commands,
         has_pending_work=bool(
             work
             and (work["rack_jobs"] or work["returns"] or any(g["pending"] for g in work["groups"]))
         ),
         snapshot_revision={
             name: canonical_digest(value)
-            for name, value in (("positions", positions), ("work", work))
+            for name, value in (
+                ("positions", positions),
+                ("work", work),
+                ("platform_scan", platform_scan),
+                *arm_commands.items(),
+            )
             if value is not None
         },
     )

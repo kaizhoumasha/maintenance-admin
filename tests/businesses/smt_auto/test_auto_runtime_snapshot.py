@@ -96,8 +96,10 @@ async def test_auto_snapshot_keeps_previous_work_and_distinguishes_parallel_plat
     active = _task("current", line, "outbound", "EXECUTING")
     previous = _task("previous", line, "inbound", "CANCELLED")
     settled = _task("settled", line, "outbound", "COMPLETED")
+    cancelled_without_work = _task("cancelled-without-work", line, "outbound", "CANCELLED")
+    cancelled_without_work.closed_at_ms = 300
     other = _task("other", other_line, "inbound", "EXECUTING")
-    db.add_all((active, previous, settled, other))
+    db.add_all((active, previous, settled, cancelled_without_work, other))
     await db.flush()
     active_bin, previous_bin = _bin(active), _bin(previous)
     db.add_all((active_bin, previous_bin, _bin(settled, pending=False), _bin(other)))
@@ -172,8 +174,10 @@ async def test_auto_snapshot_keeps_previous_work_and_distinguishes_parallel_plat
     state = await read_snapshot(db, line, {"positions", "work"})
     snapshot = SmtAutoSnapshotFields.model_validate(state)
     assert snapshot.work is not None
-    assert len(snapshot.work.groups) == 2
+    assert len(snapshot.work.groups) == 3
     groups = {group.task_id: group for group in snapshot.work.groups}
+    assert groups["settled"].task_status == "COMPLETED"
+    assert not groups["settled"].pending
     assert groups["previous"].task_status == "CANCELLED"
     assert groups["previous"].pending
     wait = groups["previous"].work_plan

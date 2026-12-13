@@ -73,6 +73,15 @@ INITIAL_MENUS = [
         "permission": "asset:workline:read",
     },
     {
+        "name": "RuntimeSmtAuto",
+        "parent": "Runtime",
+        "path": "smt-auto",
+        "component": "runtime/smt-auto/index",
+        "title": "自动分拣",
+        "sort": 20,
+        "permission": "asset:workline:read",
+    },
+    {
         "name": "System",
         "path": "/system",
         "component": "Layout",
