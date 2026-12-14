@@ -29,10 +29,12 @@ COMPONENTS = (RACK_DISPATCH,)
 
 
 def build_service(capabilities, *, configure_wms=None):
+    from pydantic import TypeAdapter
+
     from app.businesses._components.rack_dispatch.service import RackDispatch
     from app.core import get_settings
 
-    from .contracts import BinActual
+    from .contracts import BinActual, Identifier
     from .racks import RackPoint, XrayRacks
     from .request import inbound_xray_count_decide_v1 as count_decide
     from .request import inbound_xray_ng_report_v1 as ng_report
@@ -82,4 +84,14 @@ def build_service(capabilities, *, configure_wms=None):
         },
         fixed_rack_authorizers,
     )
-    return XrayService(capabilities, mappings, requests, racks, wms_targets=wms_targets)
+    outlet_ng_locations = TypeAdapter(dict[Identifier, Identifier]).validate_python(
+        settings.XRAY_OUTLET_NG_LOCATIONS, strict=True
+    )
+    return XrayService(
+        capabilities,
+        mappings,
+        requests,
+        racks,
+        wms_targets=wms_targets,
+        outlet_ng_locations=outlet_ng_locations,
+    )

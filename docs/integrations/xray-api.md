@@ -1466,6 +1466,21 @@ SUCCESS 的 `data` 包含 `reel_id`、原排料命令冻结的旧码 `barcode`�
 
 排出事件先于入口上下文到达时先保存待关联，暂停本盘新物理动作。上下文补齐后按实际排出报告，前序失败和迟到 Result 独立保存，不靠它们推断本次排出的命令来源。实际去向确认后的终态及恢复规则见 3.1。
 
+**出口机械臂人工处置。** ECS 在原 `PUT_TO_RACK` 或 `PUT_TO_BIN` 失败后，通过操作窗口提示原盘条码和指定 NG 位。工作人员按设备规程处置，扫描实物并确认已放入 NG。ECS 确认原动作结束且机械臂已释放后，由 `XRAY_OUTPUT_ARM` 角色上报 `NG_DISCHARGED`，使用相同的回调路径及 ACK 规则。
+
+| 出口 `data` 字段 | 要求 |
+| --- | --- |
+| `event_id`、`reel_id` | 必填，处置事件和原盘的 UUID |
+| `stage` | 必填，固定为 `OUTLET` |
+| `command_code` | 必填，原放料命令号 |
+| `barcode` | 必填，实读码须与原放料命令的 `params.barcode` 一致 |
+| `ng_location_code` | 必填，实际 NG 位的站点编码 |
+| `reason_code`、`reason` | 必填，异常原因及现场处置说明 |
+
+事件时间为 ECS 确认处置完成的时间。确认先到时保留待办，等待原失败 Result。与原放料身份一致且失败结果已生效时，WES 在同一事务登记 NG 去向和报告待办，并释放该盘持有的机械臂占用。下一盘可在 WMS 回执到达前继续推进。出口报告的 `barcode` 沿用入口实读旧码，NG 位编码保存在 WES。
+
+联调前在 WES 设置 `XRAY_OUTLET_NG_LOCATIONS`，按工作线编码指定实际 NG 位，例如 `{"XRAY01":"XRAY01-NG"}`。未配置、NG 位不匹配或条码不匹配时，WES 保存回调收据和诊断，保留机械臂占用。纠正后由 ECS 生成新的确认事件，使用新的 `event_id`。
+
 <a id="xray-ng-report"></a>
 #### 2.14.4 实际排出事实报告
 
@@ -1507,7 +1522,7 @@ SUCCESS 的 `data` 包含 `reel_id`、原排料命令冻结的旧码 `barcode`�
 | 请求 `data` 字段 | 类型 / 必填 | 约束 |
 | --- | --- | --- |
 | workline_code | Identifier / 是 | 实际放料或排出事实所属的工作线。 |
-| stage | enum / 是 | `ENTRY / COUNT / LABEL / VERIFY`。有 Event 时取实际 stage；仅有 NG 成功 Result 时，由该原命令的 source_event_id 关联原等待阶段。 |
+| stage | enum / 是 | `ENTRY / COUNT / LABEL / VERIFY / OUTLET`。有 Event 时取实际 stage。仅有 NG 成功 Result 时，由原命令的 source_event_id 关联原等待阶段。 |
 | barcode | Barcode / 已知时发送 | 原进料实际旧码。无码时省略。 |
 | reason_code / reason_message | 原因字段 / 是 | 有 Event 时取 reason_code 和 reason；reason_code 省略时使用 DEVICE_NG_DISCHARGED。仅有 NG 成功 Result 时取该原命令已保存的业务或异常请求原因，不从其他待决命令猜测。 |
 | occurred_at | 毫秒整数 / 是 | 有 Event 时取 timestamp；仅有 NG 成功 Result 时取 finish_time。 |

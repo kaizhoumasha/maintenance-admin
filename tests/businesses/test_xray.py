@@ -147,6 +147,11 @@ async def xray(callback_store, monkeypatch, request):
             session.add(WorkLinePosition(work_line_id=line.id, position_code=point))
         monkeypatch.setattr(
             get_settings(),
+            "XRAY_OUTLET_NG_LOCATIONS",
+            {line.line_code: "NG-01", "OTHER-LINE": "NG-02"},
+        )
+        monkeypatch.setattr(
+            get_settings(),
             "XRAY_RETURN_RACKS",
             {
                 line.line_code: {
@@ -252,15 +257,17 @@ async def xray(callback_store, monkeypatch, request):
 
         event_reels = {}
 
-        async def event(kind, *, event_id=None, reel_id=None, status=200, **data):
+        async def event(
+            kind, *, event_id=None, reel_id=None, status=200, sender_device=None, **data
+        ):
             event_id = event_id or str(uuid4())
-            if "barcode" in data and "old_barcode" not in data:
+            if sender_device is None and "barcode" in data and "old_barcode" not in data:
                 data.setdefault("old_barcode", data["barcode"])
                 data.pop("barcode")
             response = await client.post(
                 "/api/v1/callback/event",
                 json={
-                    "device_code": device,
+                    "device_code": sender_device or device,
                     "event_type": kind,
                     "timestamp": stamp,
                     "data": {"event_id": event_id, "reel_id": reel_id or reel, **data},
@@ -868,6 +875,65 @@ async def test_failed_put_accepts_actual_position_of_a_different_type(xray, put_
     await x.result(put, failure=True, **data)
     await x.drain()
     assert not x.facts
+
+
+@pytest.mark.parametrize("confirmation_first", [False, True])
+@pytest.mark.parametrize("bad_scan", [None, "barcode", "ng_location_code"])
+async def test_outlet_ng_requires_matching_confirmation_and_failed_put(
+    xray, confirmation_first, bad_scan
+):
+    x = xray
+    x.decisions["put_target_decide"] = {
+        "result": "ACCEPT",
+        "target_locator": {"type": "TRANSIT_BIN"},
+    }
+    original_reel, next_reel = str(uuid4()), str(uuid4())
+    await outlet(x, reel_id=original_reel)
+    await x.drain()
+    put = x.commands[-1]
+    assert put["task_type"] == "PUT_TO_BIN"
+    await outlet(x, reel_id=next_reel)
+    await x.drain()
+    assert await x.advance_reel(next_reel) == "ARM_BUSY"
+
+    confirmation = dict(
+        event_id=str(uuid4()),
+        sender_device=put["device_code"],
+        reel_id=original_reel,
+        stage="OUTLET",
+        command_code=put["command_code"],
+        barcode=put["params"]["barcode"],
+        ng_location_code="NG-01",
+        reason_code="TASK_FAILED",
+        reason="Moved to NG",
+    )
+    if confirmation_first:
+        if bad_scan:
+            invalid = "wrong" if bad_scan == "barcode" else "NG-02"
+            await x.event("NG_DISCHARGED", **(confirmation | {bad_scan: invalid}))
+            confirmation["event_id"] = str(uuid4())
+        else:
+            await x.event("NG_DISCHARGED", **confirmation)
+        await x.drain()
+        assert await x.advance_reel(next_reel) == "ARM_BUSY"
+        assert not x.facts
+
+    await x.result(put, failure=True, position="UNKNOWN")
+    if bad_scan and not confirmation_first:
+        invalid = "wrong" if bad_scan == "barcode" else "NG-02"
+        await x.event("NG_DISCHARGED", **(confirmation | {bad_scan: invalid}))
+        await x.drain()
+        assert not x.facts
+        assert await x.advance_reel(next_reel) == "ARM_BUSY"
+        confirmation["event_id"] = str(uuid4())
+    await x.event("NG_DISCHARGED", **confirmation)
+    await x.drain()
+
+    assert len(x.facts) == 1
+    assert x.facts[0]["operation"] == "inbound.xray.ng_report@v1"
+    assert x.facts[0]["data"]["stage"] == "OUTLET"
+    assert x.facts[0]["data"]["barcode"] == x.barcode
+    assert len([cmd for cmd in x.commands if cmd["task_type"] == "PUT_TO_BIN"]) == 2
 
 
 @pytest.mark.parametrize("thickness", [{}, {"reel_thickness": 0}, {"reel_thickness": "8.1"}])
