@@ -55,39 +55,63 @@ def old_barcode(payload: dict) -> str | None:
 
 class XrayService:
     def __init__(
-        self, capabilities: Capabilities, transit_targets, requests, racks, wms_targets=None
+        self,
+        capabilities: Capabilities,
+        transit_targets,
+        requests,
+        racks,
+        *,
+        outlet_ng_locations,
+        wms_targets=None,
     ):
         self.capabilities = capabilities
         self.transit_targets = transit_targets
         self.requests = requests
         self.racks = racks
         self.wms_targets = wms_targets or {}
+        self.outlet_ng_locations = outlet_ng_locations
         self.components = {"rack_dispatch": racks.dispatch}
         self.clock = lambda: datetime.now(UTC)
 
     async def accept(self, ctx, stage, payload):
         session = ctx.session
+        outlet_ng = stage == "OUTLET_NG"
         issue = await business_configuration_issue(
             session,
             ctx.binding,
             OWNER.domain,
             definition_lookup=lambda _: DEFINITION,
-            required_device_roles=(XRAY,),
+            required_device_roles=(XRAY, OUTPUT_ARM) if outlet_ng else (XRAY,),
         )
         if issue:
             ctx.note(issue)
             return
         # The receiver already holds the WorkLine and the original Device locks.
         line = await session.get(WorkLine, ctx.work_line_id)
-        reel = await session.scalar(
-            select(Reel)
-            .where(
-                Reel.work_line_id == line.id,
-                Reel.device_id == ctx.binding.device_id,
-                Reel.reel_id == payload.reel_id,
+        query = select(Reel).where(Reel.work_line_id == line.id, Reel.reel_id == payload.reel_id)
+        if outlet_ng:
+            query = query.where(
+                Reel.device_code == line.device_bindings[XRAY],
+                Reel.actions["OUTLET"]["command_code"].as_string() == payload.command_code,
+                Reel.actions["OUTLET"]["device_code"].as_string() == ctx.device_code,
             )
-            .with_for_update()
-        )
+        else:
+            query = query.where(Reel.device_id == ctx.binding.device_id)
+        reel = await session.scalar(query.with_for_update())
+        if outlet_ng:
+            if reel is None:
+                ctx.note("OUTLET_NG_COMMAND_MISMATCH")
+                return
+            if payload.barcode != reel.actions["OUTLET"]["params"]["barcode"]:
+                ctx.note("OUTLET_NG_BARCODE_MISMATCH")
+                return
+            expected_location = self.outlet_ng_locations.get(reel.workline_code)
+            if expected_location is None:
+                ctx.note("OUTLET_NG_LOCATION_UNCONFIGURED")
+                return
+            if payload.ng_location_code != expected_location:
+                ctx.note("OUTLET_NG_LOCATION_MISMATCH")
+                return
         if reel is None:
             reel = Reel(
                 id=str(uuid7()),
@@ -102,7 +126,9 @@ class XrayService:
         data = payload.model_dump(mode="json", exclude_none=True)
         original = await session.scalar(
             select(ReelEvent)
-            .where(ReelEvent.device_id == reel.device_id, ReelEvent.event_id == payload.event_id)
+            .where(
+                ReelEvent.device_id == ctx.binding.device_id, ReelEvent.event_id == payload.event_id
+            )
             .order_by(ReelEvent.receipt_id)
             .limit(1)
         )
@@ -128,7 +154,7 @@ class XrayService:
                 receipt_id=ctx.receipt_id,
                 reel_key=reel.id,
                 work_line_id=line.id,
-                device_id=reel.device_id,
+                device_id=ctx.binding.device_id,
                 event_id=payload.event_id,
                 stage=stage,
                 timestamp=ctx.timestamp,
@@ -387,6 +413,8 @@ class XrayService:
             return reel.conflict
         if await self._confirm_destination(session, reel, facts, actions, views, report):
             return reel.conflict or ("COMPLETE" if not reel.pending else "DESTINATION_CONFIRMED")
+        if "OUTLET_NG" in facts:
+            return "PUT_UNRESOLVED"
         if not configured:
             return "ORIGINAL_BINDING_UNAVAILABLE"
         if "NG" in actions:
@@ -532,7 +560,39 @@ class XrayService:
         ng_action = actions.get("NG")
         placed = succeeded(put_result)
         discharged = ng_event is not None or succeeded(ng_result)
-        if discharged:
+        outlet_ng = facts.get("OUTLET_NG")
+        if outlet_ng is not None:
+            data = outlet_ng.payload
+            action = actions.get("OUTLET")
+            view = views.get("OUTLET")
+            destination = {
+                "type": "NG",
+                "stage": "OUTLET",
+                "ng_location_code": data["ng_location_code"],
+            }
+            if (
+                discharged
+                or placed
+                or "OUTLET" not in facts
+                or action is None
+                or view is None
+                or view.needs_reconciliation
+                or view.task_type not in {"PUT_TO_RACK", "PUT_TO_BIN"}
+                or data["barcode"] != action["params"]["barcode"]
+                or (
+                    reel.destination != destination
+                    if reel.destination is not None
+                    else reel.arm_device_code != action["device_code"]
+                )
+            ):
+                reel.conflict = "DESTINATION_CONFLICT"
+                return True
+            if not failed(put_result):
+                return False
+            reel.arm_device_code = None
+            ng_event = outlet_ng
+            discharged = True
+        elif discharged:
             stage = ng_event.payload["stage"] if ng_event else ng_action["phase"]
             if (
                 placed

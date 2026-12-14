@@ -124,6 +124,17 @@ class NgDischargedData(ReelEventData):
         return super().no_null(value)
 
 
+class OutletNgDischargedData(Incoming, CallbackPayload):
+    event_id: UUIDText
+    reel_id: UUIDText
+    stage: Literal["OUTLET"]
+    command_code: UUIDText
+    barcode: Text
+    ng_location_code: Identifier
+    reason_code: Text
+    reason: Text
+
+
 class NgRequestedData(ReelEventData):
     source_event_id: UUIDText
     reason_code: Text

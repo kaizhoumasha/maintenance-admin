@@ -25,6 +25,7 @@ class Settings(BaseSettings):
 
     XRAY_TRANSIT_TARGETS: dict[str, dict[str, dict]] = Field(default_factory=dict)
     XRAY_RETURN_RACKS: dict[str, dict] = Field(default_factory=dict)
+    XRAY_OUTLET_NG_LOCATIONS: dict[str, str] = Field(default_factory=dict)
     XRAY_WMS_MOCK_TARGETS: dict[str, dict[str, dict]] = Field(default_factory=dict)
 
     RELIABLE_TARGETS: dict = {}
