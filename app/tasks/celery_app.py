@@ -38,10 +38,10 @@ celery_app.conf.update(
     task_serializer="json",
     result_serializer="json",
     accept_content=["json"],
-    timezone="Asia/Shanghai",
+    timezone=settings.APP_TIMEZONE,
     enable_utc=True,
     task_track_started=True,
-    # crontab 按上面的 timezone(Asia/Shanghai)解释
+    # crontab 按 APP_TIMEZONE 解释；协议和数据库仍用 UTC
     beat_schedule={
         **{
             f"advance-business-{business}": {

@@ -1,4 +1,5 @@
 from functools import lru_cache
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -10,6 +11,8 @@ class Settings(BaseSettings):
     # 项目名:OpenAPI 标题、Celery 应用名、日志器名都取它;新项目改这里(和 pyproject.toml)
     APP_NAME: str = "enterprise-backend"
     ENVIRONMENT: str = "local"
+    # 站点民事时间（IANA）。Celery crontab 按它解释；协议、租约和数据库仍用 UTC。
+    APP_TIMEZONE: str = "Asia/Shanghai"
     DATABASE_URL: str
     REDIS_URL: str
 
@@ -36,6 +39,18 @@ class Settings(BaseSettings):
     RELIABLE_MAX_CONCURRENCY: int = 4
     RELIABLE_CLAIM_BATCH_SIZE: int = 4
     RELIABLE_DB_POOL_SIZE: int = 2
+
+    @field_validator("APP_TIMEZONE")
+    @classmethod
+    def _valid_timezone(cls, value: str) -> str:
+        name = value.strip()
+        if not name:
+            raise ValueError("APP_TIMEZONE must be an IANA timezone name")
+        try:
+            ZoneInfo(name)
+        except ZoneInfoNotFoundError:
+            raise ValueError("APP_TIMEZONE must be an IANA timezone name") from None
+        return name
 
     @field_validator("*", mode="before")
     @classmethod

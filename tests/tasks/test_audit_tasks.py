@@ -7,6 +7,7 @@ from celery.schedules import crontab
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
+from app.core import get_settings
 from app.database import create_database_engine as create_async_engine
 from app.models import AuditLog, AuditLogArchive, Base
 from app.tasks import audit_tasks
@@ -18,7 +19,7 @@ def test_archive_task_registered_and_scheduled_daily_at_3() -> None:
     entry = celery_app.conf.beat_schedule["archive-audit"]
     assert entry["task"] == "audit.archive_old"
     assert entry["schedule"] == crontab(hour=3, minute=0)
-    assert celery_app.conf.timezone == "Asia/Shanghai"
+    assert celery_app.conf.timezone == get_settings().APP_TIMEZONE
 
 
 @pytest.fixture

@@ -29,6 +29,21 @@ def test_weak_jwt_secret_allowed_in_local():
     _settings(ENVIRONMENT="local", JWT_SECRET_KEY="secret-string")
 
 
+def test_app_timezone_defaults_to_shanghai():
+    assert _settings(JWT_SECRET_KEY="k").APP_TIMEZONE == "Asia/Shanghai"
+
+
+def test_app_timezone_accepts_factory_zone():
+    assert _settings(JWT_SECRET_KEY="k", APP_TIMEZONE=" America/Chicago ").APP_TIMEZONE == (
+        "America/Chicago"
+    )
+
+
+def test_app_timezone_rejects_unknown_zone():
+    with pytest.raises(ValidationError, match="APP_TIMEZONE"):
+        _settings(JWT_SECRET_KEY="k", APP_TIMEZONE="Not/AZone")
+
+
 def test_cors_origins_parsed_from_comma_list():
     s = _settings(JWT_SECRET_KEY="k", CORS_ORIGINS=" http://a.com, http://b.com ,")
     assert s.cors_origins == ["http://a.com", "http://b.com"]
