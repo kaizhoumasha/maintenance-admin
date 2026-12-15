@@ -101,22 +101,33 @@ def _empty_racks():
 
 async def _racks(session, line):
     point_codes = {line.position_bindings.get(point, point): point for point in RACK_POINTS}
+    ranked_jobs = (
+        select(
+            RackJob.id.label("id"),
+            func.row_number()
+            .over(partition_by=RackJob.point, order_by=RackJob.id.desc())
+            .label("rank"),
+        )
+        .where(
+            RackJob.owner_domain == "smt_manual",
+            RackJob.work_line_id == line.id,
+            RackJob.point.in_(tuple(point_codes)),
+        )
+        .subquery()
+    )
+    loaded = (
+        await session.scalars(
+            select(RackJob)
+            .join(ranked_jobs, ranked_jobs.c.id == RackJob.id)
+            .where(ranked_jobs.c.rank <= 10)
+        )
+    ).all()
+    by_point: dict[str, list[RackJob]] = {}
+    for job in loaded:
+        by_point.setdefault(job.point, []).append(job)
     jobs = []
     for point_code in point_codes:
-        jobs.extend(
-            (
-                await session.scalars(
-                    select(RackJob)
-                    .where(
-                        RackJob.owner_domain == "smt_manual",
-                        RackJob.work_line_id == line.id,
-                        RackJob.point == point_code,
-                    )
-                    .order_by(RackJob.id.desc())
-                    .limit(10)
-                )
-            ).all()
-        )
+        jobs.extend(sorted(by_point.get(point_code, ()), key=lambda job: job.id, reverse=True))
     latest_action = RackAction.__table__.alias("latest_action")
     action_exists = exists(
         select(latest_action.c.id).where(
@@ -194,10 +205,8 @@ async def _racks(session, line):
                 submissions.setdefault(task_id, row)
 
     def interaction(row, at, wire_state):
-        if at is not None and at.tzinfo is None:
-            at = at.replace(tzinfo=UTC)
         return {
-            "at_ms": unix_ms(at) if at is not None else None,
+            "at_ms": _scan_ms(at),
             "exchange_id": row.id if wire_state == "FULL" else None,
         }
 
@@ -525,21 +534,36 @@ async def _scans(session, line, workline_id: int):
     codes = {line.device_bindings.get(role) for role in roles} - {None}
     exchange = EcsHttpExchange
     events = {}
-    for code in sorted(codes):
-        events[code] = (
+    if codes:
+        ranked_events = (
+            select(
+                exchange.id.label("id"),
+                func.row_number()
+                .over(
+                    partition_by=exchange.device_code,
+                    order_by=(exchange.started_at.desc(), exchange.id.desc()),
+                )
+                .label("rank"),
+            )
+            .where(
+                exchange.device_code.in_(codes),
+                exchange.interaction_kind == "EVENT",
+                exchange.event_type == "SCAN_COMPLETED",
+                exchange.replayed_from_id.is_(None),
+                exchange.handling_outcome.is_distinct_from("REPLAYED"),
+            )
+            .subquery()
+        )
+        rows = (
             await session.scalars(
                 select(exchange)
-                .where(
-                    exchange.device_code == code,
-                    exchange.interaction_kind == "EVENT",
-                    exchange.event_type == "SCAN_COMPLETED",
-                    exchange.replayed_from_id.is_(None),
-                    exchange.handling_outcome.is_distinct_from("REPLAYED"),
-                )
+                .join(ranked_events, ranked_events.c.id == exchange.id)
+                .where(ranked_events.c.rank <= 10)
                 .order_by(exchange.started_at.desc(), exchange.id.desc())
-                .limit(10)
             )
         ).all()
+        for row in rows:
+            events.setdefault(row.device_code, []).append(row)
     commands = await _scan_commands(
         session,
         {row.receipt_id for rows in events.values() for row in rows if row.receipt_id is not None},

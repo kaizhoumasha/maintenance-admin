@@ -44,7 +44,7 @@ class _TaskSession:
         self.statements = []
         self.rows = ()
 
-    async def scalars(self, statement):
+    async def execute(self, statement):
         self.statements.append(str(statement))
         return _ScalarResult(self.rows)
 
@@ -422,9 +422,9 @@ async def test_rack_action_reports_original_transport_exchange_times(db):
         execute = db.execute
 
         async def scalars(self, statement):
-            params = statement.compile().params.values()
-            if "KT16" in params:
+            if "rack_dispatch_job" in str(statement):
                 return _ScalarResult([job])
+            params = statement.compile().params.values()
             return _ScalarResult([action] if job.id in params or [job.id] in params else [])
 
     line = SimpleNamespace(id=3, position_bindings={"FIVE_RACK": "KT16"})

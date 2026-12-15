@@ -27,24 +27,29 @@ async def read_open_task(session, workline_id: int, *, business_code: str):
         SortingTaskRecord.owner_domain == business_code,
         SortingTaskRecord.status.in_(("QUEUED", "PREPARING", "EXECUTING")),
     )
-    open_tasks = list(
-        (
-            await session.scalars(
-                select(SortingTaskRecord)
-                .where(*open_filter)
-                .order_by(
-                    case(
-                        (SortingTaskRecord.status.in_(("PREPARING", "EXECUTING")), 0),
-                        else_=1,
-                    ),
-                    SortingTaskRecord.issued_timestamp,
-                    SortingTaskRecord.dispatch_sequence,
-                    SortingTaskRecord.task_id,
-                )
-                .limit(MAX_OPEN_TASKS)
+    open_tasks = (
+        await session.execute(
+            select(
+                SortingTaskRecord.task_id,
+                SortingTaskRecord.business_type,
+                SortingTaskRecord.status,
+                SortingTaskRecord.issued_timestamp,
+                SortingTaskRecord.queue_revision,
+                SortingTaskRecord.plan_revision,
             )
-        ).all()
-    )
+            .where(*open_filter)
+            .order_by(
+                case(
+                    (SortingTaskRecord.status.in_(("PREPARING", "EXECUTING")), 0),
+                    else_=1,
+                ),
+                SortingTaskRecord.issued_timestamp,
+                SortingTaskRecord.dispatch_sequence,
+                SortingTaskRecord.task_id,
+            )
+            .limit(MAX_OPEN_TASKS)
+        )
+    ).all()
     selected = open_tasks[0] if open_tasks else None
     open_count = len(open_tasks)
     count_capped = open_count == MAX_OPEN_TASKS

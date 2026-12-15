@@ -19,6 +19,16 @@ class TaskIssued(CallbackPayload):
     dispatch_sequence: Annotated[int, Field(strict=True, gt=0)]
 
 
+def _same_issue(existing: OpeningTask, payload: TaskIssued) -> bool:
+    return (
+        existing.task_version == payload.task_version
+        and existing.requested_sets == payload.requested_sets
+        and existing.product_code == payload.product_code
+        and existing.workline_code == payload.workline_code
+        and existing.dispatch_sequence == payload.dispatch_sequence
+    )
+
+
 async def accept(ctx: CallbackContext, payload: TaskIssued):
     from app.businesses.runtime import bind_callback_business
 
@@ -27,13 +37,7 @@ async def accept(ctx: CallbackContext, payload: TaskIssued):
         select(OpeningTask).where(OpeningTask.task_id == payload.task_id)
     )
     if existing is not None:
-        if (
-            existing.task_version != payload.task_version
-            or existing.requested_sets != payload.requested_sets
-            or existing.product_code != payload.product_code
-            or existing.workline_code != payload.workline_code
-            or existing.dispatch_sequence != payload.dispatch_sequence
-        ):
+        if not _same_issue(existing, payload):
             raise Conflict({"task_id": payload.task_id, "reason_code": "STATE_CONFLICT"}) from None
         return {"task_id": payload.task_id}
     try:
@@ -58,13 +62,7 @@ async def accept(ctx: CallbackContext, payload: TaskIssued):
         )
         if existing is None:
             raise
-        if (
-            existing.task_version != payload.task_version
-            or existing.requested_sets != payload.requested_sets
-            or existing.product_code != payload.product_code
-            or existing.workline_code != payload.workline_code
-            or existing.dispatch_sequence != payload.dispatch_sequence
-        ):
+        if not _same_issue(existing, payload):
             raise Conflict({"task_id": payload.task_id, "reason_code": "STATE_CONFLICT"}) from None
     return {"task_id": payload.task_id}
 
