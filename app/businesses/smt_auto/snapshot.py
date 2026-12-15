@@ -187,11 +187,7 @@ async def _wms_replies(session, originals):
     return {
         (row.message_id, row.operation, str(row.operation_id)): dict(
             exchange_id=str(row.id),
-            response_observed_at_ms=unix_ms(
-                row.response_observed_at.replace(tzinfo=UTC)
-                if row.response_observed_at.tzinfo is None
-                else row.response_observed_at
-            ),
+            response_observed_at_ms=_utc_ms(row.response_observed_at),
         )
         for row in rows
     }
@@ -222,6 +218,12 @@ def _decision_summary(
 
 def _object(value):
     return value if isinstance(value, dict) else {}
+
+
+def _utc_ms(value):
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=UTC)
+    return unix_ms(value)
 
 
 async def _command_metadata(session, codes):
@@ -727,9 +729,7 @@ async def _platform_scan_events(session: AsyncSession, line: WorkLine):
             id=str(row.id),
             receipt_id=str(row.receipt_id) if row.receipt_id is not None else None,
             event_type=row.event_type,
-            received_at_ms=unix_ms(row.started_at.replace(tzinfo=UTC))
-            if row.started_at.tzinfo is None
-            else unix_ms(row.started_at),
+            received_at_ms=_utc_ms(row.started_at),
             exchange_id=str(row.id) if row.request_wire_state == "FULL" else None,
             handling_outcome=row.handling_outcome,
             data={
@@ -783,9 +783,7 @@ async def _arm_commands(session: AsyncSession, line: WorkLine, role: str):
             plate_id=row.plate_id,
             barcode=row.barcode,
             step=row.step,
-            created_at_ms=unix_ms(row.created_at.replace(tzinfo=UTC))
-            if row.created_at.tzinfo is None
-            else unix_ms(row.created_at),
+            created_at_ms=_utc_ms(row.created_at),
             command=_command(
                 commands, row.command_code, row.result_ref, row.result_snapshot, row.consumed_at_ms
             ),

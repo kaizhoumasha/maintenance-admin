@@ -42,7 +42,7 @@ uv run alembic upgrade head     # 在线校验归属并迁入 enterprise_backend
 # uv run alembic revision --autogenerate -m "说明"   # 生成后先检查再 upgrade
 uv run uvicorn app.main:app --reload
 uv run celery -A app.tasks.celery_app worker -l info
-uv run celery -A app.tasks.celery_app beat -l info    # 定时任务(审计归档,每天 03:00 Asia/Shanghai);单独进程,只启动一个
+uv run celery -A app.tasks.celery_app beat -l info    # 定时任务(审计归档,每天 03:00，按时区 APP_TIMEZONE);单独进程,只启动一个
 uv run pytest        # 默认使用 SQLite/FakeRedis；未显式配置的集成测试会跳过
 scripts/lint.sh      # ruff check --fix + format
 ```
@@ -81,6 +81,7 @@ docker compose --profile app run --rm -e ADMIN_PASSWORD='<密码>' api python -m
 |---|---|
 | `APP_NAME` | 项目名：OpenAPI 标题、Celery 应用名、日志器名 |
 | `ENVIRONMENT` | `local` 开启 API 文档；非 local 要求 JWT 密钥 ≥ 32 字符 |
+| `APP_TIMEZONE` | 站点民事时间（IANA），默认 `Asia/Shanghai`。Celery crontab 按它解释；配这家厂的时区，不是进程所在机器的时区。协议、租约和数据库仍用 UTC |
 | `DATABASE_URL` / `REDIS_URL` | 必填 |
 | `JWT_SECRET_KEY` | 必填；`openssl rand -hex 32` |
 | `ACCESS_TOKEN_EXPIRE_MINUTES` / `REFRESH_TOKEN_EXPIRE_DAYS` | 默认 30 分钟 / 7 天 |

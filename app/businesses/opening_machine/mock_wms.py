@@ -32,6 +32,17 @@ class _Task:
     execution_target_sets: int | None = None
 
 
+def _piece_counts(totals: dict[str, Any]) -> bool:
+    drawn, success, ng = (totals.get(key) for key in ("drawn_pcs", "success_pcs", "ng_pcs"))
+    return (
+        not any(
+            not isinstance(value, int) or isinstance(value, bool) or value < 0
+            for value in (drawn, success, ng)
+        )
+        and drawn == success + ng
+    )
+
+
 @dataclass
 class OpeningMachineWmsMock:
     """Deterministic WMS behavior for the reviewed MVP contract.
@@ -227,35 +238,12 @@ class OpeningMachineWmsMock:
             if operation == CARTON_SUPPLY_REPORT and sides[0] not in {"UPPER", "LOWER"}:
                 return 422, "REJECTED", {"reason_code": "INVALID_DATA"}
             if operation == CARTON_SUPPLY_REPORT:
-                if not data.get("carton_id"):
-                    return 422, "REJECTED", {"reason_code": "INVALID_DATA"}
-                totals = data
-                drawn, success, ng = (
-                    totals.get(key) for key in ("drawn_pcs", "success_pcs", "ng_pcs")
-                )
-                if (
-                    any(
-                        not isinstance(value, int) or isinstance(value, bool) or value < 0
-                        for value in (drawn, success, ng)
-                    )
-                    or drawn != success + ng
-                ):
+                if not data.get("carton_id") or not _piece_counts(data):
                     return 422, "REJECTED", {"reason_code": "INVALID_DATA"}
                 return 200, "RECORDED", {}
             for side in sides:
                 totals = data.get(side)
-                if not isinstance(totals, dict):
-                    return 422, "REJECTED", {"reason_code": "INVALID_DATA"}
-                drawn, success, ng = (
-                    totals.get(key) for key in ("drawn_pcs", "success_pcs", "ng_pcs")
-                )
-                if (
-                    any(
-                        not isinstance(value, int) or isinstance(value, bool) or value < 0
-                        for value in (drawn, success, ng)
-                    )
-                    or drawn != success + ng
-                ):
+                if not isinstance(totals, dict) or not _piece_counts(totals):
                     return 422, "REJECTED", {"reason_code": "INVALID_DATA"}
             return 200, "RECORDED", {}
         if operation == DISCREPANCY:

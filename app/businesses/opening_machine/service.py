@@ -132,6 +132,14 @@ class OpeningMachineService:
                 source_location = positions[
                     "UPPER_SOURCE" if cover_type == "UPPER" else "LOWER_SOURCE"
                 ]
+                request = PickAndPut(
+                    cover_type=cover_type,
+                    start_operation_id=task.started_operation_id,
+                    source=OpeningLocation(location_id=source_location, location_type="BIN"),
+                    target=OpeningLocation(
+                        location_id=positions["CARTON_INLET"], location_type="BIN"
+                    ),
+                )
                 command = await self.capabilities.ecs.create(
                     session,
                     owner=CommandOwner("opening_machine"),
@@ -140,14 +148,7 @@ class OpeningMachineService:
                     timeout_ms=30000,
                     source_event_receipt_id=task.source_event_receipt_id,
                     trigger_result=trigger_result,
-                    command=PickAndPut(
-                        cover_type=cover_type,
-                        start_operation_id=task.started_operation_id,
-                        source=OpeningLocation(location_id=source_location, location_type="BIN"),
-                        target=OpeningLocation(
-                            location_id=positions["CARTON_INLET"], location_type="BIN"
-                        ),
-                    ),
+                    command=request,
                 )
                 session.add(
                     OpeningAction(
@@ -160,16 +161,7 @@ class OpeningMachineService:
                         action_ref=call_key,
                         command_code=command.command_code,
                         device_code=device_code,
-                        request_data=PickAndPut(
-                            cover_type=cover_type,
-                            start_operation_id=task.started_operation_id,
-                            source=OpeningLocation(
-                                location_id=source_location, location_type="BIN"
-                            ),
-                            target=OpeningLocation(
-                                location_id=positions["CARTON_INLET"], location_type="BIN"
-                            ),
-                        ).model_dump(),
+                        request_data=request.model_dump(),
                         pending=False,
                     )
                 )
