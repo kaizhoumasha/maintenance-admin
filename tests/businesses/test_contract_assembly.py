@@ -95,8 +95,29 @@ def test_business_omitting_shared_command_receives_no_binding(composition, monke
     composition.COMMANDS = (SharedMove,)
     monkeypatch.setattr(catalog, "entries", lambda: (composition, other))
     bindings, annexes = catalog.validate_business_contracts()
-    assert [binding.device_role for binding in bindings] == ["TEST_SCAN"]
-    assert annexes == {KEY: ANNEX}
+    shared = [binding for binding in bindings if binding.source is SharedMove]
+    assert [binding.device_role for binding in shared] == ["TEST_SCAN"]
+    assert annexes[KEY] == ANNEX
+
+
+def test_exception_notify_is_not_limited_to_current_roles(composition, monkeypatch):
+    from app.businesses._shared.exception_notify import ExceptionNotify
+
+    other = business_composition("other", "OTHER")
+    other.DEFINITION = replace(other.DEFINITION, initial_entries=())
+    monkeypatch.setattr(catalog, "entries", lambda: (composition, other))
+    bindings, _annexes = catalog.validate_business_contracts()
+    notify = [binding for binding in bindings if binding.source is ExceptionNotify]
+    assert [(binding.device_role, binding.task_type) for binding in notify] == [
+        (None, "EXCEPTION_NOTIFY")
+    ]
+    assert catalog.command_is_allowed(
+        "test_sorting", "FUTURE_ROLE", ExceptionNotify, "EXCEPTION_NOTIFY"
+    )
+    assert catalog.command_is_allowed("other", "NEW_DEVICE", ExceptionNotify, "EXCEPTION_NOTIFY")
+    assert not catalog.command_is_allowed(
+        "missing", "FUTURE_ROLE", ExceptionNotify, "EXCEPTION_NOTIFY"
+    )
 
 
 @pytest.mark.parametrize("kind", ["ecs_event", "wms_callback"])
@@ -178,8 +199,9 @@ def test_identical_annex_contract_can_be_shared(composition, monkeypatch):
     composition.COMMANDS = other.COMMANDS = (SharedMove,)
     monkeypatch.setattr(catalog, "entries", lambda: (composition, other))
     commands, annexes = catalog.validate_business_contracts()
-    assert commands == compile_commands(SharedMove)[0]
-    assert annexes == {KEY: ANNEX}
+    shared = tuple(command for command in commands if command.source is SharedMove)
+    assert shared == compile_commands(SharedMove)[0]
+    assert annexes[KEY] == ANNEX
 
 
 def test_definition_query_does_not_crossvalidate_or_load_entries(composition):
@@ -205,7 +227,10 @@ def test_own_initial_entry_is_valid(composition, kind):
         )
         initial = InitialEntry(kind=kind, name="scan.done@v1")
     composition.DEFINITION = replace(composition.DEFINITION, initial_entries=(initial,))
-    assert catalog.validate_business_contracts() == ((), {})
+    bindings, annexes = catalog.validate_business_contracts()
+    assert bindings
+    assert {binding.task_type for binding in bindings} == {"EXCEPTION_NOTIFY"}
+    assert annexes
 
 
 def test_history_annex_conflict_never_constructs_communication_resources(monkeypatch):

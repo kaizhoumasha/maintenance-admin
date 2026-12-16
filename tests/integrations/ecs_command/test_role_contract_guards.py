@@ -63,15 +63,48 @@ def test_invalid_event_role_cannot_reserve_a_registration(monkeypatch):
 
 
 def test_command_declaration_requires_an_explicit_valid_contract():
+    values = dict(device_role="SCAN1", task_type="MOVE", annex_id="trial", annex_version="1")
     for changes in [
-        dict(device_role=None),
         dict(task_type="move"),
         dict(annex_id=""),
         dict(annex_version=None),
+        dict(device_role=""),
     ]:
-        values = dict(device_role="SCAN1", task_type="MOVE", annex_id="trial", annex_version="1")
         with pytest.raises(ValueError):
             CommandBinding(**(values | changes), source=TrialPayload)
+    universal = CommandBinding(**(values | {"device_role": None}), source=TrialPayload)
+    assert universal.device_role is None
+
+
+def test_ordinary_command_requires_roles_and_universal_command_lists_none():
+    from pydantic import BaseModel, ConfigDict
+
+    from app.integrations.ecs_command import ecs_command
+    from app.integrations.ecs_command.contracts import ErrorDetail
+
+    class Params(BaseModel):
+        model_config = ConfigDict(strict=True, extra="ignore")
+
+    def declare(**kwargs):
+        return ecs_command(
+            "MOVE",
+            annex_id="trial.universal",
+            annex_version="1",
+            result=Params,
+            error=ErrorDetail,
+            timeout_min_ms=0,
+            timeout_max_ms=1,
+            **kwargs,
+        )(type("Move", (Params,), {}))
+
+    with pytest.raises(ValueError, match="nonempty"):
+        declare()
+    with pytest.raises(ValueError, match="cannot list"):
+        declare(any_device_role=True, device_roles=("SCAN1",))
+    declared = declare(any_device_role=True)
+    declaration = command_declaration(declared)
+    assert declaration.any_device_role is True
+    assert declaration.bindings[0].device_role is None
 
 
 def test_role_contract_assembly_rejects_duplicates_and_missing_annexes(runtime):

@@ -11,7 +11,7 @@ from app.integrations.registration import RegistrationSource, validate_registrat
 
 @dataclass(frozen=True)
 class CommandBinding:
-    device_role: str
+    device_role: str | None
     task_type: str
     annex_id: str
     annex_version: str
@@ -20,7 +20,10 @@ class CommandBinding:
 
     def __post_init__(self):
         source = validate_registration_source(self.source)
-        for name in (self.device_role, self.task_type):
+        names = (
+            (self.task_type,) if self.device_role is None else (self.device_role, self.task_type)
+        )
+        for name in names:
             if not isinstance(name, str) or not re.fullmatch(r"[A-Z][A-Z0-9_]*", name):
                 raise ValueError(f"{source.location}: invalid ECS role/task {name!r}")
         if any(

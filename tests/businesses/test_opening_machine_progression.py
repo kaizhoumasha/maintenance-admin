@@ -18,6 +18,10 @@ class _Session:
         self.line = line
         self.action = action
         self.added = []
+        self._scalar_calls = 0
+
+    def begin_nested(self):
+        return self
 
     async def __aenter__(self):
         return self
@@ -39,7 +43,8 @@ class _Session:
         return SimpleNamespace(all=lambda: [self.task])
 
     async def scalar(self, query):
-        return self.action
+        self._scalar_calls += 1
+        return self.action if self._scalar_calls == 1 else None
 
     def add(self, value):
         self.added.append(value)
@@ -260,6 +265,8 @@ async def test_scan_pending_waits_for_pick_result_before_next_cover():
         command_code="cmd-1",
         sequence_no=1,
         carton_id=None,
+        action_ref="OPEN-003:PICK",
+        device_code="OP-ARM01",
     )
     session = _Session(task, action=action)
     command = SimpleNamespace(result=None)
@@ -275,6 +282,96 @@ async def test_scan_pending_waits_for_pick_result_before_next_cover():
     )
 
     assert await service.scan_pending() == 1
+    assert task.pending is True
+
+
+@pytest.mark.asyncio
+async def test_failed_pick_notifies_without_stopping_the_task():
+    task = SimpleNamespace(
+        task_id="OPEN-FAILED",
+        workline_code="OPEN-LINE-01",
+        state="STARTED",
+        pending=True,
+        upper_carton_id=None,
+        lower_carton_id=None,
+    )
+    action = SimpleNamespace(
+        task_id=task.task_id,
+        kind="PICK_AND_PUT",
+        state="SENT",
+        action_ref="OPEN-FAILED:PICK",
+        command_code="cmd-1",
+        sequence_no=1,
+        carton_id=None,
+        device_code="OP-ARM01",
+    )
+    created = {}
+
+    async def create(session, **kwargs):
+        created.update(kwargs)
+        return SimpleNamespace(command_code="notify-1")
+
+    service = OpeningMachineService(
+        SimpleNamespace(
+            session_factory=lambda: _Session(task, action=action),
+            ecs=SimpleNamespace(
+                get_command=lambda *args, **kwargs: _async_value(
+                    SimpleNamespace(result={"result": "FAILED"}, command_code="cmd-1")
+                ),
+                create=create,
+            ),
+            wms=SimpleNamespace(),
+        ),
+        TaskStarted,
+    )
+
+    assert await service.scan_pending() == 1
+    assert action.state == "FAILED"
+    assert task.pending is True
+    assert created["timeout_ms"] == 0
+    assert created["command"].exception_code == "PICK_AND_PUT_FAILED"
+
+
+@pytest.mark.asyncio
+async def test_failed_pick_continues_when_notification_cannot_be_sent():
+    task = SimpleNamespace(
+        task_id="OPEN-NOTIFY-FAILED",
+        workline_code="OPEN-LINE-01",
+        state="STARTED",
+        pending=True,
+        upper_carton_id=None,
+        lower_carton_id=None,
+    )
+    action = SimpleNamespace(
+        task_id=task.task_id,
+        kind="PICK_AND_PUT",
+        state="SENT",
+        action_ref="OPEN-NOTIFY-FAILED:PICK",
+        command_code="cmd-1",
+        sequence_no=1,
+        carton_id=None,
+        device_code="OP-ARM01",
+    )
+
+    async def create(session, **kwargs):
+        raise RuntimeError("notification unavailable")
+
+    service = OpeningMachineService(
+        SimpleNamespace(
+            session_factory=lambda: _Session(task, action=action),
+            ecs=SimpleNamespace(
+                get_command=lambda *args, **kwargs: _async_value(
+                    SimpleNamespace(result={"result": "FAILED"}, command_code="cmd-1")
+                ),
+                create=create,
+            ),
+            wms=SimpleNamespace(),
+        ),
+        TaskStarted,
+    )
+
+    assert await service.scan_pending() == 1
+    assert action.state == "FAILED"
     assert task.pending is True
 
 

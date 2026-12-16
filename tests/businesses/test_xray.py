@@ -307,7 +307,9 @@ async def xray(callback_store, monkeypatch, request):
                 "device_code": cmd["device_code"],
                 "result": "FAILED" if failure else "SUCCESS",
                 "finish_time": stamp + 1,
-                "data": {
+                "data": data
+                if cmd["task_type"] == "EXCEPTION_NOTIFY"
+                else {
                     "reel_id": params.get("reel_id") or event_reels[params["source_event_id"]],
                     **data,
                 },
@@ -838,6 +840,42 @@ async def test_technical_count_discharge_does_not_wait_for_failed_result(xray):
     await x.result(cmd, failure=True, failure_stage="COUNT", diagnostic_note="extension")
     await x.drain()
     assert len(x.facts) == len(x.commands) == len(x.requests) == 1
+
+
+
+
+async def test_failed_output_arm_notifies_and_manual_clear_releases_next_reel(xray):
+    x = xray
+    x.decisions["put_target_decide"] = {
+        "result": "ACCEPT",
+        "target_locator": {"type": "TRANSIT_BIN"},
+    }
+    first, second = str(uuid4()), str(uuid4())
+    await outlet(x, reel_id=first)
+    await x.drain()
+    put = x.commands[-1]
+    await outlet(x, reel_id=second)
+    await x.drain()
+    assert await x.advance_reel(second) == "ARM_BUSY"
+
+    await x.result(put, failure=True, position="UNKNOWN")
+    await x.drain()
+    notify = next(command for command in x.commands if command["task_type"] == "EXCEPTION_NOTIFY")
+    assert notify["device_code"] == put["device_code"]
+    assert notify["timeout"] == 0
+    assert notify["params"]["exception_code"] == "PUT_FAILED"
+    assert notify["params"]["source_command_code"] == put["command_code"]
+    assert await x.advance_reel(second) == "ARM_BUSY"
+
+    await x.result(
+        notify,
+        resolution="CLEARED",
+        operator_note="现场已处理，机械臂和交接位置已释放",
+    )
+    await x.drain()
+    assert await x.advance_reel(second) == "PUT_UNRESOLVED"
+    assert x.commands[-1]["task_type"] == "PUT_TO_BIN"
+    assert x.commands[-1]["device_code"] == put["device_code"]
 
 
 @pytest.mark.parametrize("put_task", ["PUT_TO_BIN", "PUT_TO_RACK"])

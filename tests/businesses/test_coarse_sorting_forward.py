@@ -1,9 +1,12 @@
 """Original scan, decision and movement evidence survive retries and process restarts."""
 
 import json
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
+
+from app.models import WorkLine
 
 
 async def test_actual_measurements_reach_wms_unchanged_after_service_rebuild(coarse_forward):
@@ -224,6 +227,135 @@ async def test_applied_incomplete_or_failed_result_preserves_evidence_without_co
     assert (await flow.rows())[0]["pending"]
     assert await flow.dispatch() == 0
     assert len(flow.peer.commands) == 1
+
+
+async def _enable_ng(flow):
+    async with flow.factory.begin() as session:
+        line = await session.get(WorkLine, flow.line_ids[0])
+        line.position_bindings = {**line.position_bindings, "NG_COMPLETION": "STATION_NG_PLATFORM1"}
+        code = line.line_code
+    flow.service = replace(flow.service, ng_locations={code: "STATION_NG_PLATFORM1"})
+
+
+async def _actions(flow, job_id):
+    from sqlalchemy import select
+
+    async with flow.factory() as session:
+        return list(
+            (
+                await session.execute(
+                    select(flow.action_table).where(flow.action_table.c.job_id == job_id)
+                )
+            ).mappings()
+        )
+
+
+async def test_failed_forward_stops_for_reconciliation_and_notifies(coarse_forward):
+    flow = coarse_forward
+    await _enable_ng(flow)
+    row = await flow.prepare_command()
+    await flow.dispatch()
+    assert (
+        await flow.result(
+            row,
+            result="FAILED",
+            data={},
+            error_detail={"code": "BLOCKED", "msg": "mock failure"},
+        )
+    ).status_code == 200
+    assert await flow.service.advance(row["id"]) == "MOVE_RECONCILIATION_REQUIRED"
+    saved = (await flow.rows())[0]
+    assert saved["ng_reason_code"] is None
+    assert saved["pending"]
+    actions = await _actions(flow, saved["id"])
+    notify = next(action for action in actions if action["kind"] == "EXCEPTION_NOTIFY")
+    assert notify["command_code"]
+    assert notify["round_no"] == 1
+    assert notify["device_code"] == saved["conveyor_device_code"]
+    assert all(action["kind"] != "MOVE_TO_NG" for action in actions)
+    assert await flow.dispatch() == 1
+    assert json.loads(flow.peer.commands[-1])["task_type"] == "EXCEPTION_NOTIFY"
+
+
+async def test_manual_exception_cleared_releases_failed_forward(coarse_forward):
+    flow = coarse_forward
+    await _enable_ng(flow)
+    row = await flow.prepare_command()
+    await flow.dispatch()
+    assert (
+        await flow.result(
+            row,
+            result="FAILED",
+            data={},
+            error_detail={"code": "BLOCKED", "msg": "mock failure"},
+        )
+    ).status_code == 200
+    assert await flow.service.advance(row["id"]) == "MOVE_RECONCILIATION_REQUIRED"
+    notify = next(
+        action for action in await _actions(flow, row["id"]) if action["kind"] == "EXCEPTION_NOTIFY"
+    )
+    assert await flow.dispatch() == 1
+    assert (
+        await flow.result(
+            {
+                "command_code": notify["command_code"],
+                "device_code": notify["device_code"],
+            },
+            result="SUCCESS",
+            data={
+                "resolution": "CLEARED",
+                "operator_note": "现场已移除异常物料并释放输送线",
+            },
+        )
+    ).status_code == 200
+    assert await flow.service.advance(row["id"]) == "MANUAL_CLEARED"
+    assert (await flow.rows())[0]["pending"] is False
+
+
+@pytest.mark.parametrize(
+    "decision,code,status,expected,notified",
+    [
+        (
+            {"result": "NG", "reason_code": "BARCODE_INVALID"},
+            "DECIDED",
+            200,
+            "AWAITING_NG_RESULT",
+            True,
+        ),
+        (
+            {"reason_code": "INVALID_DATA"},
+            "REJECTED",
+            422,
+            "VALIDATION_RECONCILIATION_REQUIRED",
+            False,
+        ),
+    ],
+)
+async def test_terminal_wms_rejection_diverts_only_for_business_reason(
+    coarse_forward, decision, code, status, expected, notified
+):
+    flow = coarse_forward
+    await _enable_ng(flow)
+    flow.peer.decision, flow.peer.decision_code, flow.peer.decision_status = decision, code, status
+    assert (await flow.post(flow.event())).status_code == 200
+    row = (await flow.rows())[0]
+    assert await flow.service.advance(row["id"]) == "AWAITING_VALIDATION_RESULT"
+    assert await flow.dispatch() == 1
+    assert await flow.service.advance(row["id"]) == expected
+    saved = (await flow.rows())[0]
+    actions = await _actions(flow, saved["id"])
+    kinds = [action["kind"] for action in actions]
+    if notified:
+        assert saved["ng_reason_code"] == "BARCODE_INVALID"
+        notify = next(action for action in actions if action["kind"] == "EXCEPTION_NOTIFY")
+        assert notify["round_no"] == 1
+        assert notify["command_code"]
+        assert notify["device_code"] == saved["device_code"]
+        assert "MOVE_TO_NG" in kinds
+    else:
+        assert "EXCEPTION_NOTIFY" not in kinds
+        assert "MOVE_TO_NG" not in kinds
+        assert saved["command_code"] is None
 
 
 @pytest.mark.parametrize(

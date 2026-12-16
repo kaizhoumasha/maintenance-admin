@@ -449,3 +449,56 @@ async def test_new_command_requires_declared_contract_and_own_workline(db, monke
     else:
         with pytest.raises(ValueError, match="configured|authorized"):
             await authorize_new_command(db, owner, device_code, Move)
+
+
+async def test_exception_notify_authorization_checks_workline_without_role(monkeypatch):
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from app.businesses import catalog
+    from app.businesses._shared.exception_notify import ExceptionNotify
+    from app.integrations.ecs_callback import registry as events
+    from app.integrations.ecs_command import CommandOwner
+    from app.integrations.wms_callback import registry as callbacks
+    from app.integrations.wms_request import operation as requests
+    from app.services import device_routes
+    from tests.helpers import business_composition
+
+    class Bound:
+        device_code = "D9"
+        work_line_id = 7
+
+        @property
+        def device_role(self):
+            raise AssertionError("device_role was read")
+
+    class Session:
+        def __init__(self, business_code):
+            self.business_code = business_code
+
+        async def get(self, model, ident, populate_existing=False):
+            assert ident == 7
+            return SimpleNamespace(business_code=self.business_code)
+
+    entry = business_composition("first")
+    entry.DEFINITION = replace(entry.DEFINITION, initial_entries=())
+    entry.ENTRY_MODULES = ()
+    monkeypatch.setattr(catalog, "entries", lambda: (entry,))
+    monkeypatch.setattr(catalog, "_validated_entries", None)
+    monkeypatch.setattr(events, "_registry", {})
+    monkeypatch.setattr(callbacks, "_registry", {})
+    monkeypatch.setattr(requests, "_registry", {})
+    catalog.validate_business_contracts()
+
+    async def resolve_binding(session, device_code):
+        assert device_code == "D9"
+        return Bound()
+
+    monkeypatch.setattr(device_routes, "resolve_binding", resolve_binding)
+    await device_routes.authorize_new_command(
+        Session("first"), CommandOwner(domain="first"), "D9", ExceptionNotify
+    )
+    with pytest.raises(ValueError, match="authorized"):
+        await device_routes.authorize_new_command(
+            Session("second"), CommandOwner(domain="first"), "D9", ExceptionNotify
+        )

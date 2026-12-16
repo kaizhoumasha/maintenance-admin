@@ -86,7 +86,10 @@ class OpeningSupplyEntry(Base):
 class OpeningAction(Base):
     __tablename__ = "opening_machine_action"
     __table_args__ = (
-        CheckConstraint("kind IN ('PICK_AND_PUT','OPEN_CARTON','PICK_LAYER_QUOTA')", name="kind"),
+        CheckConstraint(
+            "kind IN ('PICK_AND_PUT','OPEN_CARTON','PICK_LAYER_QUOTA','EXCEPTION_NOTIFY')",
+            name="kind",
+        ),
         CheckConstraint("state IN ('PENDING','SENT','APPLIED','FAILED')", name="state"),
         UniqueConstraint("task_id", "kind", "sequence_no", name="task_kind_sequence"),
         UniqueConstraint("call_key", name="opening_machine_action_call_key_key"),

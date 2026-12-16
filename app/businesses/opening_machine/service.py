@@ -1,12 +1,18 @@
+import logging
+
 from sqlalchemy import select
 
+from app.businesses._shared.exception_notify import ExceptionNotify
 from app.core.identifiers import uuid7
+from app.diagnostics import log_exception
 from app.integrations.ecs_command import CommandOwner, TriggerResult
 from app.models import WorkLine
 
 from .definition import POSITION_ROLES
 from .ecs_command import OpeningLocation, PickAndPut
 from .models import OpeningAction, OpeningTask
+
+logger = logging.getLogger(__name__)
 
 
 class OpeningMachineService:
@@ -91,7 +97,19 @@ class OpeningMachineService:
                         continue
                     action.state = "APPLIED" if result_status == "SUCCESS" else "FAILED"
                     if action.state == "FAILED":
-                        task.pending = False
+                        try:
+                            async with session.begin_nested():
+                                await self._notify_failed_action(session, task, action, command)
+                        except Exception as error:
+                            log_exception(
+                                logger,
+                                "Opening machine exception notification was not persisted",
+                                error,
+                                component="opening_machine",
+                                phase="exception_notify",
+                                context={"task_id": task.task_id},
+                            )
+                        task.pending = True
                         continue
                     task.pending = True
                     if action.carton_id is None:
@@ -188,6 +206,45 @@ class OpeningMachineService:
                 task.state = "STARTING"
                 task.pending = True
             return len(tasks)
+
+    async def _notify_failed_action(self, session, task, action, command):
+        """Report a proven action failure without stopping the task."""
+        if self.capabilities.ecs is None:
+            return
+        call_key = f"{task.task_id}:EXCEPTION_NOTIFY:{action.action_ref}"
+        existing = await session.scalar(
+            select(OpeningAction).where(OpeningAction.action_ref == call_key)
+        )
+        if existing is not None:
+            return
+        model = ExceptionNotify(
+            exception_code=f"{action.kind}_FAILED",
+            action_required="MANUAL_CHECK",
+            source_command_code=action.command_code,
+        )
+        notified = await self.capabilities.ecs.create(
+            session,
+            owner=CommandOwner("opening_machine"),
+            call_key=call_key,
+            device_code=action.device_code,
+            timeout_ms=0,
+            command=model,
+        )
+        session.add(
+            OpeningAction(
+                id=str(uuid7()),
+                task_id=task.task_id,
+                carton_id=action.carton_id,
+                kind="EXCEPTION_NOTIFY",
+                sequence_no=action.sequence_no,
+                state="SENT",
+                action_ref=call_key,
+                command_code=notified.command_code,
+                device_code=action.device_code,
+                request_data=model.model_dump(),
+                pending=False,
+            )
+        )
 
 
 def build_service(capabilities):
