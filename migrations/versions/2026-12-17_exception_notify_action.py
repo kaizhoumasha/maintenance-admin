@@ -41,8 +41,8 @@ kind IN ('PICK_AND_PUT', 'OPEN_CARTON', 'PICK_LAYER_QUOTA', 'EXCEPTION_NOTIFY')
 
 
 def _check(table, name, expression):
-    op.drop_constraint(name, table, type_="check")
-    op.create_check_constraint(name, table, expression)
+    op.execute(f'ALTER TABLE "{table}" DROP CONSTRAINT IF EXISTS "{name}"')
+    op.execute(f'ALTER TABLE "{table}" ADD CONSTRAINT "{name}" CHECK ({expression})')
 
 
 def upgrade():
