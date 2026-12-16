@@ -893,11 +893,12 @@ class CoarseSortingService:
         if not location:
             return await save("NG_PLATFORM_CONFIGURATION_REQUIRED")
         action_id = str(uuid7())
+        call_key = action_id
         model = MoveToNg(barcode=row["payload"]["barcode"], reason_code=reason_code)
         command = await self.capabilities.ecs.create(
             session,
             owner=OWNER,
-            call_key=action_id,
+            call_key=call_key,
             device_code=input_arm.device_code,
             timeout_ms=30000,
             command=model,
@@ -910,7 +911,7 @@ class CoarseSortingService:
             predecessor=action,
             action_id=action_id,
             command_owner=OWNER.domain,
-            call_key=action_id,
+            call_key=call_key,
             command_code=command.command_code,
             device_code=input_arm.device_code,
             resource_snapshot={
