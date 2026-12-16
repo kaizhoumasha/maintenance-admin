@@ -842,8 +842,6 @@ async def test_technical_count_discharge_does_not_wait_for_failed_result(xray):
     assert len(x.facts) == len(x.commands) == len(x.requests) == 1
 
 
-
-
 async def test_failed_output_arm_notifies_and_manual_clear_releases_next_reel(xray):
     x = xray
     x.decisions["put_target_decide"] = {
