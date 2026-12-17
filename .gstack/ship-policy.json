@@ -1,0 +1,10 @@
+{
+  "$schema": "https://github.com/garrytan/gstack/docs/ship-policy.md#schema-v1",
+  "bump": "patch",
+  "queue_mode": "stamp-at-merge",
+  "changelog": "CHANGELOG.md",
+  "changelog_fragments": {
+    "dir": "changelog.d"
+  },
+  "min_gstack_version": "1.112.0.0"
+}
