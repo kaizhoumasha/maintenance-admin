@@ -258,3 +258,28 @@ jobs:
         env:
           SUMMARY_RESULT: ${{ needs.test-summary.result }}
         run: test "$SUMMARY_RESULT" = success
+
+  legacy-status:
+    runs-on: ubuntu-24.04
+    needs: test
+    if: ${{ always() }}
+    permissions:
+      statuses: write
+    steps:
+      - name: Publish legacy commit status
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TEST_RESULT: ${{ needs.test.result }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          case "$TEST_RESULT" in
+            success) state=success; description="CI passed" ;;
+            cancelled) state=error; description="CI cancelled" ;;
+            *) state=failure; description="CI failed" ;;
+          esac
+          gh api --method POST "repos/${GITHUB_REPOSITORY}/statuses/${HEAD_SHA}" \
+            -f state="$state" \
+            -f context="ci" \
+            -f description="$description" \
+            -f target_url="$RUN_URL"
