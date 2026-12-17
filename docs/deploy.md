@@ -69,6 +69,8 @@ python3 scripts/release_bundle.py verify \
     └── frontend-dist/
 ```
 
+联调服务器的 PostgreSQL 数据目录由包外共享 Compose 覆盖配置挂载到宿主机，当前路径为 `/srv/enterprise-backend/shared/postgres/data`。基础发布 Compose 仍保留 `pgdata` named volume，便于本地运行和联调回滚。不要把站点宿主机绝对路径写入发布包内的基础 YAML。
+
 `shared/.env` 至少确认以下设置。密钥和密码使用本站点独立值，不复用 WES。
 
 ```dotenv
@@ -113,6 +115,63 @@ scripts/backup_pg.sh
 ```
 
 备份失败时保持应用停止，不继续升级。不要执行 `down -v`，也不要停止或清理 WES 的容器、网络和数据卷。
+
+### PostgreSQL 宿主机数据挂载
+
+当前联调服务器的 PostgreSQL 使用宿主机数据目录：
+
+```text
+/srv/enterprise-backend/shared/postgres/data
+  -> /var/lib/postgresql/data
+```
+
+该挂载定义位于服务器包外的 `/srv/enterprise-backend/shared/docker-compose.integration.yml`。本地基础 `docker-compose.yml` 继续使用 `pgdata:/var/lib/postgresql/data`，发布包不绑定联调服务器路径。
+
+首次迁移或变更挂载前，先执行全量备份并记录摘要。迁移时先停止 PostgreSQL，完成 named volume 到宿主机目录的最终同步和 `PG_VERSION`、`global/pg_control` 校验，再只重建 PostgreSQL 容器。API、worker、beat、Redis 和 nginx 不应随之重建。
+
+```bash
+docker exec enterprise-backend-int-postgres-1 \
+  pg_dump -U admin -d enterprise_backend -Fc \
+  -f /tmp/enterprise_backend.before-mount.dump
+docker cp enterprise-backend-int-postgres-1:/tmp/enterprise_backend.before-mount.dump \
+  /srv/enterprise-backend/records/<迁移记录>/enterprise_backend.before-mount.dump
+sha256sum /srv/enterprise-backend/records/<迁移记录>/enterprise_backend.before-mount.dump
+```
+
+迁移完成后验证容器挂载、数据库连接、`/ready` 和 worker ping。宿主机目录由 PostgreSQL 容器 UID/GID 管理，普通 SSH 用户可能无法直接读取目录内容，应通过 `docker exec` 或临时只读容器执行校验。
+
+原 named volume 必须保留作为回滚点：
+
+```text
+enterprise-backend-int_pgdata
+/var/lib/docker/volumes/enterprise-backend-int_pgdata/_data
+```
+
+回滚时先停止 PostgreSQL，在共享 Compose 覆盖中使用外部 named volume `enterprise-backend-int_pgdata`：
+
+```yaml
+services:
+  postgres:
+    volumes: !override
+      - pgdata:/var/lib/postgresql/data
+
+volumes:
+  pgdata:
+    external: true
+    name: enterprise-backend-int_pgdata
+```
+
+再只重建 PostgreSQL 容器并验证数据库和应用健康状态。确认宿主机挂载稳定后也不要自动删除 named volume，除非另行完成恢复演练并明确批准。不要使用新的项目名创建未初始化的 `pgdata` 卷，否则会挂载到空卷而不是原回滚数据。
+
+### 最近一次联调服务器验证
+
+2026 年 12 月 17 日已在 `100.96.0.2` 完成以下验证，结果记录在 `/srv/enterprise-backend/records/postgres-data-migration-20261217135156/`。
+
+- 实际 Compose 文件为当前发布目录的 `docker-compose.yml`、`docker-compose.release.yml`、`docker-compose.site.yml`，以及包外的 `shared/docker-compose.integration.yml`。`dc config --quiet` 通过。
+- 渲染后的 PostgreSQL 挂载为 `/srv/enterprise-backend/shared/postgres/data` 到 `/var/lib/postgresql/data`，容器状态为 `healthy`。
+- PostgreSQL 容器单独重启后，数据库仍为 `31 MB`，`pg_isready` 通过，API `/ready` 返回 `{"status":"ok"}`，worker ping 返回 `pong`，其他应用容器未重建。
+- 使用外部 named volume `enterprise-backend-int_pgdata` 做了回滚配置 dry-run。临时容器解析为 `/var/lib/docker/volumes/enterprise-backend-int_pgdata/_data` 到 `/var/lib/postgresql/data`，验证后已删除临时容器和网络，生产挂载未切换。
+- 原 named volume、迁移前数据库备份和校验摘要均保留。迁移前备份的 SHA-256 为 `ef6ce68327fda23af77dcc718003318ab6c3eac18de06266e4419caffa423ab9`。
 
 ### 5. 迁移并启动
 
