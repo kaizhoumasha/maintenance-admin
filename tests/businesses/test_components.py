@@ -165,9 +165,9 @@ def test_shared_command_compiles_once_for_the_same_role(shared_component):
     )
     shared_component.first.COMPONENTS = shared_component.second.COMPONENTS = (component,)
     bindings, annexes = catalog.validate_business_contracts()
-    assert len(bindings) == 1
-    assert bindings[0].source is Move
-    assert len(annexes) == 1
+    owned = [binding for binding in bindings if binding.source is Move]
+    assert len(owned) == 1
+    assert len([key for key in annexes if key != ("ecs.exception_notify", "1")]) == 1
     assert catalog.contract_consumers(("ecs_command", "MOVE", "SHARED_SCAN")) == {"first", "second"}
 
 

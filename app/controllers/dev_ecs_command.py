@@ -118,7 +118,7 @@ def ecs_command_router(command_bindings: tuple[CommandBinding, ...]):
         }
     }
     for binding in command_bindings:
-        role, task = binding.device_role, binding.task_type
+        role, task = binding.device_role or "ANY", binding.task_type
         samples = binding.source.model_json_schema().get("examples") or []
         params = next((sample for sample in samples if isinstance(sample, dict)), None)
         annex = command_declaration(binding.source).annex

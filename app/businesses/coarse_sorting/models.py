@@ -36,6 +36,7 @@ ACTION_KINDS = (
     "PUT_TO_BIN",
     "REPORT_COMPLETION",
     "MOVE_TO_NG",
+    "EXCEPTION_NOTIFY",
     "DEPARTURE_DECIDE",
     "MOVE_RACK_OUT",
     "MOVE_RACK_IN",
@@ -161,11 +162,11 @@ class CoarseSortingAction(Base):
             "AND operation IS NOT NULL AND operation_id IS NOT NULL AND message_id IS NOT NULL "
             "AND command_owner IS NULL AND call_key IS NULL "
             "AND command_code IS NULL AND device_code IS NULL) OR "
-            "((kind IN ('MOVE_FORWARD', 'PUT_TO_BIN', 'MOVE_TO_NG')) "
+            "((kind IN ('MOVE_FORWARD', 'PUT_TO_BIN', 'MOVE_TO_NG', 'EXCEPTION_NOTIFY')) "
             "AND operation IS NULL AND operation_id IS NULL AND message_id IS NULL "
             "AND command_owner IS NOT NULL AND call_key IS NOT NULL "
             "AND command_code IS NOT NULL AND device_code IS NOT NULL "
-            "AND resource_snapshot IS NOT NULL) OR "
+            "AND (kind = 'EXCEPTION_NOTIFY' OR resource_snapshot IS NOT NULL)) OR "
             "(kind IN ('MOVE_RACK_IN', 'MOVE_RACK_OUT') "
             "AND operation IS NULL AND operation_id IS NULL AND message_id IS NULL "
             "AND command_owner IS NULL AND call_key IS NULL AND command_code IS NULL "

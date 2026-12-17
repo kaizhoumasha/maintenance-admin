@@ -1415,13 +1415,12 @@ async def cleanup_flow_results(factory, tasks, operation_ids):
         )
 
 
-def coarse_sorting_scan_table(name):
+def isolated_coarse_sorting_table(source, name):
     from sqlalchemy import MetaData
 
-    from app.businesses.coarse_sorting.models import CoarseSortingScan
     from app.database import SCHEMA
 
-    table = CoarseSortingScan.__table__.to_metadata(MetaData(schema=SCHEMA), name=name)
+    table = source.to_metadata(MetaData(schema=SCHEMA), name=name)
     for constraint in tuple(table.constraints):
         if constraint in table.foreign_key_constraints:
             table.constraints.remove(constraint)
@@ -1433,7 +1432,19 @@ def coarse_sorting_scan_table(name):
     return table
 
 
-def coarse_sorting_composition(table):
+def coarse_sorting_scan_table(name):
+    from app.businesses.coarse_sorting.models import CoarseSortingScan
+
+    return isolated_coarse_sorting_table(CoarseSortingScan.__table__, name)
+
+
+def coarse_sorting_action_table(name):
+    from app.businesses.coarse_sorting.models import CoarseSortingAction
+
+    return isolated_coarse_sorting_table(CoarseSortingAction.__table__, name)
+
+
+def coarse_sorting_composition(table, action_table=None):
     """Use the deployed declarations with an independently owned test table."""
     from types import ModuleType
 
@@ -1452,7 +1463,7 @@ def coarse_sorting_composition(table):
             ValidateBind,
         )
 
-        return CoarseSortingService(table, capabilities, ValidateBind)
+        return CoarseSortingService(table, capabilities, ValidateBind, action_table)
 
     entry.build_service = build_service
     return entry

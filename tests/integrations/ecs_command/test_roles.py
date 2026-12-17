@@ -444,3 +444,64 @@ from app.controllers.dev_registry import list_registrations
         timeout=30,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+class _BoundDevice:
+    def __init__(self, **values):
+        self.__dict__.update(values)
+
+    @property
+    def device_role(self):
+        raise AssertionError("device_role was read")
+
+    @property
+    def revision(self):
+        raise AssertionError("role revision was read")
+
+
+async def test_exception_notify_ignores_device_role():
+    from app.businesses._shared.exception_notify import ExceptionNotify
+
+    state = SimpleNamespace(
+        binding=_BoundDevice(
+            device_id=1,
+            device_code="D9",
+            device_version=1,
+            work_line_id=1,
+            work_line_version=1,
+            device_bindings={},
+            position_bindings={},
+        ),
+        origin="http://127.0.0.1:45871",
+        route_id="device.route." + str(uuid7()),
+    )
+
+    async def resolve_binding(session, device_code):
+        return state.binding if device_code == "D9" else None
+
+    async def resolve_route(session, binding):
+        return state.origin, state.route_id
+
+    bindings, annexes = compile_commands(ExceptionNotify)
+    routes = RoleRoutes(
+        bindings,
+        annexes=annexes,
+        resolve_binding=resolve_binding,
+        resolve_route=resolve_route,
+    )
+    first = await routes.resolve_declared(None, "D9", command_declaration(ExceptionNotify))
+    assert first.commands == ("EXCEPTION_NOTIFY",)
+    frozen = asdict(first) | {"retry_window": first.retry_window.total_seconds()}
+    assert await routes.authorize_frozen(None, frozen) is RouteAuthorization.ALLOW
+    state.binding = _BoundDevice(
+        device_id=1,
+        device_code="D9",
+        device_version=1,
+        work_line_id=1,
+        work_line_version=2,
+        device_bindings={},
+        position_bindings={},
+    )
+    moved = await routes.resolve_declared(None, "D9", command_declaration(ExceptionNotify))
+    assert moved.version != first.version
+    assert await routes.authorize_frozen(None, frozen) is RouteAuthorization.REVOKED

@@ -10,6 +10,7 @@ from sqlalchemy import or_, select, tuple_
 from sqlalchemy.exc import DBAPIError
 
 from app.businesses._components.rack_dispatch.service import XRAY_SOURCES
+from app.businesses._shared.exception_notify import ExceptionNotify, ExceptionNotifyResult
 from app.businesses.runtime import Capabilities
 from app.core.clock import unix_ms
 from app.core.identifiers import uuid7
@@ -415,6 +416,16 @@ class XrayService:
             return reel.conflict or ("COMPLETE" if not reel.pending else "DESTINATION_CONFIRMED")
         if "OUTLET_NG" in facts:
             return "PUT_UNRESOLVED"
+        outlet = actions.get("OUTLET")
+        put_result = terminal(views, "OUTLET")
+        if outlet and failed(put_result):
+            cleared = await self._exception_cleared(session, reel, views)
+            if cleared:
+                reel.arm_device_code = None
+                reel.pending = False
+                return "MANUAL_CLEARED"
+            await self._notify_failed_put(session, reel, outlet)
+            return "PUT_UNRESOLVED"
         if not configured:
             return "ORIGINAL_BINDING_UNAVAILABLE"
         if "NG" in actions:
@@ -776,6 +787,61 @@ class XrayService:
         )
         reel.arm_device_code = arm.device_code
         return "PUT_UNRESOLVED"
+
+    async def _notify_failed_put(self, session, reel, outlet):
+        if reel.actions.get("EXCEPTION_NOTIFY"):
+            return
+        model = ExceptionNotify(
+            exception_code="PUT_FAILED",
+            action_required="MANUAL_CHECK",
+            source_command_code=outlet["command_code"],
+        )
+        try:
+            async with session.begin_nested():
+                call_key = f"{reel.id}:EXCEPTION_NOTIFY"
+                view = await self.capabilities.ecs.create(
+                    session,
+                    owner=OWNER,
+                    call_key=call_key,
+                    device_code=outlet["device_code"],
+                    timeout_ms=0,
+                    command=model,
+                )
+                reel.actions = {
+                    **reel.actions,
+                    "EXCEPTION_NOTIFY": {
+                        "command_code": view.command_code,
+                        "call_key": call_key,
+                        "device_code": outlet["device_code"],
+                        "source_command_code": outlet["command_code"],
+                    },
+                }
+        except Exception as error:
+            log_exception(
+                logger,
+                "X-Ray exception notification was not persisted",
+                error,
+                component="xray",
+                phase="exception_notify",
+                context={"request_id": reel.id},
+            )
+
+    async def _exception_cleared(self, session, reel, views):
+        action = reel.actions.get("EXCEPTION_NOTIFY")
+        if not action:
+            return False
+        view = views.get("EXCEPTION_NOTIFY")
+        if view is None:
+            view = await self.capabilities.ecs.get_command(
+                session, owner=OWNER, command_code=action["command_code"]
+            )
+        if view is None or view.result is None or view.result.get("result") != "SUCCESS":
+            return False
+        try:
+            resolution = ExceptionNotifyResult.model_validate(view.result.get("data"))
+            return resolution.resolution == "CLEARED"
+        except ValidationError:
+            return False
 
     async def _ng(self, session, reel, stage, source, intent, code, message, *, barcode=None):
         params = {

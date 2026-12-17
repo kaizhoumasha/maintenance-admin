@@ -16,6 +16,7 @@ class CommandDeclaration:
     model: type[BaseModel]
     bindings: tuple[CommandBinding, ...]
     annex: DeviceAnnex
+    any_device_role: bool = False
 
 
 def _strict_model(model):
@@ -56,7 +57,8 @@ def _validate_annex(annex):
 def ecs_command(
     task_type,
     *,
-    device_roles: tuple[str, ...],
+    device_roles: tuple[str, ...] | None = None,
+    any_device_role: bool = False,
     annex_id,
     annex_version,
     result,
@@ -73,14 +75,19 @@ def ecs_command(
         try:
             if _DECLARATION in model.__dict__:
                 raise ValueError("command model already has a declaration")
-            if not isinstance(device_roles, tuple) or not device_roles:
-                raise ValueError("device_roles must be a nonempty tuple")
-            if len(set(device_roles)) != len(device_roles):
-                raise ValueError("device_roles must be unique")
-            bindings = tuple(
-                CommandBinding(role, task_type, annex_id, annex_version, model)
-                for role in device_roles
-            )
+            if any_device_role:
+                if device_roles not in (None, ()):
+                    raise ValueError("any_device_role cannot list device_roles")
+                bindings = (CommandBinding(None, task_type, annex_id, annex_version, model),)
+            else:
+                if not isinstance(device_roles, tuple) or not device_roles:
+                    raise ValueError("device_roles must be a nonempty tuple")
+                if len(set(device_roles)) != len(device_roles):
+                    raise ValueError("device_roles must be unique")
+                bindings = tuple(
+                    CommandBinding(role, task_type, annex_id, annex_version, model)
+                    for role in device_roles
+                )
             annex = DeviceAnnex(model, result, error, timeout_min_ms, timeout_max_ms)
             _validate_annex(annex)
             merge_annexes({}, {(annex_id, annex_version): annex}, source=source.location)
@@ -88,7 +95,11 @@ def ecs_command(
             raise ValueError(
                 f"{source.location}: {exc}; 修复: 校对原模型的严格字段、角色、附录和超时声明"
             ) from None
-        setattr(model, _DECLARATION, CommandDeclaration(model, bindings, annex))
+        setattr(
+            model,
+            _DECLARATION,
+            CommandDeclaration(model, bindings, annex, any_device_role=any_device_role),
+        )
         return model
 
     return decorate
@@ -103,9 +114,12 @@ def command_declaration(model) -> CommandDeclaration:
     try:
         if not isinstance(declaration, CommandDeclaration) or declaration.model is not model:
             raise ValueError("exact command model has no declaration")
+        universal = tuple(binding.device_role is None for binding in declaration.bindings)
         if (
             not declaration.bindings
             or declaration.annex.params_model is not model
+            or (any(universal) and not all(universal))
+            or declaration.any_device_role != all(universal)
             or any(
                 binding.source is not model
                 or source != replace(binding.registration_source, local_only=source.local_only)

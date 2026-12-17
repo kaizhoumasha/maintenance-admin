@@ -129,10 +129,14 @@ def input_target(business_code: str, key: tuple[str, str, str | None]) -> InputT
     return _validated_entries.targets.get((business_code, key))
 
 
-def command_is_allowed(business_code: str, role: str, model: type, task_type: str) -> bool:
+def command_is_allowed(business_code: str, role: str | None, model: type, task_type: str) -> bool:
+    validated_entries()
+    commands = _validated_entries.commands
+    if commands.get((None, task_type)) is model:
+        return business_code in contract_consumers(("ecs_command", task_type, None))
     return (
         business_code in contract_consumers(("ecs_command", task_type, role))
-        and _validated_entries.commands.get((role, task_type)) is model
+        and commands.get((role, task_type)) is model
     )
 
 
@@ -364,11 +368,18 @@ def validate_business_contracts() -> tuple[
         definition = _effective(entry)
         prefix = entry.__name__.rsplit(".", 1)[0] + "."
         roles = {role.role_key for role in definition.device_roles}
+        from app.businesses._shared.exception_notify import ExceptionNotify
+
         models = tuple(
             dict.fromkeys(
-                model
-                for _, _, _, _, _, declared_models in _providers(entry)
-                for model in declared_models
+                (
+                    *(
+                        model
+                        for _, _, _, _, _, declared_models in _providers(entry)
+                        for model in declared_models
+                    ),
+                    ExceptionNotify,
+                )
             )
         )
         compiled, declared = compile_commands(*models)
@@ -377,11 +388,14 @@ def validate_business_contracts() -> tuple[
             model_bindings = [binding for binding in compiled if binding.source is model]
             model_roles = {binding.device_role for binding in model_bindings}
             source = model_bindings[0].registration_source.location
-            if model_roles - all_roles:
+            if None in model_roles:
+                if model_roles != {None}:
+                    raise ValueError(f"{location}: universal command cannot list roles: {source}")
+            elif model_roles - all_roles:
                 raise ValueError(
                     f"{location}: undeclared command role {model_roles - all_roles!r}: {source}"
                 )
-            if not model_roles & roles:
+            elif not model_roles & roles:
                 raise ValueError(f"{location}: command requires an own declared role: {source}")
         entry_annex_sources = {}
 
@@ -394,7 +408,7 @@ def validate_business_contracts() -> tuple[
             )
 
         for command in compiled:
-            if command.device_role not in roles:
+            if command.device_role is not None and command.device_role not in roles:
                 continue
             source = command.registration_source.location
             key = (command.annex_id, command.annex_version)

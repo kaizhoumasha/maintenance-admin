@@ -8,6 +8,7 @@ import httpx
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.identifiers import validate_uuid7
+from app.core.strict_json import canonical_digest
 from app.integrations.ecs_callback.binding import BindingResolver, DeviceBinding
 from app.integrations.ecs_command.contracts import (
     PROTOCOL_RETRY_WINDOW,
@@ -20,6 +21,18 @@ from app.integrations.ecs_command.routing import (
     RouteSnapshot,
     normalize_origin,
 )
+
+
+def _bound_device_version(binding):
+    """Identity of a device on its workline, without consulting its role."""
+    return "2:" + canonical_digest(
+        {
+            "device_id": binding.device_id,
+            "device_version": binding.device_version,
+            "work_line_id": binding.work_line_id,
+            "work_line_version": binding.work_line_version,
+        }
+    )
 
 
 def _validate_route_id(route_id):
@@ -60,11 +73,14 @@ class RoleRoutes:
     async def _snapshot(self, session, binding, entry: CommandBinding) -> RouteSnapshot:
         origin, route_id = await self._resolve_route(session, binding)
         _validate_route_id(route_id)
+        version = (
+            binding.revision if entry.device_role is not None else _bound_device_version(binding)
+        )
         return RouteSnapshot(
             binding.device_code,
             origin,
             route_id,
-            binding.revision,
+            version,
             entry.annex_id,
             entry.annex_version,
             (entry.task_type,),
@@ -75,13 +91,27 @@ class RoleRoutes:
         binding = await self._resolve_binding(session, device_code)
         if binding is None:
             raise ValueError("Current device role is not configured")
-        expected = next(
-            (entry for entry in declaration.bindings if entry.device_role == binding.device_role),
-            None,
-        )
+        if declaration.any_device_role:
+            expected = next(
+                (entry for entry in declaration.bindings if entry.device_role is None), None
+            )
+            entry = None if expected is None else self.bindings.get((None, expected.task_type))
+        else:
+            expected = next(
+                (
+                    entry
+                    for entry in declaration.bindings
+                    if entry.device_role == binding.device_role
+                ),
+                None,
+            )
+            entry = (
+                None
+                if expected is None
+                else self.bindings.get((binding.device_role, expected.task_type))
+            )
         if binding.device_code != device_code or expected is None:
             raise ValueError("Declared command does not match current device role")
-        entry = self.bindings.get((binding.device_role, expected.task_type))
         if entry is None or (entry.annex_id, entry.annex_version) != (
             expected.annex_id,
             expected.annex_version,
@@ -126,7 +156,15 @@ class RoleRoutes:
             return RouteAuthorization.REVOKED
         if binding.device_code != frozen["device_code"]:
             return RouteAuthorization.UNKNOWN
-        entry = self.bindings.get((binding.device_role, commands[0]))
+        universal = self.bindings.get((None, commands[0]))
+        if (
+            universal is not None
+            and frozen["annex_id"] == universal.annex_id
+            and frozen["annex_version"] == universal.annex_version
+        ):
+            entry = universal
+        else:
+            entry = self.bindings.get((binding.device_role, commands[0]))
         if entry is None:
             return RouteAuthorization.REVOKED
         expected = asdict(await self._snapshot(session, binding, entry))

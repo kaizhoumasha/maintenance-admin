@@ -103,9 +103,18 @@ async def test_formal_pending_ng_registers_move_to_ng_command(ng):
     assert saved.get("ng_reason_code") == NG_DECISION["reason_code"]
     assert saved["current_action_id"] != row["current_action_id"]
     actions = await ng.action_rows(row["id"])
-    assert [action["kind"] for action in actions] == ["VALIDATE_BIND", "MOVE_TO_NG"]
-    assert await ng.dispatch() == 1
-    assert len(ng.peer.commands) == 1
+    assert [action["kind"] for action in actions] == [
+        "VALIDATE_BIND",
+        "EXCEPTION_NOTIFY",
+        "MOVE_TO_NG",
+    ]
+    notify = next(action for action in actions if action["kind"] == "EXCEPTION_NOTIFY")
+    assert notify["round_no"] == 1 and notify["command_code"]
+    assert await ng.dispatch() == 2
+    assert sorted(json.loads(body)["task_type"] for body in ng.peer.commands) == [
+        "EXCEPTION_NOTIFY",
+        "MOVE_TO_NG",
+    ]
 
 
 async def dispatch_ng(flow):

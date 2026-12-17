@@ -23,6 +23,8 @@ def without_event_id(payload):
 
 def command_evidence(reel, actions, views):
     for stage in actions:
+        if stage == "EXCEPTION_NOTIFY":
+            continue
         view = views[stage]
         if view is None:
             return "COMMAND_EVIDENCE_UNAVAILABLE"

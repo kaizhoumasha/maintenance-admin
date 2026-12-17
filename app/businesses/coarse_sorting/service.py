@@ -10,6 +10,7 @@ from sqlalchemy import JSON, Table, and_, func, literal, or_, select
 from sqlalchemy.exc import DBAPIError
 
 from app.businesses._components.rack_dispatch.service import RackDispatch
+from app.businesses._shared.exception_notify import ExceptionNotifyResult
 from app.businesses.runtime import Capabilities, require_runtime
 from app.core.identifiers import uuid7
 from app.core.strict_json import canonical_digest
@@ -23,6 +24,7 @@ from app.models import Device, WorkLine
 from app.reliable.lifecycle import EvidencePersistenceError, database_failure_code
 from app.services.workline_service import business_configuration_issue, read_workline
 
+from .continuation import notify_for_command, notify_for_validation
 from .contracts import (
     ALLOCATE,
     REPORT,
@@ -279,6 +281,19 @@ class CoarseSortingService:
             if result is not None:
                 if action and action["kind"] == "MOVE_FORWARD":
                     await self._consume(session, action, self._ecs_evidence(observed))
+                if (
+                    isinstance(result, dict)
+                    and result.get("result") == "FAILED"
+                    and self.ng_locations is not None
+                    and row["binding_id"]
+                ):
+                    return await self._stop_failed_move(
+                        session,
+                        row,
+                        action,
+                        save,
+                        observed,
+                    )
                 if self._move_complete(observed, row):
                     if self.direct_put:
                         if (
@@ -377,6 +392,24 @@ class CoarseSortingService:
         if decision.result == "NG":
             evidence = self._wms_evidence(result)
             if self.ng_locations is not None:
+                try:
+                    async with session.begin_nested():
+                        await self._notify_exception(
+                            session,
+                            row,
+                            action,
+                            row["device_code"],
+                            notify_for_validation(result, decision.reason_code),
+                        )
+                except Exception as error:
+                    log_exception(
+                        logger,
+                        "Coarse sorting exception notification was not persisted",
+                        error,
+                        component="coarse_sorting",
+                        phase="exception_notify",
+                        context={"request_id": row["id"]},
+                    )
                 return await self._register_ng(
                     session,
                     row,
@@ -562,19 +595,18 @@ class CoarseSortingService:
         if table is None:
             return None
         action_id = action_id or str(uuid7())
-        await session.execute(
-            table.insert().values(
-                id=action_id,
-                job_id=row["id"],
-                kind=kind,
-                round_no=round_no,
-                predecessor_action_id=predecessor["id"] if predecessor else None,
-                request_data=request_data,
-                evidence_history=[],
-                created_at=self.clock(),
-                **references,
-            )
+        values = dict(
+            id=action_id,
+            job_id=row["id"],
+            kind=kind,
+            round_no=round_no,
+            predecessor_action_id=predecessor["id"] if predecessor else None,
+            request_data=request_data,
+            evidence_history=[],
+            created_at=self.clock(),
+            **references,
         )
+        await session.execute(table.insert().values(**values))
         from app.integrations.history import SourceRef, link_source
 
         source = (
@@ -756,6 +788,195 @@ class CoarseSortingService:
             "timestamp": saved.get("response_timestamp"),
             "data": saved.get("response_data"),
         }
+
+    async def _notify_exception(self, session, row, predecessor, device_code, model):
+        if not device_code or self.action_table is None:
+            return None
+        existing = await session.scalar(
+            select(self.action_table.c.id).where(
+                self.action_table.c.job_id == row["id"],
+                self.action_table.c.kind == "EXCEPTION_NOTIFY",
+            )
+        )
+        if existing is not None:
+            return existing
+        call_key = f"{row['id']}:EXCEPTION_NOTIFY:{model.exception_code}"
+        command = await self.capabilities.ecs.create(
+            session,
+            owner=OWNER,
+            call_key=call_key,
+            device_code=device_code,
+            timeout_ms=0,
+            command=model,
+        )
+        return await self._insert_action(
+            session,
+            row,
+            "EXCEPTION_NOTIFY",
+            model.model_dump(),
+            predecessor=predecessor,
+            command_owner=OWNER.domain,
+            call_key=call_key,
+            command_code=command.command_code,
+            device_code=device_code,
+        )
+
+    async def _exception_cleared(self, session, row):
+        if self.action_table is None:
+            return False
+        action = (
+            (
+                await session.execute(
+                    select(self.action_table)
+                    .where(
+                        self.action_table.c.job_id == row["id"],
+                        self.action_table.c.kind == "EXCEPTION_NOTIFY",
+                    )
+                    .order_by(self.action_table.c.created_at.desc(), self.action_table.c.id.desc())
+                    .limit(1)
+                )
+            )
+            .mappings()
+            .one_or_none()
+        )
+        if action is None:
+            return False
+        command = await self.capabilities.ecs.get_command(
+            session, owner=OWNER, command_code=action["command_code"]
+        )
+        if command is None or command.result is None or command.result.get("result") != "SUCCESS":
+            return False
+        try:
+            resolution = ExceptionNotifyResult.model_validate(command.result.get("data"))
+        except ValidationError:
+            return False
+        if resolution.resolution != "CLEARED":
+            return False
+        await self._consume(session, action, self._ecs_evidence(asdict(command)))
+        return True
+
+    async def _ensure_exception_notify(self, session, row, predecessor, device_code, model):
+        if await self._exception_cleared(session, row):
+            return True
+        try:
+            async with session.begin_nested():
+                await self._notify_exception(session, row, predecessor, device_code, model)
+        except Exception as error:
+            log_exception(
+                logger,
+                "Coarse sorting exception notification was not persisted",
+                error,
+                component="coarse_sorting",
+                phase="exception_notify",
+                context={"request_id": row["id"]},
+            )
+        return False
+
+    async def _divert_failed_move(
+        self,
+        session,
+        row,
+        action,
+        line,
+        input_arm,
+        save,
+        device_code,
+        *,
+        reason_code="MOVE_FAILED",
+        notify_model=None,
+        **saved,
+    ):
+        issue = await self._ng_configuration_issue(session, row, line, input_arm)
+        if issue:
+            return await save(issue)
+        location = line.position_bindings.get("NG_COMPLETION")
+        if not location:
+            return await save("NG_PLATFORM_CONFIGURATION_REQUIRED")
+        action_id = str(uuid7())
+        call_key = action_id
+        model = MoveToNg(barcode=row["payload"]["barcode"], reason_code=reason_code)
+        command = await self.capabilities.ecs.create(
+            session,
+            owner=OWNER,
+            call_key=call_key,
+            device_code=input_arm.device_code,
+            timeout_ms=30000,
+            command=model,
+        )
+        await self._insert_action(
+            session,
+            row,
+            "MOVE_TO_NG",
+            model.model_dump(),
+            predecessor=action,
+            action_id=action_id,
+            command_owner=OWNER.domain,
+            call_key=call_key,
+            command_code=command.command_code,
+            device_code=input_arm.device_code,
+            resource_snapshot={
+                **self._device_snapshot(input_arm, line.version, "INPUT_ARM"),
+                "completion_location": location,
+            },
+        )
+        reason = await save(
+            "AWAITING_NG_RESULT",
+            state="AWAITING_NG",
+            current_action_id=action_id,
+            binding_id=None,
+            ng_reason_code=reason_code,
+            **saved,
+        )
+        if notify_model is not None:
+            try:
+                async with session.begin_nested():
+                    await self._notify_exception(
+                        session,
+                        row,
+                        {"id": action_id},
+                        device_code,
+                        notify_model,
+                    )
+            except Exception as error:
+                log_exception(
+                    logger,
+                    "Coarse sorting exception notification was not persisted",
+                    error,
+                    component="coarse_sorting",
+                    phase="exception_notify",
+                    context={"request_id": row["id"]},
+                )
+        return reason
+
+    async def _stop_failed_move(self, session, row, action, save, observed):
+        if await self._ensure_exception_notify(
+            session,
+            row,
+            action,
+            row["conveyor_device_code"],
+            notify_for_command(observed, exception_code="MOVE_FAILED"),
+        ):
+            return await save("MANUAL_CLEARED", pending=False, move_result=observed)
+        reason = await save("MOVE_RECONCILIATION_REQUIRED", move_result=observed)
+        try:
+            async with session.begin_nested():
+                await self._notify_exception(
+                    session,
+                    row,
+                    action,
+                    row["conveyor_device_code"],
+                    notify_for_command(observed, exception_code="MOVE_FAILED"),
+                )
+        except Exception as error:
+            log_exception(
+                logger,
+                "Coarse sorting exception notification was not persisted",
+                error,
+                component="coarse_sorting",
+                phase="exception_notify",
+                context={"request_id": row["id"]},
+            )
+        return reason
 
     async def _register_ng(self, session, row, action, line, input_arm, evidence, save, **values):
         scan_facts = dict(row["payload"])
@@ -1314,6 +1535,17 @@ class CoarseSortingService:
                 session,
                 action,
                 {**evidence, "applied_put": self._put_identity(action)},
+            )
+        if outcome == "FAILED":
+            await self._ensure_exception_notify(
+                session,
+                row,
+                action,
+                action["device_code"],
+                notify_for_command(
+                    {"command_code": action["command_code"]},
+                    exception_code="PUT_TO_BIN_FAILED",
+                ),
             )
         values = dict(
             state="AWAITING_REPORT",

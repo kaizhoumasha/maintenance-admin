@@ -430,22 +430,26 @@ async def coarse_scan(callback_store, monkeypatch):
     from app.reliable import Outbox
     from tests.helpers import (
         add_bound_device,
+        coarse_sorting_action_table,
         coarse_sorting_composition,
         coarse_sorting_scan_table,
     )
 
     table = coarse_sorting_scan_table("coarse_scan_test_" + uuid7().hex)
-    composition = coarse_sorting_composition(table)
+    action_table = coarse_sorting_action_table("coarse_action_test_" + uuid7().hex)
+    composition = coarse_sorting_composition(table, action_table)
     definition = composition.DEFINITION
     engine = callback_store.kw["bind"]
     codes, line_ids, route_ids, conveyor_codes = [], [], [], []
     async with engine.begin() as connection:
         await connection.run_sync(table.create)
+        await connection.run_sync(action_table.create)
     monkeypatch.setattr(events, "_registry", {})
     monkeypatch.setattr(app.state, "ecs_event_binding_resolver", resolve_binding)
     state = SimpleNamespace(
         factory=callback_store,
         table=table,
+        action_table=action_table,
         definition=definition,
         codes=codes,
         line_ids=line_ids,
@@ -586,6 +590,7 @@ async def coarse_scan(callback_store, monkeypatch):
             await session.execute(delete(WorkLine).where(WorkLine.id.in_(line_ids)))
             await session.execute(delete(DeviceRoute).where(DeviceRoute.id.in_(route_ids)))
         async with engine.begin() as connection:
+            await connection.run_sync(action_table.drop)
             await connection.run_sync(table.drop)
 
 
@@ -750,7 +755,7 @@ async def coarse_forward(coarse_scan, monkeypatch):
         async def result(row, **changes):
             body = dict(
                 command_code=row["command_code"],
-                device_code=row["conveyor_device_code"],
+                device_code=row.get("conveyor_device_code", row["device_code"]),
                 result="SUCCESS",
                 finish_time=1,
                 data={"actual_qty": 1},

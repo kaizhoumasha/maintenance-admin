@@ -11,7 +11,12 @@ from app.integrations.ecs_command import CommandOwner
 from app.integrations.ecs_command.contracts import ResultEnvelope
 from app.models import WorkLine
 
-from ._execution_facts import arrival_is_open, observe_arm_result, read_decision
+from ._execution_facts import (
+    arrival_is_open,
+    ensure_exception_cleared,
+    observe_arm_result,
+    read_decision,
+)
 from .ecs_command import ArmResult, PickAndPut
 from .inbound import PhysicalSettings
 from .inbound_contracts import Scan
@@ -64,6 +69,7 @@ class Outbound:
         command = snapshot.get(f"{phase}_command", {})
         return await self._arm_result(
             session,
+            plate=plate,
             key=key,
             code=code,
             device_code=command.get("device_code"),
@@ -71,10 +77,28 @@ class Outbound:
             empty=empty,
         )
 
-    async def _arm_result(self, session, *, key, code, device_code, phase, empty=False):
+    async def _arm_result(self, session, *, plate=None, key, code, device_code, phase, empty=False):
         if not code or not key or not device_code:
             return None
         view = await self.ecs.get_by_call(session, owner=OWNER, call_key=key)
+        if (
+            view is not None
+            and view.command_code == code
+            and view.device_code == device_code
+            and view.task_type == "PICK_AND_PUT"
+            and view.status == "FAILED"
+            and view.result is not None
+        ):
+            if plate is not None:
+                await ensure_exception_cleared(
+                    self.ecs,
+                    session,
+                    plate,
+                    owner=OWNER,
+                    command_code=code,
+                    device_code=device_code,
+                )
+            return None
         if (
             view is None
             or view.command_code != code

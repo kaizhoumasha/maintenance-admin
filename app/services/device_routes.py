@@ -32,12 +32,12 @@ async def authorize_new_command(session, owner, device_code: str, command_model:
     if binding is None:
         raise ValueError("Business command requires a configured device binding")
     line = await session.get(WorkLine, binding.work_line_id, populate_existing=True)
-    task_type = command_declaration(command_model).bindings[0].task_type
+    declaration = command_declaration(command_model)
+    task_type = declaration.bindings[0].task_type
+    role = None if declaration.any_device_role else binding.device_role
     if (
         line is None
         or line.business_code != owner.domain
-        or not catalog.command_is_allowed(
-            owner.domain, binding.device_role, command_model, task_type
-        )
+        or not catalog.command_is_allowed(owner.domain, role, command_model, task_type)
     ):
         raise ValueError("Business command is not authorized for this workline and contract")

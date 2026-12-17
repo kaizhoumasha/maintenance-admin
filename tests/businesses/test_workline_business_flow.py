@@ -186,8 +186,9 @@ else:
     asyncio.run(start())
     expected = ['formal:startup_a', 'formal:startup_b', 'crosscheck']
     if environment == 'local':
-        expected += ['local:startup_a', 'local:startup_b', 'resources:routes']
-    else:
+        expected += ['local:startup_a', 'local:startup_b']
+    expected += ['resources:routes']
+    if environment != 'local':
         assert not any(
         name.startswith('app.businesses.startup_') and '.dev_' in name for name in sys.modules
     )

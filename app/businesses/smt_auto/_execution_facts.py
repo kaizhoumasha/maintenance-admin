@@ -1,5 +1,8 @@
 """Shared AUTO fact reads; callers retain their transactions and business decisions."""
 
+from pydantic import ValidationError
+
+from app.businesses._shared.exception_notify import ExceptionNotify, ExceptionNotifyResult
 from app.core.strict_json import canonical_digest
 from app.integrations.ecs_command.contracts import ResultEnvelope
 
@@ -15,6 +18,44 @@ async def observe_arm_result(ecs, session, plate, phase, *, owner):
     result = ResultEnvelope.model_validate(view.result).model_dump()
     setattr(plate, f"{phase}_result_snapshot", result)
     setattr(plate, f"{phase}_result_ref", canonical_digest(result))
+
+
+async def ensure_exception_cleared(ecs, session, plate, *, owner, command_code, device_code):
+    snapshot = dict(plate.source_arrival_snapshot or {})
+    notify = snapshot.get("exception_notify")
+    if notify is not None:
+        view = await ecs.get_command(session, owner=owner, command_code=notify.get("command_code"))
+        if view is not None and view.result and view.result.get("result") == "SUCCESS":
+            try:
+                resolution = ExceptionNotifyResult.model_validate(view.result.get("data"))
+            except ValidationError:
+                resolution = None
+            if resolution is not None and resolution.resolution == "CLEARED":
+                plate.pending = False
+                return True
+        return False
+    try:
+        command = await ecs.create(
+            session,
+            owner=owner,
+            call_key=f"{plate.task_id}:EXCEPTION_NOTIFY:{command_code}",
+            device_code=device_code,
+            timeout_ms=0,
+            command=ExceptionNotify(
+                exception_code="PICK_AND_PUT_FAILED",
+                action_required="MANUAL_CHECK",
+                source_command_code=command_code,
+            ),
+        )
+    except (LookupError, ValueError):
+        return False
+    snapshot["exception_notify"] = {
+        "command_code": command.command_code,
+        "device_code": device_code,
+        "source_command_code": command_code,
+    }
+    plate.source_arrival_snapshot = snapshot
+    return False
 
 
 async def read_decision(requests, session, round_):

@@ -55,6 +55,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
         command_contracts = []
         for command in commands:
+            source = command.registration_source
+            module = source.module
+            if module.startswith("app.businesses._"):
+                continue
             annex = annexes[(command.annex_id, command.annex_version)]
             command_contracts.append(
                 {
@@ -84,7 +88,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             "command_contracts": sorted(
                 command_contracts,
                 key=lambda row: (
-                    row["device_role"],
+                    row["device_role"] is not None,
+                    row["device_role"] or "",
                     row["name"],
                     row["annex_id"],
                     row["annex_version"],

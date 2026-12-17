@@ -83,11 +83,14 @@ from app.integrations.wms_request.operation import operations
 bindings, _ = catalog.validate_business_contracts()
 print(json.dumps({
     "commands": sorted(
-        [binding.device_role, binding.task_type, binding.annex_id, binding.annex_version]
-        for binding in bindings
-        if "coarse_sorting" in catalog.contract_consumers(
-            ("ecs_command", binding.task_type, binding.device_role)
-        )
+        (
+            [binding.device_role, binding.task_type, binding.annex_id, binding.annex_version]
+            for binding in bindings
+            if "coarse_sorting" in catalog.contract_consumers(
+                ("ecs_command", binding.task_type, binding.device_role)
+            )
+        ),
+        key=lambda item: tuple(part or "" for part in item),
     ),
     "requests": sorted(
         [name, item.endpoint.value] for name, item in operations().items()
@@ -111,6 +114,7 @@ print(json.dumps({
         ("CONVEYOR", "MOVE_FORWARD"),
         ("INPUT_ARM", "MOVE_TO_NG"),
         ("OUTPUT_ARM", "PUT_TO_BIN"),
+        (None, "EXCEPTION_NOTIFY"),
     }
     expected_requests = {
         "inbound.coarse_sorting.validate_bind@v1": "decisions",

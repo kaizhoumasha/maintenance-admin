@@ -9,7 +9,7 @@ def test_one_component_owns_all_four_scan_inputs(roller_declaration):
     component, _ = roller_declaration
     bindings, annexes = catalog.validate_business_contracts()
     assert not any(b.device_role == "SCAN4" and b.task_type == "MOVE_LEFT" for b in bindings)
-    assert len(annexes) == 3
+    assert len([key for key in annexes if key != ("ecs.exception_notify", "1")]) == 3
     for point in ("SCAN1", "SCAN2", "SCAN3", "SCAN4"):
         key = ("ecs_event", "SCAN_COMPLETED", point)
         assert catalog.contract_consumers(key) == {"first", "second"}

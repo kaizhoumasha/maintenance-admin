@@ -815,7 +815,7 @@ class MessageStore:
                     )
                     .order_by(ReliableMessage.expires_at, ReliableMessage.id)
                     .limit(limit)
-                    .with_for_update(skip_locked=True)
+                    .with_for_update(skip_locked=session.get_bind().dialect.name != "sqlite")
                 )
             )
             if not ids:

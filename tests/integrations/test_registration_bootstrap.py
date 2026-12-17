@@ -724,7 +724,8 @@ catalog.validate_business_contracts()
 sys.path.insert(0, str(root / 'isolated'))
 import_registration_module({module!r}, local_only={scope == "local"!r}, required=True)
 assert lookup('probe.done@v1').registration_source.local_only is {scope == "local"!r}
-assert catalog.validate_business_contracts() == ((), {{}})
+bindings, _annexes = catalog.validate_business_contracts()
+assert [(b.device_role, b.task_type) for b in bindings] == [(None, 'EXCEPTION_NOTIFY')]
 assert catalog.validated_entries() == (entry,)
 """,
     )
