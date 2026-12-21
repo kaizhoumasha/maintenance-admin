@@ -387,11 +387,15 @@ class SmtAutoService(AutoTaskService):
                 session, self.dispatch, line_id, include_job_ids=(record_id,), roller=self.roller
             )
             if kind == "RACK":
+                allow_new = await self._configured(session, line_id)
+                if job.origin.task_id:
+                    task = await session.get(AutoTask, job.origin.task_id)
+                    allow_new = allow_new or (task is not None and task.status == "CANCELLED")
                 return await self.racks.advance(
                     session,
                     job_id=record_id,
                     now_ms=now_ms,
-                    allow_new=await self._configured(session, line_id),
+                    allow_new=allow_new,
                 )
             return await self.roller.advance(session, RollerWorkRef(kind, record_id))
         if kind in ROLLER_RECORDS:
@@ -475,7 +479,7 @@ class SmtAutoService(AutoTaskService):
                 task.status == "PREPARING" and task.prepare_accepted_at_ms is None
             ):
                 await self.advance_prepare(session, task_id=record_id, now_ms=now_ms)
-            if configured:
+            if configured or task.status == "CANCELLED":
                 inbound = SourceFlow(self.inbound)
                 outbound = OutboundRacks(self.outbound)
                 flow = inbound if task.business_type == "inbound" else outbound

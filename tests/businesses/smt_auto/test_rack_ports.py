@@ -329,6 +329,40 @@ async def test_cancelled_task_releases_clear_inbound_source(rack_host):
     assert (demand.state, handoff.state) == ("NONE", "CLEAR")
 
 
+async def test_cancelled_outbound_rack_releases_even_with_open_target_demand(rack_host):
+    db, _, dispatch, binding, _, _, member = rack_host
+    task = await db.get(AutoTask, "task")
+    task.business_type = "outbound"
+    task.status = "CANCELLED"
+    member.rack_id = "RACK-1"
+    plan = await db.get(AutoTaskInput, member.plan_input_id)
+    plan.effective_request = {"target_rack": {"rack_id": "RACK-1", "rack_face": "90"}}
+    await db.flush()
+
+    class Outbound:
+        async def target_clear(self, session, *, job_id):
+            return False
+
+        async def target_demand(self, session, *, job, rows):
+            return "CONTINUE"
+
+    origin_target = replace(
+        origin("AUTO_OUTBOUND_TARGET"),
+        source_ref="FIRST_TARGET:1",
+        task_id="task",
+        rack_id="RACK-1",
+        workline_code="LINE",
+        point="P",
+        resources=asdict(binding),
+    )
+    job = await dispatch.register(db, origin_target)
+    ports = AutoRackPorts(dispatch, outbound=Outbound())
+
+    demand, handoff = await ports.facts(db, job_id=job)
+
+    assert (demand.state, handoff.state) == ("NONE", "CLEAR")
+
+
 @pytest.mark.parametrize(
     "source_branch,old_obligation",
     [

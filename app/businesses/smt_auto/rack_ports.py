@@ -448,6 +448,11 @@ class AutoRackPorts:
                 demand = "CONTINUE"
             if blocked_inputs:
                 demand = "UNKNOWN"
+            if task.status == "CANCELLED" and origin.source_kind in (
+                "AUTO_OUTBOUND_RETURN",
+                "AUTO_OUTBOUND_TARGET",
+            ):
+                demand, handoff = "NONE", "CLEAR"
         return PointDemand(point, demand, coverage), DirectHandoff(point, handoff, coverage)
 
     @staticmethod
@@ -954,10 +959,12 @@ class AutoRackPorts:
         )
         demand, handoff = await self.facts(session, job_id=job_id)
         if allow_departure and before.origin.source_kind == "AUTO_OUTBOUND_TARGET":
-            allow_departure = (
-                self.outbound is not None
-                and await self.outbound.target_reports_closed(session, job_id=job_id)
-            )
+            task = await session.get(AutoTask, before.origin.task_id)
+            if task is None or task.status != "CANCELLED":
+                allow_departure = (
+                    self.outbound is not None
+                    and await self.outbound.target_reports_closed(session, job_id=job_id)
+                )
         progress = await self.dispatch.advance(
             session,
             job_id=job_id,
