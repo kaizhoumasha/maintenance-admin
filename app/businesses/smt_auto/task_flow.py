@@ -200,6 +200,11 @@ class TaskFlow:
             or task.business_type != work.business_type
         ):
             return False
+        if (
+            task.status == "CANCELLED"
+            and (work.terminal_basis or {}).get("kind") == "TASK_CANCELLED"
+        ):
+            return True
         has_plates = False
         for model, direction, reader in (
             (AutoInboundPlate, "inbound", self.inbound),
@@ -344,7 +349,9 @@ class TaskFlow:
                     return "WAITING"
             work.release_decided_at_ms = now_ms
             work.release_command_code = await self.roller.release_scan2(
-                session, arrival_id=arrival_id
+                session,
+                arrival_id=arrival_id,
+                bin_route=(work.terminal_basis or {}).get("bin_route", "NORMAL"),
             )
             await session.flush()
         return "RELEASING"

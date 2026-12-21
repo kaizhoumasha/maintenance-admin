@@ -21,7 +21,9 @@ def snapshot_revision(*values) -> str:
     return ":".join(str(value) for value in values)
 
 
-async def read_open_task(session, workline_id: int, *, business_code: str):
+async def read_open_task(
+    session, workline_id: int, *, business_code: str, task_id: str | None = None
+):
     open_filter = (
         SortingTaskRecord.work_line_id == workline_id,
         SortingTaskRecord.owner_domain == business_code,
@@ -50,9 +52,22 @@ async def read_open_task(session, workline_id: int, *, business_code: str):
             .limit(MAX_OPEN_TASKS)
         )
     ).all()
-    selected = open_tasks[0] if open_tasks else None
     open_count = len(open_tasks)
     count_capped = open_count == MAX_OPEN_TASKS
+    selected = next((row for row in open_tasks if row.task_id == task_id), None)
+    if task_id is None:
+        selected = open_tasks[0] if open_tasks else None
+    else:
+        selected = await session.scalar(
+            select(SortingTaskRecord).where(
+                SortingTaskRecord.task_id == task_id,
+                SortingTaskRecord.work_line_id == workline_id,
+                SortingTaskRecord.owner_domain == business_code,
+            )
+        )
+        if selected is None:
+            raise AppError(ErrorCode.NOT_FOUND, "SORTING-TASK 不存在")
+
     payload = None
     if selected:
         payload = {
@@ -60,7 +75,13 @@ async def read_open_task(session, workline_id: int, *, business_code: str):
             "business_type": selected.business_type,
             "status": selected.status,
             "issued_timestamp": selected.issued_timestamp,
-            "other_open_count": max(0, open_count - 1),
+            "plan_revision": selected.plan_revision,
+            "closed_at_ms": getattr(selected, "closed_at_ms", None),
+            "cancel_reason": getattr(selected, "cancel_reason", None),
+            "other_open_count": max(
+                0,
+                open_count - (1 if selected.status in ("QUEUED", "PREPARING", "EXECUTING") else 0),
+            ),
             "other_open_count_capped": count_capped,
         }
     revision = snapshot_revision(
@@ -71,7 +92,12 @@ async def read_open_task(session, workline_id: int, *, business_code: str):
         open_count,
         count_capped,
     )
-    return payload, selected.task_id if selected else None, bool(open_count), revision
+    return (
+        payload,
+        selected.task_id if selected else None,
+        bool(selected and selected.status in ("QUEUED", "PREPARING", "EXECUTING")),
+        revision,
+    )
 
 
 async def read_recent_task(session, workline_id: int, *, business_code: str):
@@ -100,9 +126,11 @@ async def read_recent_task(session, workline_id: int, *, business_code: str):
     }
 
 
-async def read_task_summary(session, workline_id: int, *, business_code: str):
+async def read_task_summary(
+    session, workline_id: int, *, business_code: str, task_id: str | None = None
+):
     task, task_id, task_open, task_revision = await read_open_task(
-        session, workline_id, business_code=business_code
+        session, workline_id, business_code=business_code, task_id=task_id
     )
     recent_task = await read_recent_task(session, workline_id, business_code=business_code)
     revision = snapshot_revision(

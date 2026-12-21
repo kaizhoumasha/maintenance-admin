@@ -1507,6 +1507,13 @@ class Outbound:
         )
 
     async def closed(self, session, plate):
+        task = await session.get(AutoTask, plate.task_id)
+        if (
+            task is not None
+            and task.status == "CANCELLED"
+            and plate.physical_closure_basis == {"kind": "TASK_CANCELLED"}
+        ):
+            return True
         if plate.empty_observation is not None:
             return (
                 await self._grant(session, plate)

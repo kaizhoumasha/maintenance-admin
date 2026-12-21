@@ -214,6 +214,40 @@ async def test_force_closed_task_consumes_completion_and_clears_task_pending(s5_
         assert task.status == "CANCELLED" and not task.pending
 
 
+async def test_force_close_allows_cancelled_bin_ng_release(s5_roller):
+    from app.businesses._components.sorting_task.ports import ForceCloseRequest
+    from app.businesses.smt_auto.task_flow import TaskFlow
+    from app.businesses.smt_auto.task_service import AutoTaskService
+
+    host = s5_roller
+    work = await host.scan(timestamp=200, bin_code="A000000123-C")
+    async with host.factory.begin() as session:
+        await AutoTaskService(roller=host.roller).force_close_task(
+            session,
+            ForceCloseRequest(
+                task_id="t",
+                reason="manual",
+                source="test",
+                operator="tester",
+                evidence={},
+            ),
+        )
+        flow = TaskFlow(host.requests, roller=host.roller, dispatch=host.dispatch)
+        assert (
+            await flow.start_release(
+                session,
+                work_line_id=1,
+                arrival_id=work.arrival_id,
+                now_ms=220,
+            )
+            == "RELEASING"
+        )
+        work = await session.get(AutoBinWork, work.id)
+        assert work.terminal_basis == {"kind": "TASK_CANCELLED", "bin_route": "NG"}
+        passage = await host.roller.original_record(session, "bin_passage", work.arrival_id)
+        assert passage["bin_route"] == "NG" and passage["closed_at"] is None
+
+
 async def test_force_closed_task_closes_stale_completion_confirm(s5_roller):
     from app.businesses._components.sorting_task.request.sorting_task_completion_confirm_v1 import (
         CompletionConfirm,

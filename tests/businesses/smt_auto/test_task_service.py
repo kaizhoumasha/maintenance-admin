@@ -9,8 +9,10 @@ from app.businesses._components.sorting_task.contracts import (
     Issued,
     PlanDelta,
 )
+from app.businesses._components.sorting_task.ports import ForceCloseRequest
 from app.businesses.smt_auto.models import (
     TABLES,
+    AutoBinWork,
     AutoInboundSourceMember,
     AutoOutboundSourceMember,
     AutoSupplyMember,
@@ -145,6 +147,82 @@ async def test_cancel_task_is_transactional_and_idempotent(session):
     await service.accept_task_cancel(ctx(session, "sorting.task.cancel@v1", "c2", cancel), cancel)
     task = await session.get(AutoTask, "t2")
     assert task.status == "CANCELLED" and task.pending is False
+
+
+@pytest.mark.asyncio
+async def test_force_close_marks_pending_bin_for_ng_release(session):
+    service = AutoTaskService()
+    issued = Issued(
+        task_id="t-cancel-bin",
+        task_type="AUTO",
+        business_type="outbound",
+        workline_code="L1",
+        queue_revision=1,
+        dispatch_sequence=1,
+    )
+    await service.accept_task_issued(
+        ctx(session, "sorting.task.issued@v1", "i-cancel-bin", issued), issued
+    )
+    session.add(
+        AutoBinWork(
+            work_line_id=1,
+            arrival_id="arrival-cancel-bin",
+            device_code="SCAN2",
+            raw_bin_code="A000000001-C",
+            bin_code="A000000001",
+            scanned_at=10,
+            task_id=issued.task_id,
+            business_type="outbound",
+            association="TASK",
+            pending=True,
+        )
+    )
+    await session.flush()
+
+    await service.force_close_task(
+        session,
+        ForceCloseRequest(
+            task_id=issued.task_id,
+            reason="manual",
+            source="test",
+            operator="tester",
+            evidence={},
+        ),
+    )
+
+    work = await session.scalar(
+        select(AutoBinWork).where(AutoBinWork.arrival_id == "arrival-cancel-bin")
+    )
+    assert work.terminal_basis == {"kind": "TASK_CANCELLED", "bin_route": "NG"}
+    assert work.pending is True
+
+    work.terminal_basis = {"kind": "NO_WORK", "bin_route": "NORMAL"}
+    second = AutoBinWork(
+        work_line_id=1,
+        arrival_id="arrival-cancel-bin-2",
+        device_code="SCAN2",
+        raw_bin_code="A000000002-C",
+        bin_code="A000000002",
+        scanned_at=11,
+        task_id=issued.task_id,
+        business_type="outbound",
+        association="TASK",
+        pending=True,
+    )
+    session.add(second)
+    await session.flush()
+    await service.force_close_task(
+        session,
+        ForceCloseRequest(
+            task_id=issued.task_id,
+            reason="manual-again",
+            source="test",
+            operator="tester",
+            evidence={},
+        ),
+    )
+    assert work.terminal_basis == {"kind": "NO_WORK", "bin_route": "NORMAL"}
+    assert second.terminal_basis == {"kind": "TASK_CANCELLED", "bin_route": "NG"}
 
 
 @pytest.mark.asyncio

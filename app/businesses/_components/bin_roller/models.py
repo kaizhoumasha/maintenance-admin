@@ -119,6 +119,8 @@ class BinPassage(Scope, Base):
     production_record_id: Mapped[str | None]
     release_command_code: Mapped[str | None]
     release_consumed_result_id: Mapped[str | None]
+    bin_route: Mapped[str | None]
+    bin_route_consumed_at_ms: Mapped[int | None] = mapped_column(BigInteger)
 
 
 class FaceWork(Scope, Base):

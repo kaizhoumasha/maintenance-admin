@@ -58,6 +58,33 @@ async def test_sorting_task_returns_manual_snapshot(client, admin, sorting_lines
     }
 
 
+async def test_sorting_task_list_and_selected_history_snapshot(client, admin, sorting_lines):
+    _, auto, _ = sorting_lines
+    response = await client.get(
+        f"/api/v1/work-lines/{auto}/sorting-tasks?start=1&end=50", headers=admin
+    )
+    assert response.status_code == 200, response.text
+    page = response.json()
+    assert page["current_task_id"] == "AUTO-active"
+    assert [item["task_id"] for item in page["items"]] == [
+        "AUTO-active",
+        "AUTO-queued",
+        "AUTO-finished",
+    ]
+    assert page["items"][2]["closed_at_ms"] == 4
+    assert page["items"][2]["plan_revision"] == 0
+
+    response = await client.get(
+        f"/api/v1/work-lines/{auto}/sorting-task?task_id=AUTO-finished&sections=task",
+        headers=admin,
+    )
+    assert response.status_code == 200, response.text
+    snapshot = response.json()
+    assert snapshot["task"]["task_id"] == "AUTO-finished"
+    assert snapshot["task"]["status"] == "COMPLETED"
+    assert snapshot["task"]["closed_at_ms"] == 4
+
+
 async def test_sorting_task_auto_summary_is_scoped_and_supports_partial_refresh(
     client, admin, sorting_lines
 ):

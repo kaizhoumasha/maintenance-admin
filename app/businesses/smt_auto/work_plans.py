@@ -354,6 +354,7 @@ class WorkPlans:
                 "kind": "NO_WORK",
                 "round_id": round_.id,
                 "operation_id": round_.operation_id,
+                "bin_route": data.get("bin_route", "NORMAL"),
             }
             subject.terminal_at_ms = now_ms
         else:

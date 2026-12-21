@@ -266,8 +266,8 @@ class BinRoller:
     async def accept_scan(self, ctx, payload):
         await accept_scan(self, ctx, payload)
 
-    async def release_scan2(self, session, *, arrival_id):
-        return await release_scan2(self, session, arrival_id=arrival_id)
+    async def release_scan2(self, session, *, arrival_id, bin_route="NORMAL"):
+        return await release_scan2(self, session, arrival_id=arrival_id, bin_route=bin_route)
 
     async def get_scan2_release_result(self, session, *, arrival_id):
         row = await self.original_record(session, "bin_passage", arrival_id)
@@ -394,10 +394,16 @@ class BinRoller:
 
         return await advance_drain(self, session, work_line_id)
 
-    async def close_scope(self, session, scope: ScopeRef, *, reason):
+    async def close_scope(self, session, scope: ScopeRef, *, reason, preserve_bin_passage_ids=()):
         from .return_flow import close_scope
 
-        await close_scope(self, session, scope, reason=reason)
+        await close_scope(
+            self,
+            session,
+            scope,
+            reason=reason,
+            preserve_bin_passage_ids=preserve_bin_passage_ids,
+        )
 
     async def consume_return_fact(self, session, *, return_id):
         from .return_flow import consume_return_fact

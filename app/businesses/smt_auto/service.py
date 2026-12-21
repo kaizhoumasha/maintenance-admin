@@ -491,7 +491,7 @@ class SmtAutoService(AutoTaskService):
                 await self.work_plans.start_bin(
                     session, work_line_id=line_id, arrival_id=subject.arrival_id, now_ms=now_ms
                 )
-            if not configured:
+            if not configured and not (task is not None and task.status == "CANCELLED"):
                 return "WAITING"
             return await self.task_flow.start_release(
                 session, work_line_id=line_id, arrival_id=subject.arrival_id, now_ms=now_ms

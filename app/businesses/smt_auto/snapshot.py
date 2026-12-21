@@ -74,9 +74,13 @@ async def _positions(session: AsyncSession, line: WorkLine):
     return positions
 
 
-async def _visible_rows(session, model, line_id, recent_work_task_id):
+async def _visible_rows(session, model, line_id, recent_work_task_id, task_id=None):
     live = or_(model.pending, AutoTask.status.in_(ACTIVE))
-    visible = or_(live, AutoTask.task_id == recent_work_task_id) if recent_work_task_id else live
+    visible = (
+        model.task_id == task_id
+        if task_id is not None
+        else (or_(live, AutoTask.task_id == recent_work_task_id) if recent_work_task_id else live)
+    )
     rows = await session.execute(
         select(model, AutoTask.status)
         .outerjoin(AutoTask, AutoTask.task_id == model.task_id)
@@ -414,7 +418,7 @@ def _plate(plate, commands, decisions, grant, report_reply):
     )
 
 
-async def _rack_rows(session, line_id):
+async def _rack_rows(session, line_id, task_id=None):
     return (
         await session.execute(
             select(RackJob, RackAction, AutoTask.status, AutoTask.business_type)
@@ -430,7 +434,12 @@ async def _rack_rows(session, line_id):
                 (AutoTask.task_id == RackJob.task_id)
                 & (AutoTask.work_line_id == RackJob.work_line_id),
             )
-            .where(RackJob.owner_domain == OWNER, RackJob.work_line_id == line_id, RackJob.pending)
+            .where(
+                RackJob.owner_domain == OWNER,
+                RackJob.work_line_id == line_id,
+                RackJob.pending,
+                *((RackJob.task_id == task_id,) if task_id is not None else ()),
+            )
             .order_by(RackJob.id)
             .limit(WORK_LIMIT + 1)
         )
@@ -459,7 +468,7 @@ def _rack_snapshot(job, action):
     )
 
 
-async def _return_rows(session, line_id):
+async def _return_rows(session, line_id, task_id=None):
     return (
         (
             await session.execute(
@@ -476,6 +485,7 @@ async def _return_rows(session, line_id):
                     BinReturn.owner_domain == OWNER,
                     BinReturn.work_line_id == line_id,
                     BinReturn.closed_at.is_(None),
+                    *((BinReturn.scope_id == task_id,) if task_id is not None else ()),
                 )
                 .order_by(BinReturn.id)
                 .limit(WORK_LIMIT + 1)
@@ -497,7 +507,7 @@ def _group(task_id, status, direction, **fields):
     )
 
 
-async def _work(session, line_id):
+async def _work(session, line_id, task_id=None):
     recent_work_task_id = await session.scalar(
         select(AutoTask.task_id)
         .where(
@@ -517,11 +527,13 @@ async def _work(session, line_id):
         .order_by(AutoTask.closed_at_ms.desc().nullslast(), AutoTask.task_id.desc())
         .limit(1)
     )
-    bins = await _visible_rows(session, AutoBinWork, line_id, recent_work_task_id)
-    inbound = await _visible_rows(session, AutoInboundPlate, line_id, recent_work_task_id)
-    outbound = await _visible_rows(session, AutoOutboundPlate, line_id, recent_work_task_id)
-    racks = await _rack_rows(session, line_id)
-    returns = await _return_rows(session, line_id)
+    bins = await _visible_rows(session, AutoBinWork, line_id, recent_work_task_id, task_id)
+    inbound = await _visible_rows(session, AutoInboundPlate, line_id, recent_work_task_id, task_id)
+    outbound = await _visible_rows(
+        session, AutoOutboundPlate, line_id, recent_work_task_id, task_id
+    )
+    racks = await _rack_rows(session, line_id, task_id)
+    returns = await _return_rows(session, line_id, task_id)
     truncated = any(len(rows) > WORK_LIMIT for rows in (bins, inbound, outbound, racks, returns))
     bins, inbound, outbound, racks, returns = (
         rows[:WORK_LIMIT] for rows in (bins, inbound, outbound, racks, returns)
@@ -743,7 +755,7 @@ async def _platform_scan_events(session: AsyncSession, line: WorkLine):
     ]
 
 
-async def _arm_commands(session: AsyncSession, line: WorkLine, role: str):
+async def _arm_commands(session: AsyncSession, line: WorkLine, role: str, task_id=None):
     code = line.device_bindings.get(role)
     if not code:
         return []
@@ -761,7 +773,11 @@ async def _arm_commands(session: AsyncSession, line: WorkLine, role: str):
                 getattr(plate, f"{step}_consumed_at_ms").label("consumed_at_ms"),
             )
             .join(AutoTask, AutoTask.task_id == plate.task_id)
-            .where(AutoTask.work_line_id == line.id, AutoTask.owner_domain == OWNER)
+            .where(
+                AutoTask.work_line_id == line.id,
+                AutoTask.owner_domain == OWNER,
+                *((AutoTask.task_id == task_id,) if task_id is not None else ()),
+            )
             for plate in (AutoInboundPlate, AutoOutboundPlate)
             for step in ("pick", "put")
         )
@@ -792,14 +808,16 @@ async def _arm_commands(session: AsyncSession, line: WorkLine, role: str):
     ]
 
 
-async def read_snapshot(session: AsyncSession, line: WorkLine, sections: set[str]):
+async def read_snapshot(
+    session: AsyncSession, line: WorkLine, sections: set[str], *, task_id: str | None = None
+):
     positions = await _positions(session, line) if "positions" in sections else None
-    work = await _work(session, line.id) if "work" in sections else None
+    work = await _work(session, line.id, task_id) if "work" in sections else None
     platform_scan = (
         await _platform_scan_events(session, line) if "platform_scan" in sections else None
     )
     arm_commands = {
-        section: await _arm_commands(session, line, role) if section in sections else None
+        section: await _arm_commands(session, line, role, task_id) if section in sections else None
         for section, role in ARM_SECTIONS.items()
     }
     return dict(
