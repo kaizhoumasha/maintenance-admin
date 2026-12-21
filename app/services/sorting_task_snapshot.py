@@ -10,6 +10,8 @@ from app.businesses.smt_manual import snapshot as manual_snapshot
 from app.core.clock import unix_ms
 from app.core.errors import AppError, ErrorCode
 from app.models import WorkLine
+from app.schemas.query import parse_filter
+from app.services.filtering import FieldSpec, apply_filter
 from app.services.pagination import paginate
 
 
@@ -19,7 +21,28 @@ async def list_sorting_tasks(session: AsyncSession, workline_id: int, params) ->
         raise AppError(ErrorCode.NOT_FOUND, "SMT 分拣工作线不存在")
     open_statuses = ("QUEUED", "PREPARING", "EXECUTING")
     statement = (
-        select(SortingTaskRecord)
+        apply_filter(
+            select(SortingTaskRecord),
+            parse_filter(params.filter),
+            {
+                "task_id": FieldSpec(SortingTaskRecord.task_id, str, ("eq", "in", "ilike")),
+                "business_type": FieldSpec(
+                    SortingTaskRecord.business_type, str, ("eq", "in", "ilike")
+                ),
+                "status": FieldSpec(SortingTaskRecord.status, str, ("eq", "in")),
+                "issued_timestamp": FieldSpec(
+                    SortingTaskRecord.issued_timestamp, int, ("eq", "ge", "le", "between")
+                ),
+                "closed_at_ms": FieldSpec(
+                    SortingTaskRecord.closed_at_ms,
+                    int,
+                    ("eq", "ge", "le", "between", "is_null", "not_null"),
+                ),
+                "plan_revision": FieldSpec(
+                    SortingTaskRecord.plan_revision, int, ("eq", "ge", "le", "between")
+                ),
+            },
+        )
         .where(
             SortingTaskRecord.work_line_id == workline_id,
             SortingTaskRecord.owner_domain == line.business_code,

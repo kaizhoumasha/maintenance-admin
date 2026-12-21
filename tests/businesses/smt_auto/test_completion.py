@@ -222,11 +222,22 @@ async def test_force_close_allows_cancelled_bin_ng_release(s5_roller):
     host = s5_roller
     work = await host.scan(timestamp=200, bin_code="A000000123-C")
     async with host.factory.begin() as session:
-        await AutoTaskService(roller=host.roller).force_close_task(
+        service = AutoTaskService(roller=host.roller)
+        await service.force_close_task(
             session,
             ForceCloseRequest(
                 task_id="t",
                 reason="manual",
+                source="test",
+                operator="tester",
+                evidence={},
+            ),
+        )
+        await service.force_close_task(
+            session,
+            ForceCloseRequest(
+                task_id="t",
+                reason="manual-again",
                 source="test",
                 operator="tester",
                 evidence={},

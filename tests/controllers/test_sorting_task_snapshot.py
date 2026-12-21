@@ -142,6 +142,30 @@ async def test_sorting_task_list_prioritizes_queued_tasks_over_newer_closed_task
     ]
 
 
+async def test_sorting_task_list_applies_status_filter(client, admin, sorting_lines):
+    _, auto, _ = sorting_lines
+    response = await client.get(
+        f"/api/v1/work-lines/{auto}/sorting-tasks",
+        params={
+            "start": 1,
+            "end": 50,
+            "filter": '{"conditions":[{"field":"status","op":"eq","value":"QUEUED"}]}',
+        },
+        headers=admin,
+    )
+    assert response.status_code == 200, response.text
+    assert [item["task_id"] for item in response.json()["items"]] == ["AUTO-queued"]
+
+
+async def test_sorting_task_snapshot_returns_404_for_unknown_task_id(client, admin, sorting_lines):
+    _, auto, _ = sorting_lines
+    response = await client.get(
+        f"/api/v1/work-lines/{auto}/sorting-task?task_id=missing&sections=task",
+        headers=admin,
+    )
+    assert response.status_code == 404, response.text
+
+
 async def test_sorting_task_auto_summary_is_scoped_and_supports_partial_refresh(
     client, admin, sorting_lines
 ):

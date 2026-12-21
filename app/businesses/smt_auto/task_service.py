@@ -91,14 +91,18 @@ class AutoTaskService:
             .where(
                 AutoBinWork.task_id == task_id,
                 AutoBinWork.pending.is_(True),
-                AutoBinWork.terminal_basis.is_(None),
             )
             .with_for_update()
         )
         for work in works:
-            work.terminal_basis = {"kind": "TASK_CANCELLED", "bin_route": "NG"}
-            work.terminal_at_ms = now_ms
-            arrival_ids.append(work.arrival_id)
+            basis = work.terminal_basis
+            if basis is not None and basis.get("kind") != "TASK_CANCELLED":
+                continue
+            if basis is None:
+                work.terminal_basis = {"kind": "TASK_CANCELLED", "bin_route": "NG"}
+                work.terminal_at_ms = now_ms
+            if work.release_command_code is None and work.release_consumed_at_ms is None:
+                arrival_ids.append(work.arrival_id)
             if self.roller is not None:
                 try:
                     passage = await self.roller.original_record(
