@@ -512,7 +512,11 @@ async def consume_scan_result(roller, session, work):
         ):
             values["return_state"] = "READY"
         await repo.update(session, key, row["id"], **values)
-        if point == "SCAN4" and view.task_type == "MOVE_LEFT" and result.result == "SUCCESS":
+        if (
+            point in ("SCAN3", "SCAN4")
+            and view.task_type == "MOVE_LEFT"
+            and result.result == "SUCCESS"
+        ):
             await repo.close(session, key, row["id"], "NG_DIVERTED")
         status = result.result
     updated = await repo._one(session, repo.tables[key], repo.tables[key].c.id == row["id"])
