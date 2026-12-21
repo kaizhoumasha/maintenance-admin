@@ -403,6 +403,16 @@ async def advance_drain(roller, session, work_line_id):
     if state["drain_review_reason"] == "LINE_STOPPED":
         return None
     if state["drain_phase"] == "IDLE":
+        pending_jobs = await roller.rack_dispatch.jobs(
+            session,
+            work_line_id=work_line_id,
+            source_kinds=("ROLLER_DRAIN",),
+            pending=True,
+        )
+        if pending_jobs:
+            for job in pending_jobs:
+                await advance_cycle(roller, session, job.id)
+            return pending_jobs[0].id
         await repo.finish_line_if_idle(session)
         state = await repo.line_state(session)
         candidates = await roller.return_candidates(session, work_line_id=work_line_id)
