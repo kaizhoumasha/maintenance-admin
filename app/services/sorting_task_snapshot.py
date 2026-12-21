@@ -17,7 +17,7 @@ async def list_sorting_tasks(session: AsyncSession, workline_id: int, params) ->
     line = await session.get(WorkLine, workline_id)
     if line is None or line.business_code not in ("smt_manual", "smt_auto"):
         raise AppError(ErrorCode.NOT_FOUND, "SMT 分拣工作线不存在")
-    open_statuses = ("PREPARING", "EXECUTING")
+    open_statuses = ("QUEUED", "PREPARING", "EXECUTING")
     statement = (
         select(SortingTaskRecord)
         .where(

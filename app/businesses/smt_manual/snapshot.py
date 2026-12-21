@@ -715,13 +715,16 @@ async def read_snapshot(
 ):
     selected = sections or SECTIONS
     workline_id = line.id
-    task = task_id = task_open = recent_task = None
+    selected_task_id = task_id
+    task = task_open = recent_task = None
     positions = scans = inlet = outlet = racks = None
     revisions = {}
     if "task" in selected or "racks" in selected:
         task, recent_task, task_id, task_open, revisions["task"] = await read_task_summary(
-            session, workline_id, business_code=line.business_code, task_id=task_id
+            session, workline_id, business_code=line.business_code, task_id=selected_task_id
         )
+    else:
+        task_id = selected_task_id
     if "positions" in selected or "racks" in selected:
         position_rows = list(
             (
