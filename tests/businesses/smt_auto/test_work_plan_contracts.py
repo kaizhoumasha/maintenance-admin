@@ -83,6 +83,7 @@ def test_no_work_route_defaults_to_normal_and_accepts_ng(payload, route):
 
     result = DECISIONS["bin"].validate_python(payload)
     assert result.bin_route == route
+    assert (result.model_dump(exclude_defaults=True).get("bin_route") or "NORMAL") == route
 
 
 def test_no_work_route_rejects_unknown_value():

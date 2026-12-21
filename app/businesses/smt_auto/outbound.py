@@ -1676,7 +1676,7 @@ class Outbound:
                 normalized = (
                     PLANS["bin" if is_bin else "rack"]
                     .validate_python(response.response_data)
-                    .model_dump()
+                    .model_dump(exclude_defaults=True)
                 )
             except (ValueError, TypeError):
                 normalized = None

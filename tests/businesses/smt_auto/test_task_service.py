@@ -196,7 +196,7 @@ async def test_force_close_marks_pending_bin_for_ng_release(session):
     assert work.terminal_basis == {"kind": "TASK_CANCELLED", "bin_route": "NG"}
     assert work.pending is True
 
-    work.terminal_basis = {"kind": "NO_WORK", "bin_route": "NORMAL"}
+    work.terminal_basis = {"kind": "NO_WORK"}
     second = AutoBinWork(
         work_line_id=1,
         arrival_id="arrival-cancel-bin-2",
@@ -221,7 +221,7 @@ async def test_force_close_marks_pending_bin_for_ng_release(session):
             evidence={},
         ),
     )
-    assert work.terminal_basis == {"kind": "NO_WORK", "bin_route": "NORMAL"}
+    assert work.terminal_basis == {"kind": "NO_WORK"}
     assert second.terminal_basis == {"kind": "TASK_CANCELLED", "bin_route": "NG"}
 
 

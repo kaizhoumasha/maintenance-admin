@@ -1252,7 +1252,9 @@ class Inbound:
                 return False
             data = response.response_data
             try:
-                normalized = DECISIONS["inbound"].validate_python(data).model_dump()
+                normalized = (
+                    DECISIONS["inbound"].validate_python(data).model_dump(exclude_defaults=True)
+                )
             except (ValueError, TypeError):
                 return False
             if normalized != (round_.response_snapshot or {}).get("data"):

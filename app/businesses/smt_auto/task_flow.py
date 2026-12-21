@@ -299,7 +299,9 @@ class TaskFlow:
                 )
             except (ValueError, TypeError):
                 return False
-            if (round_.response_snapshot or {}).get("data") != decision.model_dump():
+            if (round_.response_snapshot or {}).get("data") != decision.model_dump(
+                exclude_defaults=True
+            ):
                 return False
             if round_ is last:
                 if source_racks_exhausted:
