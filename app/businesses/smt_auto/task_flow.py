@@ -291,7 +291,6 @@ class TaskFlow:
                 or result.response_state != "VALID"
                 or result.http_status != 200
                 or result.response_code != "DECIDED"
-                or (round_.response_snapshot or {}).get("data") != result.response_data
             ):
                 return False
             try:
@@ -299,6 +298,8 @@ class TaskFlow:
                     result.response_data
                 )
             except (ValueError, TypeError):
+                return False
+            if (round_.response_snapshot or {}).get("data") != decision.model_dump():
                 return False
             if round_ is last:
                 if source_racks_exhausted:
