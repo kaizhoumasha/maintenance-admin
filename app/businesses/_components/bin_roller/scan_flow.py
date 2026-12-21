@@ -518,6 +518,16 @@ async def consume_scan_result(roller, session, work):
             and result.result == "SUCCESS"
         ):
             await repo.close(session, key, row["id"], "NG_DIVERTED")
+            if key == "bin_return" and row["bin_code"] is not None:
+                passages = await session.execute(
+                    select(repo.tables["bin_passage"]).where(
+                        *repo.scoped(repo.tables["bin_passage"]),
+                        repo.tables["bin_passage"].c.bin_code == row["bin_code"],
+                        repo.tables["bin_passage"].c.closed_at.is_(None),
+                    )
+                )
+                for passage in passages.mappings():
+                    await repo.close(session, "bin_passage", passage["id"], "NG_DIVERTED")
         status = result.result
     updated = await repo._one(session, repo.tables[key], repo.tables[key].c.id == row["id"])
     if (

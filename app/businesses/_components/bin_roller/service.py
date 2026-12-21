@@ -3,8 +3,9 @@
 from collections.abc import Mapping
 from datetime import UTC
 
-from sqlalchemy import Table, func, or_, select
+from sqlalchemy import String, Table, cast, func, or_, select
 
+from app.businesses._components.rack_dispatch.models import RackJob
 from app.businesses._components.rack_dispatch.service import RackDispatch
 from app.businesses.runtime import Capabilities
 from app.core.clock import unix_ms
@@ -202,6 +203,7 @@ class BinRoller:
         elif kind == "DRAIN":
             t = self.tables["workline_state"]
             returns = self.tables["bin_return"]
+            jobs = RackJob.__table__
             ready_return = (
                 select(returns.c.id)
                 .where(
@@ -212,10 +214,24 @@ class BinRoller:
                 )
                 .exists()
             )
-            return select(t.c.line_run_id.label("id")).where(
+            pending_job = (
+                select(jobs.c.id)
+                .where(
+                    jobs.c.owner_domain == t.c.owner_domain,
+                    jobs.c.work_line_id == t.c.work_line_id,
+                    jobs.c.source_kind == "ROLLER_DRAIN",
+                    jobs.c.pending.is_(True),
+                )
+                .exists()
+            )
+            return select(
+                func.coalesce(cast(t.c.line_run_id, String), cast(t.c.work_line_id, String)).label(
+                    "id"
+                )
+            ).where(
                 t.c.owner_domain == self.context.domain,
-                t.c.line_run_id.is_not(None),
-                or_(t.c.drain_phase != "IDLE", ready_return),
+                or_(t.c.line_run_id.is_not(None), pending_job),
+                or_(t.c.drain_phase != "IDLE", ready_return, pending_job),
             )
         else:
             raise ValueError("unsupported roller pending kind")
@@ -312,7 +328,10 @@ class BinRoller:
                     await session.execute(
                         select(table).where(
                             table.c.owner_domain == self.context.domain,
-                            table.c.line_run_id == work.record_id,
+                            or_(
+                                cast(table.c.line_run_id, String) == str(work.record_id),
+                                cast(table.c.work_line_id, String) == str(work.record_id),
+                            ),
                         )
                     )
                 )
