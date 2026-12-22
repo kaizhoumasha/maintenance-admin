@@ -52,6 +52,32 @@ def test_cursor_is_bound_to_query_and_filter():
 
 
 @pytest.mark.asyncio
+async def test_paginate_items_reuses_default_window_from_cursor(monkeypatch):
+    from app.services.queries import common
+
+    observed = datetime(2026, 12, 23, 10, tzinfo=UTC)
+    monkeypatch.setattr(common, "utc_now", lambda: observed)
+    params = MonitoringParams(limit=1)
+    rows = [
+        {
+            "stable_id": "two",
+            "sort_at": observed - timedelta(minutes=2),
+            "visibility_at": observed - timedelta(minutes=2),
+        },
+        {
+            "stable_id": "one",
+            "sort_at": observed - timedelta(minutes=1),
+            "visibility_at": observed - timedelta(minutes=1),
+        },
+    ]
+    first = await paginate_items(rows, query_kind="test.list", filters={}, params=params)
+    params.cursor = first["page"]["next_cursor"]
+    monkeypatch.setattr(common, "utc_now", lambda: observed + timedelta(seconds=1))
+    second = await paginate_items(rows, query_kind="test.list", filters={}, params=params)
+    assert [item["stable_id"] for item in second["items"]] == ["two"]
+
+
+@pytest.mark.asyncio
 async def test_paginate_items_keeps_snapshot_bound_and_uses_keyset():
     observed = datetime(2026, 12, 23, 10, tzinfo=UTC)
     params = MonitoringParams(limit=1)

@@ -102,10 +102,9 @@ async def bin_scope_history(
 ):
     _scope_context(params)
     async with readonly_session(request) as session:
-        result = await bin_roller.history(session, scope_id, params)
-    if result["summary"]["count"] == 0:
-        raise AppError(ErrorCode.NOT_FOUND, "BinRoller scope 不存在")
-    return result
+        if not await bin_roller.scope_exists(session, scope_id, params):
+            raise AppError(ErrorCode.NOT_FOUND, "BinRoller scope 不存在")
+        return await bin_roller.history(session, scope_id, params)
 
 
 @router.get("/bin-roller/work-lines/{workline_id}/current", responses=error_responses(400, 503))
@@ -113,7 +112,7 @@ async def current_bin_workline(
     request: Request,
     workline_id: Annotated[int, Path(ge=1)],
     user: Annotated[User, Depends(read_history)],
-    owner_domain: Annotated[str | None, Query(min_length=1, max_length=128)] = None,
+    owner_domain: Annotated[str, Query(min_length=1, max_length=128)],
 ):
     async with readonly_session(request) as session:
         return await bin_roller.current_workline(session, workline_id, owner_domain)

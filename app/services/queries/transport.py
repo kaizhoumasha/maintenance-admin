@@ -88,6 +88,15 @@ async def list_transports(session: AsyncSession, params):
         statement = statement.where(TransportTask.cycle_id == params.cycle_id)
     if params.state is not None:
         statement = statement.where(TransportTask.outcome_status == params.state)
+    if params.cursor or params.rack_lifecycle_type is not None:
+        tasks_limit = None
+    else:
+        tasks_limit = params.limit + 1
+    statement = statement.order_by(
+        TransportTask.created_at.desc(), TransportTask.transport_task_id.desc()
+    )
+    if tasks_limit is not None:
+        statement = statement.limit(tasks_limit)
     rows = await session.scalars(statement)
     tasks = list(rows)
     actions = (
@@ -108,7 +117,8 @@ async def list_transports(session: AsyncSession, params):
         tasks = [
             task
             for task in tasks
-            if _lifecycle(by_task.get(task.transport_task_id, [])).get("type")
+            if task.kind.startswith("RACK_")
+            and _lifecycle(by_task.get(task.transport_task_id, [])).get("type")
             == params.rack_lifecycle_type
         ]
     items = []
@@ -196,7 +206,9 @@ async def get_transport(session: AsyncSession, transport_task_id: str) -> dict[s
             "member_facts": task.member_positions,
         },
         "closure": {
-            "state": "CLOSED" if task.outcome_status in {"CLOSED", "COMPLETED"} else "UNDETERMINED",
+            "state": "CLOSED"
+            if task.outcome_status in {"CLOSED", "COMPLETED", "SUCCEEDED", "FAILED", "CANCELLED"}
+            else "UNDETERMINED",
             "reason": None,
             "basis": {},
         },

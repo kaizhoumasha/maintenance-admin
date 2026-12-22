@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import exists, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.businesses._components.bin_roller.models import (
@@ -139,7 +139,19 @@ def _filters(params) -> dict[str, Any]:
     }
 
 
-async def _scope_rows(session: AsyncSession, params):
+def _workline_id(params) -> int | None:
+    if params.workline_id is None:
+        return None
+    try:
+        return int(params.workline_id)
+    except (TypeError, ValueError):
+        from app.core.errors import AppError, ErrorCode
+
+        raise AppError(ErrorCode.INVALID_REQUEST, "workline_id 必须是整数") from None
+
+
+async def _scope_rows(session: AsyncSession, params, *, page_limit: int | None = None):
+    workline_id = _workline_id(params)
     statements = [select(BinPassage), select(FaceWork), select(BinReturn)]
     rows: list[dict[str, Any]] = []
     for statement, mapper in (
@@ -150,19 +162,32 @@ async def _scope_rows(session: AsyncSession, params):
         model = statement.column_descriptions[0]["type"]
         if params.owner_domain is not None:
             statement = statement.where(model.owner_domain == params.owner_domain)
-        if params.workline_id is not None:
-            statement = statement.where(model.work_line_id == int(params.workline_id))
+        if workline_id is not None:
+            statement = statement.where(model.work_line_id == workline_id)
         if params.scope_id is not None:
             statement = statement.where(model.scope_id == params.scope_id)
         if params.open_only:
             statement = statement.where(model.closed_at.is_(None))
+        if page_limit is not None:
+            statement = statement.order_by(
+                model.updated_at.desc(), model.id.desc()
+            ).limit(page_limit)
         values = list(await session.scalars(statement))
         rows.extend(mapper(value) for value in values)
     return rows
 
 
 async def list_scopes(session: AsyncSession, params):
-    rows = await _scope_rows(session, params)
+    post_filters = (
+        params.scope_kind,
+        params.bin_code,
+        params.fact_type,
+        params.purpose,
+        params.phase,
+        params.return_state,
+    )
+    page_limit = None if params.cursor or any(post_filters) else params.limit + 1
+    rows = await _scope_rows(session, params, page_limit=page_limit)
     if params.scope_kind:
         rows = [row for row in rows if row.get("scope_kind") == params.scope_kind]
     if params.bin_code:
@@ -199,6 +224,21 @@ async def get_scope(session: AsyncSession, scope_id: str, params):
         ),
         "completeness": {"state": "COMPLETE", "limitations": []},
     }
+
+
+async def scope_exists(session: AsyncSession, scope_id: str, params) -> bool:
+    workline_id = _workline_id(params)
+    for model in (BinPassage, FaceWork, BinReturn):
+        statement = select(
+            exists().where(
+                model.scope_id == scope_id,
+                model.owner_domain == params.owner_domain,
+                model.work_line_id == workline_id,
+            )
+        )
+        if await session.scalar(statement):
+            return True
+    return False
 
 
 async def history(session: AsyncSession, scope_id: str, params):
@@ -242,7 +282,7 @@ async def history(session: AsyncSession, scope_id: str, params):
     )
 
 
-async def current_workline(session: AsyncSession, workline_id: int, owner_domain: str | None):
+async def current_workline(session: AsyncSession, workline_id: int, owner_domain: str):
     params = type(
         "Params",
         (),

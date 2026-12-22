@@ -85,9 +85,14 @@ def _command(row: EcsCommand) -> dict[str, Any]:
     }
 
 
-def _send(row: EcsSendEvidence) -> dict[str, Any]:
+def _send(row: EcsSendEvidence, command: EcsCommand | None = None) -> dict[str, Any]:
     ident = f"{row.command_code}|{row.lease_id}|{row.attempt_revision}"
-    return _base("SEND_EVIDENCE", ident) | {
+    return _base(
+        "SEND_EVIDENCE",
+        ident,
+        owner_domain=command.owner_domain if command else None,
+        device_code=command.device_code if command else None,
+    ) | {
         "command_code": row.command_code,
         "lease_id": row.lease_id,
         "attempt_revision": row.attempt_revision,
@@ -102,13 +107,18 @@ def _send(row: EcsSendEvidence) -> dict[str, Any]:
     }
 
 
-def _result(row: EcsResultEvidence) -> dict[str, Any]:
+def _result(row: EcsResultEvidence, command: EcsCommand | None = None) -> dict[str, Any]:
     payload = row.effective_payload if isinstance(row.effective_payload, dict) else {}
     result = (
         payload.get("result") if isinstance(payload.get("result"), dict) else payload.get("result")
     )
     state = result.get("state") if isinstance(result, dict) else result
-    return _base("RESULT_EVIDENCE", f"{row.command_code}|{row.semantic_digest}") | {
+    return _base(
+        "RESULT_EVIDENCE",
+        f"{row.command_code}|{row.semantic_digest}",
+        owner_domain=command.owner_domain if command else None,
+        device_code=command.device_code if command else None,
+    ) | {
         "command_code": row.command_code,
         "semantic_digest": row.semantic_digest,
         "result_state": state if isinstance(state, str) else None,
@@ -166,18 +176,63 @@ def _http(row: EcsHttpExchange) -> dict[str, Any]:
     }
 
 
-async def _items(session: AsyncSession) -> list[dict[str, Any]]:
+async def _items(
+    session: AsyncSession, page_limit: int | None = None, params=None
+) -> list[dict[str, Any]]:
     rows = []
-    rows.extend(
-        _event(row)
-        for row in await session.scalars(
-            select(CallbackReceipt).where(CallbackReceipt.operation == "ecs.event")
+    event_statement = select(CallbackReceipt).where(CallbackReceipt.operation == "ecs.event")
+    command_statement = select(EcsCommand)
+    send_statement = select(EcsSendEvidence)
+    result_statement = select(EcsResultEvidence)
+    http_statement = select(EcsHttpExchange)
+    if params and (params.device_code is not None or params.owner_domain is not None):
+        command_filters = []
+        if params.device_code is not None:
+            event_statement = event_statement.where(
+                CallbackReceipt.device_code == params.device_code
+            )
+            command_filters.append(EcsCommand.device_code == params.device_code)
+            http_statement = http_statement.where(EcsHttpExchange.device_code == params.device_code)
+        if params.owner_domain is not None:
+            event_statement = event_statement.where(
+                CallbackReceipt.owner_domain == params.owner_domain
+            )
+            command_filters.append(EcsCommand.owner_domain == params.owner_domain)
+        command_statement = command_statement.where(*command_filters)
+        send_statement = send_statement.join(
+            EcsCommand, EcsCommand.command_code == EcsSendEvidence.command_code
+        ).where(*command_filters)
+        result_statement = result_statement.join(
+            EcsCommand, EcsCommand.command_code == EcsResultEvidence.command_code
+        ).where(*command_filters)
+    if page_limit is not None:
+        event_statement = event_statement.order_by(CallbackReceipt.created_at.desc()).limit(
+            page_limit
         )
+        command_statement = command_statement.order_by(EcsCommand.created_at.desc()).limit(
+            page_limit
+        )
+        send_statement = send_statement.order_by(EcsSendEvidence.occurred_at.desc()).limit(
+            page_limit
+        )
+        result_statement = result_statement.order_by(EcsResultEvidence.occurred_at.desc()).limit(
+            page_limit
+        )
+        http_statement = http_statement.order_by(EcsHttpExchange.started_at.desc()).limit(
+            page_limit
+        )
+    commands = {row.command_code: row for row in await session.scalars(command_statement)}
+    rows.extend(_event(row) for row in await session.scalars(event_statement))
+    rows.extend(_command(row) for row in commands.values())
+    rows.extend(
+        _send(row, commands.get(row.command_code))
+        for row in await session.scalars(send_statement)
     )
-    rows.extend(_command(row) for row in await session.scalars(select(EcsCommand)))
-    rows.extend(_send(row) for row in await session.scalars(select(EcsSendEvidence)))
-    rows.extend(_result(row) for row in await session.scalars(select(EcsResultEvidence)))
-    rows.extend(_http(row) for row in await session.scalars(select(EcsHttpExchange)))
+    rows.extend(
+        _result(row, commands.get(row.command_code))
+        for row in await session.scalars(result_statement)
+    )
+    rows.extend(_http(row) for row in await session.scalars(http_statement))
     for row in rows:
         row["sort_at"] = row.get("observed_at")
         row["visibility_at"] = row.get("created_at") or row.get("observed_at")
@@ -218,7 +273,10 @@ def _matches(item: dict[str, Any], params) -> bool:
 
 
 async def list_interactions(session: AsyncSession, params):
-    rows = [row for row in await _items(session) if _matches(row, params)]
+    page_limit = None if params.cursor else params.limit + 1
+    rows = [
+        row for row in await _items(session, page_limit, params) if _matches(row, params)
+    ]
     return await paginate_items(
         rows, query_kind="device-interactions.list", filters=_filters(params), params=params
     )

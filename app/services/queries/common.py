@@ -114,16 +114,7 @@ class CursorCodec:
         return cursor
 
     @classmethod
-    def decode(
-        cls,
-        cursor: str,
-        *,
-        query_kind: str,
-        filters: dict[str, Any],
-        since: datetime,
-        until: datetime,
-        sort_version: str,
-    ) -> dict[str, Any]:
+    def _decode_payload(cls, cursor: str) -> dict[str, Any]:
         try:
             if len(cursor.encode("ascii")) > CURSOR_MAX_BYTES or cursor.count(".") != 1:
                 raise ValueError
@@ -136,23 +127,42 @@ class CursorCodec:
             )
             if not hmac.compare_digest(expected, supplied):
                 raise ValueError
-            payload = json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)).decode())
-            if (
-                payload.get("v") != CURSOR_VERSION
-                or payload.get("query_kind") != query_kind
-                or payload.get("filter") != filter_fingerprint(filters)
-                or payload.get("from_at") != as_utc(since).isoformat()
-                or payload.get("until_at") != as_utc(until).isoformat()
-                or payload.get("sort_version") != sort_version
-            ):
+            payload = json.loads(
+                base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)).decode()
+            )
+            if payload.get("v") != CURSOR_VERSION:
                 raise ValueError
             payload["sort_at"] = datetime.fromisoformat(payload["sort_at"])
             payload["observed_upper_bound"] = datetime.fromisoformat(
                 payload["observed_upper_bound"]
             )
+            payload["from_at"] = datetime.fromisoformat(payload["from_at"])
+            payload["until_at"] = datetime.fromisoformat(payload["until_at"])
             return payload
-        except (UnicodeError, ValueError, TypeError, json.JSONDecodeError):
+        except (UnicodeError, ValueError, TypeError, json.JSONDecodeError, KeyError):
             raise AppError(ErrorCode.INVALID_REQUEST, "cursor 无效或与查询条件不匹配") from None
+
+    @classmethod
+    def decode(
+        cls,
+        cursor: str,
+        *,
+        query_kind: str,
+        filters: dict[str, Any],
+        since: datetime,
+        until: datetime,
+        sort_version: str,
+    ) -> dict[str, Any]:
+        payload = cls._decode_payload(cursor)
+        if (
+            payload.get("query_kind") != query_kind
+            or payload.get("filter") != filter_fingerprint(filters)
+            or as_utc(payload["from_at"]).isoformat() != as_utc(since).isoformat()
+            or as_utc(payload["until_at"]).isoformat() != as_utc(until).isoformat()
+            or payload.get("sort_version") != sort_version
+        ):
+            raise AppError(ErrorCode.INVALID_REQUEST, "cursor 无效或与查询条件不匹配")
+        return payload
 
 
 class Completeness:
@@ -184,7 +194,16 @@ async def paginate_select(
     mapper,
     sort_version: str = "1",
 ) -> dict[str, Any]:
-    since, until, observed = normalize_window(params.from_at, params.until_at)
+    cursor_window = (
+        CursorCodec._decode_payload(params.cursor)
+        if params.cursor and params.from_at is None and params.until_at is None
+        else None
+    )
+    since, until, observed = normalize_window(
+        cursor_window["from_at"] if cursor_window else params.from_at,
+        cursor_window["until_at"] if cursor_window else params.until_at,
+        observed_at=cursor_window["observed_upper_bound"] if cursor_window else None,
+    )
     statement = statement.where(
         sort_at.is_not(None),
         sort_at >= since,
@@ -254,8 +273,17 @@ async def paginate_items(
     params,
     observed_at: datetime | None = None,
 ) -> dict[str, Any]:
+    cursor_window = (
+        CursorCodec._decode_payload(params.cursor)
+        if params.cursor and params.from_at is None and params.until_at is None
+        else None
+    )
     since, until, observed = normalize_window(
-        params.from_at, params.until_at, observed_at=observed_at
+        cursor_window["from_at"] if cursor_window else params.from_at,
+        cursor_window["until_at"] if cursor_window else params.until_at,
+        observed_at=cursor_window["observed_upper_bound"]
+        if cursor_window
+        else observed_at,
     )
     visible = [
         item

@@ -35,6 +35,8 @@ def _request(row: ReliableMessage) -> dict[str, Any]:
         "operation_id": row.operation_id,
         "business_key": row.business_key,
         "scope_owner": row.scope_owner,
+        "owner_domain": row.scope_owner,
+        "transport_task_id": row.business_key if row.protocol == "wms-transport" else None,
         "scope_kind": row.scope_kind,
         "scope_id": row.scope_id,
         "exchange_id": str(row.exchange_id),
@@ -71,7 +73,9 @@ def _request(row: ReliableMessage) -> dict[str, Any]:
     }
 
 
-def _attempt(row: ReliableDeliveryAttempt) -> dict[str, Any]:
+def _attempt(
+    row: ReliableDeliveryAttempt, message: ReliableMessage | None = None
+) -> dict[str, Any]:
     return _base("DELIVERY_ATTEMPT", str(row.id), "RELIABLE_DELIVERY_ATTEMPT") | {
         "attempt_id": str(row.id),
         "message_id": row.message_id,
@@ -82,6 +86,8 @@ def _attempt(row: ReliableDeliveryAttempt) -> dict[str, Any]:
         "operation": row.operation,
         "operation_id": row.operation_id,
         "business_key": row.business_key,
+        "owner_domain": message.scope_owner if message else None,
+        "transport_task_id": row.business_key if row.protocol == "wms-transport" else None,
         "started_at": as_utc(row.started_at),
         "response_observed_at": as_utc(row.response_observed_at),
         "response_completed_at": as_utc(row.response_completed_at),
@@ -182,39 +188,72 @@ def _application(row: CallbackReceipt) -> dict[str, Any]:
     }
 
 
-async def _items(session: AsyncSession) -> list[dict[str, Any]]:
+async def _items(
+    session: AsyncSession, page_limit: int | None = None, params=None
+) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
-    messages = list(
-        await session.scalars(
-            select(ReliableMessage).where(
-                ReliableMessage.protocol.in_(("wms-decisions", "wms-facts", "wms-transport"))
-            )
-        )
+    message_statement = select(ReliableMessage).where(
+        ReliableMessage.protocol.in_(("wms-decisions", "wms-facts", "wms-transport"))
     )
+    attempt_statement = select(ReliableDeliveryAttempt).where(
+        ReliableDeliveryAttempt.protocol.in_(("wms-decisions", "wms-facts", "wms-transport"))
+    )
+    wms_http_statement = select(WmsHttpExchange)
+    transport_http_statement = select(TransportHttpExchange)
+    receipt_statement = select(CallbackReceipt).where(CallbackReceipt.protocol == "wms-callback")
+    if params:
+        if params.owner_domain is not None:
+            message_statement = message_statement.where(
+                ReliableMessage.scope_owner == params.owner_domain
+            )
+            attempt_statement = attempt_statement.join(
+                ReliableMessage, ReliableMessage.id == ReliableDeliveryAttempt.message_id
+            ).where(ReliableMessage.scope_owner == params.owner_domain)
+            receipt_statement = receipt_statement.where(
+                CallbackReceipt.owner_domain == params.owner_domain
+            )
+        if params.transport_task_id is not None:
+            message_statement = message_statement.where(
+                ReliableMessage.protocol == "wms-transport",
+                ReliableMessage.business_key == params.transport_task_id,
+            )
+            attempt_statement = attempt_statement.where(
+                ReliableDeliveryAttempt.protocol == "wms-transport",
+                ReliableDeliveryAttempt.business_key == params.transport_task_id,
+            )
+            transport_http_statement = transport_http_statement.where(
+                TransportHttpExchange.transport_task_id == params.transport_task_id
+            )
+    if page_limit is not None:
+        message_statement = message_statement.order_by(
+            ReliableMessage.created_at.desc(), ReliableMessage.id.desc()
+        ).limit(page_limit)
+        attempt_statement = attempt_statement.order_by(
+            ReliableDeliveryAttempt.started_at.desc(), ReliableDeliveryAttempt.id.desc()
+        ).limit(page_limit)
+        wms_http_statement = wms_http_statement.order_by(
+            WmsHttpExchange.started_at.desc(), WmsHttpExchange.id.desc()
+        ).limit(page_limit)
+        transport_http_statement = transport_http_statement.order_by(
+            TransportHttpExchange.started_at.desc(), TransportHttpExchange.id.desc()
+        ).limit(page_limit)
+        receipt_statement = receipt_statement.order_by(
+            CallbackReceipt.created_at.desc(), CallbackReceipt.receipt_id.desc()
+        ).limit(page_limit)
+    messages = list(await session.scalars(message_statement))
     items.extend(_request(row) for row in messages)
-    attempts = list(
-        await session.scalars(
-            select(ReliableDeliveryAttempt).where(
-                ReliableDeliveryAttempt.protocol.in_(
-                    ("wms-decisions", "wms-facts", "wms-transport")
-                )
-            )
-        )
-    )
-    items.extend(_attempt(row) for row in attempts)
+    attempts = list(await session.scalars(attempt_statement))
+    message_by_id = {row.id: row for row in messages}
+    items.extend(_attempt(row, message_by_id.get(row.message_id)) for row in attempts)
     items.extend(
         _http(row, "WMS_HTTP_EXCHANGE", "WMS_HTTP_EXCHANGE")
-        for row in await session.scalars(select(WmsHttpExchange))
+        for row in await session.scalars(wms_http_statement)
     )
     items.extend(
         _http(row, "TRANSPORT_HTTP_EXCHANGE", "TRANSPORT_HTTP_EXCHANGE")
-        for row in await session.scalars(select(TransportHttpExchange))
+        for row in await session.scalars(transport_http_statement)
     )
-    receipts = list(
-        await session.scalars(
-            select(CallbackReceipt).where(CallbackReceipt.protocol == "wms-callback")
-        )
-    )
+    receipts = list(await session.scalars(receipt_statement))
     items.extend(_receipt(row) for row in receipts)
     items.extend(
         _application(row)
@@ -264,7 +303,10 @@ def _matches(item, params):
 
 
 async def list_interactions(session: AsyncSession, params):
-    rows = [item for item in await _items(session) if _matches(item, params)]
+    page_limit = None if params.cursor else params.limit + 1
+    rows = [
+        item for item in await _items(session, page_limit, params) if _matches(item, params)
+    ]
     return await paginate_items(
         rows, query_kind="wms-interactions.list", filters=_filters(params), params=params
     )

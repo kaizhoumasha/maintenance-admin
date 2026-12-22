@@ -18,6 +18,7 @@ async def test_transport_list_and_detail_preserve_task_identity(db):
         station_id="station-1",
         owner_domain="smt_auto",
         created_at=datetime(2026, 12, 22, 17, tzinfo=UTC),
+        outcome_status="SUCCEEDED",
     )
     db.add(task)
     await db.commit()
@@ -30,3 +31,4 @@ async def test_transport_list_and_detail_preserve_task_identity(db):
     assert detail["transport_task_id"] == "transport-1"
     assert detail["rack_lifecycle"]["relation"] == "NOT_RECORDED"
     assert detail["submission"]["response"] is None
+    assert detail["closure"]["state"] == "CLOSED"
