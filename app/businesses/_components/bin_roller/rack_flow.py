@@ -517,6 +517,13 @@ async def advance_cycle(roller, session, cycle_id):
     if face["phase"] != "WAIT_RACK":
         progress = await advance_face(roller, session, face["id"])
         updated = await roller.original_record(session, "face_work", face["id"])
+        if (
+            not ordinary
+            and updated["phase"] == "RETURN_WINDOW"
+            and await roller.return_channel_empty(session, work_line_id=repo.work_line_id)
+        ):
+            progress = await advance_face(roller, session, face["id"])
+            updated = await roller.original_record(session, "face_work", face["id"])
         if updated["close_reason"] == "COMPLETED":
             return await advance_cycle(roller, session, cycle_id)
         return progress

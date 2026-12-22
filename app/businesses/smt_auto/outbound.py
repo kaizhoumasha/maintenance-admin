@@ -1507,6 +1507,13 @@ class Outbound:
         )
 
     async def closed(self, session, plate):
+        task = await session.get(AutoTask, plate.task_id)
+        if (
+            task is not None
+            and task.status == "CANCELLED"
+            and plate.physical_closure_basis == {"kind": "TASK_CANCELLED"}
+        ):
+            return True
         if plate.empty_observation is not None:
             return (
                 await self._grant(session, plate)
@@ -1663,15 +1670,26 @@ class Outbound:
         ):
             return None
         response = await read_decision(self.requests, session, round_)
+        normalized = None
+        if response:
+            try:
+                normalized = (
+                    PLANS["bin" if is_bin else "rack"]
+                    .validate_python(response.response_data)
+                    .model_dump(exclude_defaults=True)
+                )
+            except (ValueError, TypeError):
+                normalized = None
         if (
             response
-            and response.response_data == {"result": "NO_WORK"}
+            and normalized is not None
+            and normalized["result"] == "NO_WORK"
             and round_.response_snapshot
             == dict(
                 http_status=200,
                 code="DECIDED",
                 timestamp=response.response_timestamp,
-                data=response.response_data,
+                data=normalized,
             )
         ):
             return round_

@@ -18,10 +18,31 @@ class SortingTaskForceCloseOut(BaseModel):
 class SortingTaskSummary(BaseModel):
     task_id: str
     business_type: Literal["inbound", "outbound"]
-    status: Literal["PREPARING", "EXECUTING", "QUEUED"]
+    status: Literal["PREPARING", "EXECUTING", "QUEUED", "COMPLETED", "CANCELLED"]
     issued_timestamp: int
+    plan_revision: int = 0
+    closed_at_ms: int | None = None
+    cancel_reason: str | None = None
     other_open_count: int
     other_open_count_capped: bool = False
+
+
+class SortingTaskListItem(BaseModel):
+    task_id: str
+    business_type: Literal["inbound", "outbound"]
+    status: Literal["PREPARING", "EXECUTING", "QUEUED", "COMPLETED", "CANCELLED"]
+    issued_timestamp: int
+    closed_at_ms: int | None
+    plan_revision: int
+    progress: dict | None = None
+
+
+class SortingTaskListPage(BaseModel):
+    items: list[SortingTaskListItem]
+    total: int
+    start: int
+    end: int
+    current_task_id: str | None = None
 
 
 class SortingTaskRecentSummary(BaseModel):

@@ -133,6 +133,7 @@ async def test_every_asset_operation_requires_its_permission_even_for_admin(clie
         ("GET", "/work-lines", "asset:workline:read"),
         ("GET", "/work-lines/1", "asset:workline:read"),
         ("GET", "/work-lines/1/sorting-task", "asset:workline:read"),
+        ("GET", "/work-lines/1/sorting-tasks", "asset:workline:read"),
         ("POST", "/work-lines", "asset:workline:create"),
         ("PUT", "/work-lines/1", "asset:workline:update"),
         ("DELETE", "/work-lines/1?version=1", "asset:workline:delete"),

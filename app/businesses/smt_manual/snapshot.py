@@ -42,7 +42,7 @@ def parse_sections(value: str | None) -> set[str] | None:
     return parse_snapshot_sections(value, SECTIONS)
 
 
-async def _positions(session, line, positions, *, include_racks: bool):
+async def _positions(session, line, positions, *, include_racks: bool, task_id: str | None = None):
     capacities = {
         point: next(
             (
@@ -71,6 +71,7 @@ async def _positions(session, line, positions, *, include_racks: bool):
                         RackJob.owner_domain == "smt_manual",
                         RackJob.work_line_id == line.id,
                         RackJob.point.in_(tuple(point_codes)),
+                        *((RackJob.task_id == task_id,) if task_id is not None else ()),
                     )
                     .group_by(RackJob.point)
                 )
@@ -99,7 +100,7 @@ def _empty_racks():
     return {point: [] for point in RACK_POINTS}
 
 
-async def _racks(session, line):
+async def _racks(session, line, task_id: str | None = None):
     point_codes = {line.position_bindings.get(point, point): point for point in RACK_POINTS}
     ranked_jobs = (
         select(
@@ -112,6 +113,7 @@ async def _racks(session, line):
             RackJob.owner_domain == "smt_manual",
             RackJob.work_line_id == line.id,
             RackJob.point.in_(tuple(point_codes)),
+            *((RackJob.task_id == task_id,) if task_id is not None else ()),
         )
         .subquery()
     )
@@ -277,7 +279,7 @@ async def _inlet(session, workline_id: int, task_id: str | None):
     }, _revision(*(row.arrival_id for row in rows))
 
 
-async def _outlet(session, workline_id: int):
+async def _outlet(session, workline_id: int, task_id: str | None = None):
     rows = list(
         (
             await session.scalars(
@@ -288,6 +290,7 @@ async def _outlet(session, workline_id: int):
                     BinReturn.closed_at.is_(None),
                     BinReturn.is_current.is_(True),
                     BinReturn.bin_code.is_not(None),
+                    *((BinReturn.scope_id == task_id,) if task_id is not None else ()),
                     BinReturn.first_scan4_event_id.is_not(None),
                     BinReturn.return_state.in_(("WAITING", "READY")),
                     BinReturn.selected_face_work_id.is_(None),
@@ -341,6 +344,7 @@ async def _outlet(session, workline_id: int):
                             BinReturn.selected_face_work_id == face.id,
                             BinReturn.selected_step_id == face.step_id,
                             BinReturn.closed_at.is_(None),
+                            *((BinReturn.scope_id == task_id,) if task_id is not None else ()),
                         )
                         .order_by(BinReturn.id)
                         .limit(MAX_CURRENT_RETURN_MEMBERS)
@@ -706,16 +710,21 @@ async def _bin_moves(session, workline_id: int, *, inlet: bool):
     return moves, sha256(repr(moves).encode()).hexdigest()
 
 
-async def read_snapshot(session, line: WorkLine, sections: set[str] | None):
+async def read_snapshot(
+    session, line: WorkLine, sections: set[str] | None, *, task_id: str | None = None
+):
     selected = sections or SECTIONS
     workline_id = line.id
-    task = task_id = task_open = recent_task = None
+    selected_task_id = task_id
+    task = task_open = recent_task = None
     positions = scans = inlet = outlet = racks = None
     revisions = {}
     if "task" in selected or "racks" in selected:
         task, recent_task, task_id, task_open, revisions["task"] = await read_task_summary(
-            session, workline_id, business_code=line.business_code
+            session, workline_id, business_code=line.business_code, task_id=selected_task_id
         )
+    else:
+        task_id = selected_task_id
     if "positions" in selected or "racks" in selected:
         position_rows = list(
             (
@@ -727,11 +736,11 @@ async def read_snapshot(session, line: WorkLine, sections: set[str] | None):
             ).all()
         )
         positions, position_revision = await _positions(
-            session, line, position_rows, include_racks="racks" in selected
+            session, line, position_rows, include_racks="racks" in selected, task_id=task_id
         )
         revisions["positions"] = position_revision
     if "racks" in selected:
-        racks, revisions["racks"] = await _racks(session, line)
+        racks, revisions["racks"] = await _racks(session, line, task_id)
     if "scans" in selected:
         scans, revisions["scans"] = await _scans(session, line, workline_id)
     if "inlet" in selected:
@@ -739,7 +748,7 @@ async def read_snapshot(session, line: WorkLine, sections: set[str] | None):
         inlet["bin_moves"], moves_revision = await _bin_moves(session, workline_id, inlet=True)
         revisions["inlet"] = _revision(inlet_revision, moves_revision)
     if "outlet" in selected:
-        outlet, outlet_revision = await _outlet(session, workline_id)
+        outlet, outlet_revision = await _outlet(session, workline_id, task_id)
         outlet["bin_moves"], moves_revision = await _bin_moves(session, workline_id, inlet=False)
         revisions["outlet"] = _revision(outlet_revision, moves_revision)
     all_loaded = selected == SECTIONS

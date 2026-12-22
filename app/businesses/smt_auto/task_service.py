@@ -23,6 +23,7 @@ from app.reliable import ScopeRef
 
 from .archive import archive_guard
 from .models import (
+    AutoBinWork,
     AutoInboundSourceMember,
     AutoOutboundPlate,
     AutoOutboundSourceMember,
@@ -58,14 +59,71 @@ class AutoTaskService:
             raise ValueError("task not found")
         if task.status == "COMPLETED":
             raise ValueError("completed task cannot be force closed")
+        pending_arrivals = await self._mark_cancelled_bins(session, task.task_id)
         if task.status == "CANCELLED":
+            if self.roller is not None:
+                await self.roller.close_scope(
+                    session,
+                    ScopeRef(self.roller.context.domain, "TASK", request.task_id),
+                    reason="TASK_CANCELLED",
+                    preserve_bin_passage_ids=pending_arrivals,
+                )
             return {"task_id": task.task_id, "status": task.status, "idempotent": True}
         await self._force_close_confirmation(session, task)
         task.status = "CANCELLED"
         task.cancel_reason = request.reason
         task.pending = True
+        if self.roller is not None:
+            await self.roller.close_scope(
+                session,
+                ScopeRef(self.roller.context.domain, "TASK", request.task_id),
+                reason="TASK_CANCELLED",
+                preserve_bin_passage_ids=pending_arrivals,
+            )
         await session.flush()
         return {"task_id": task.task_id, "status": task.status, "idempotent": False}
+
+    async def _mark_cancelled_bins(self, session, task_id):
+        now_ms = unix_ms(datetime.now(UTC))
+        arrival_ids = []
+        works = await session.scalars(
+            select(AutoBinWork)
+            .where(
+                AutoBinWork.task_id == task_id,
+                AutoBinWork.pending.is_(True),
+            )
+            .with_for_update()
+        )
+        for work in works:
+            basis = work.terminal_basis
+            if basis is not None and basis.get("kind") != "TASK_CANCELLED":
+                continue
+            if basis is None:
+                work.terminal_basis = {"kind": "TASK_CANCELLED", "bin_route": "NG"}
+                work.terminal_at_ms = now_ms
+            if work.release_command_code is None and work.release_consumed_at_ms is None:
+                arrival_ids.append(work.arrival_id)
+            if self.roller is not None:
+                try:
+                    passage = await self.roller.original_record(
+                        session, "bin_passage", work.arrival_id, for_update=True
+                    )
+                except ValueError:
+                    passage = None
+                if (
+                    passage
+                    and passage["closed_at"] is not None
+                    and passage["close_reason"] == "TASK_CANCELLED"
+                    and passage["release_command_code"] is None
+                ):
+                    await self.roller.repository(work.work_line_id).update(
+                        session,
+                        "bin_passage",
+                        passage["id"],
+                        closed_at=None,
+                        close_reason=None,
+                    )
+        return tuple(arrival_ids)
 
     async def _force_close_confirmation(self, session, task):
         if not self.wms:

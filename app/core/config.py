@@ -11,6 +11,7 @@ class Settings(BaseSettings):
     # 项目名:OpenAPI 标题、Celery 应用名、日志器名都取它;新项目改这里(和 pyproject.toml)
     APP_NAME: str = "enterprise-backend"
     ENVIRONMENT: str = "local"
+    OPENAPI_ENABLED: bool = False
     # 站点民事时间（IANA）。Celery crontab 按它解释；协议、租约和数据库仍用 UTC。
     APP_TIMEZONE: str = "Asia/Shanghai"
     DATABASE_URL: str

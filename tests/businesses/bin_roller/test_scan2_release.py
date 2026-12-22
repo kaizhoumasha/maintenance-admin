@@ -24,6 +24,62 @@ async def test_release_requires_explicit_original_business_call(roller_scans, de
         assert result.command_code == code and result.result is None
 
 
+async def test_scan3_uses_one_shot_ng_route_from_scan2_release(roller_scans):
+    flow = roller_scans
+    await flow.scan("SCAN2", "A000000001-C", timestamp=10)
+    async with flow.factory.begin() as session:
+        arrival = (await flow.rows(session, "bin_passage"))[0]
+        await flow.roller.release_scan2(session, arrival_id=arrival["id"], bin_route="NG")
+
+    await flow.scan("SCAN3", "A000000001-B", timestamp=20)
+    async with flow.factory() as session:
+        passage = (await flow.rows(session, "bin_passage"))[0]
+        assert passage["bin_route"] == "NG"
+        assert passage["bin_route_consumed_at_ms"] == 20
+        returned = (await flow.rows(session, "bin_return"))[0]
+        assert returned["bin_route_passage_id"] == passage["id"]
+        assert (
+            await flow.command(session, returned["scan3_command_code"])
+        ).task_type == "MOVE_LEFT"
+
+    await flow.result(returned["scan3_command_code"], "SCAN3")
+    second = await flow.scan("SCAN3", "A000000001-B", timestamp=30)
+    assert second.status_code == 200
+    async with flow.factory() as session:
+        returns = await flow.rows(session, "bin_return")
+        current = max(returns, key=lambda row: row["id"])
+        assert (
+            await flow.command(session, current["scan3_command_code"])
+        ).task_type == "MOVE_FORWARD"
+
+
+async def test_scan3_without_scan2_release_defaults_to_normal(roller_current):
+    flow = roller_current
+    await flow.scan("SCAN3", "A000000001-B", timestamp=10)
+    async with flow.factory() as session:
+        returned = (await flow.rows(session, "bin_return"))[0]
+        assert (
+            await flow.command(session, returned["scan3_command_code"])
+        ).task_type == "MOVE_FORWARD"
+
+
+async def test_scan3_does_not_reuse_previous_task_ng_route(roller_scans):
+    flow = roller_scans
+    await flow.scan("SCAN2", "A000000001-C", timestamp=10)
+    async with flow.factory.begin() as session:
+        arrival = (await flow.rows(session, "bin_passage"))[0]
+        assert arrival["scope_id"] == "task-original"
+        await flow.roller.release_scan2(session, arrival_id=arrival["id"], bin_route="NG")
+
+    flow.current_task = flow.production.current_task = "task-next"
+    await flow.scan("SCAN3", "A000000001-B", timestamp=20)
+    async with flow.factory() as session:
+        returned = (await flow.rows(session, "bin_return"))[0]
+        assert (
+            await flow.command(session, returned["scan3_command_code"])
+        ).task_type == "MOVE_FORWARD"
+
+
 async def test_old_completion_and_existing_release_result_cannot_release_new_arrival(roller_scans):
     flow = roller_scans
     await flow.scan("SCAN2", "A000000001-C", timestamp=10)

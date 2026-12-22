@@ -44,6 +44,7 @@ class Data(BaseModel):
 
 class NoWork(Data):
     result: Literal["NO_WORK"]
+    bin_route: Literal["NORMAL", "NG"] = "NORMAL"
 
 
 class Wait(Data):

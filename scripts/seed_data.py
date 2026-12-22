@@ -1032,16 +1032,6 @@ INTEGRATION_SITE_CONFIG = {
                 "timeout_ms": 35000,
                 "read_timeout_ms": 30000,
             },
-            "xray-mock-wms-decisions": {
-                "base_url": "http://api:8000",
-                "protocol": "wms-decisions",
-                "explicit_only": True,
-            },
-            "xray-mock-wms-facts": {
-                "base_url": "http://api:8000",
-                "protocol": "wms-facts",
-                "explicit_only": True,
-            },
         }
     },
     "smt_auto_worklines": [
@@ -1157,9 +1147,5 @@ INTEGRATION_SITE_CONFIG = {
                 }
             },
         },
-    },
-    "xray_wms_mock_targets": {
-        "XRAY-01": {"random": {"reel_thickness": 8.1}},
-        "XRAY01": {"random": {"reel_thickness": 8.1}},
     },
 }
