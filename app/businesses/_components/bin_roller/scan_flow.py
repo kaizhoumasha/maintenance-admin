@@ -199,12 +199,19 @@ async def accept_scan(roller, ctx: EcsEventContext, payload: ScanCompletedData):
     ng_route_passage = None
     if point == "SCAN3" and bin_code is not None:
         passages = roller.tables["bin_passage"]
+        route_scope = ()
+        if current.is_valid and current.task_id is not None:
+            route_scope = (
+                passages.c.scope_kind == "TASK",
+                passages.c.scope_id == current.task_id,
+            )
         ng_route_passage = (
             (
                 await ctx.session.execute(
                     select(passages)
                     .where(
                         *repo.scoped(passages),
+                        *route_scope,
                         passages.c.bin_code == bin_code,
                         passages.c.release_command_code.is_not(None),
                         passages.c.bin_route == "NG",
@@ -335,6 +342,8 @@ async def accept_scan(roller, ctx: EcsEventContext, payload: ScanCompletedData):
                 first_scan4_received_at=receipt.record.received_at,
                 fifo_visit_key=visit_key,
             )
+    if point == "SCAN3" and ng_route_passage is not None:
+        values["bin_route_passage_id"] = ng_route_passage["id"]
     if row is None:
         if task_scope:
             scope = ScopeRef(repo.owner_domain, "TASK", current.task_id)
@@ -518,11 +527,11 @@ async def consume_scan_result(roller, session, work):
             and result.result == "SUCCESS"
         ):
             await repo.close(session, key, row["id"], "NG_DIVERTED")
-            if key == "bin_return" and row["bin_code"] is not None:
+            if key == "bin_return" and row["bin_route_passage_id"] is not None:
                 passages = await session.execute(
                     select(repo.tables["bin_passage"]).where(
                         *repo.scoped(repo.tables["bin_passage"]),
-                        repo.tables["bin_passage"].c.bin_code == row["bin_code"],
+                        repo.tables["bin_passage"].c.id == row["bin_route_passage_id"],
                         repo.tables["bin_passage"].c.closed_at.is_(None),
                     )
                 )

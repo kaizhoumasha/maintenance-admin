@@ -310,6 +310,7 @@ class BinReturn(Scope, Base):
     scan3_visit_key: Mapped[str | None]
     scan3_command_code: Mapped[str | None]
     scan3_consumed_result_id: Mapped[str | None]
+    bin_route_passage_id: Mapped[str | None]
     first_scan4_event_id: Mapped[int | None] = mapped_column(BigInteger)
     first_scan4_received_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     fifo_visit_key: Mapped[str | None]
