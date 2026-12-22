@@ -1,0 +1,32 @@
+from datetime import UTC, datetime
+
+from app.core.identifiers import uuid7
+from app.models import TransportTask
+from app.schemas.monitoring import MonitoringParams
+from app.services.queries import transport
+
+
+async def test_transport_list_and_detail_preserve_task_identity(db):
+    task = TransportTask(
+        submission_exchange_id=uuid7(),
+        client_request_id="client-1",
+        transport_task_id="transport-1",
+        operation_id="operation-1",
+        kind="RACK_MOVE",
+        input_digest="a" * 64,
+        workline_id="12",
+        station_id="station-1",
+        owner_domain="smt_auto",
+        created_at=datetime(2026, 12, 22, 17, tzinfo=UTC),
+    )
+    db.add(task)
+    await db.commit()
+
+    page = await transport.list_transports(db, MonitoringParams(limit=10))
+    assert page["items"][0]["transport_task_id"] == "transport-1"
+    assert page["items"][0]["rack_lifecycle_type"] == "UNKNOWN"
+
+    detail = await transport.get_transport(db, "transport-1")
+    assert detail["transport_task_id"] == "transport-1"
+    assert detail["rack_lifecycle"]["relation"] == "NOT_RECORDED"
+    assert detail["submission"]["response"] is None
