@@ -169,9 +169,9 @@ async def _scope_rows(session: AsyncSession, params, *, page_limit: int | None =
         if params.open_only:
             statement = statement.where(model.closed_at.is_(None))
         if page_limit is not None:
-            statement = statement.order_by(
-                model.updated_at.desc(), model.id.desc()
-            ).limit(page_limit)
+            statement = statement.order_by(model.updated_at.desc(), model.id.desc()).limit(
+                page_limit
+            )
         values = list(await session.scalars(statement))
         rows.extend(mapper(value) for value in values)
     return rows

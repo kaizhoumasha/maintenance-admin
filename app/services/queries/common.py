@@ -127,9 +127,7 @@ class CursorCodec:
             )
             if not hmac.compare_digest(expected, supplied):
                 raise ValueError
-            payload = json.loads(
-                base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)).decode()
-            )
+            payload = json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)).decode())
             if payload.get("v") != CURSOR_VERSION:
                 raise ValueError
             payload["sort_at"] = datetime.fromisoformat(payload["sort_at"])
@@ -281,9 +279,7 @@ async def paginate_items(
     since, until, observed = normalize_window(
         cursor_window["from_at"] if cursor_window else params.from_at,
         cursor_window["until_at"] if cursor_window else params.until_at,
-        observed_at=cursor_window["observed_upper_bound"]
-        if cursor_window
-        else observed_at,
+        observed_at=cursor_window["observed_upper_bound"] if cursor_window else observed_at,
     )
     visible = [
         item

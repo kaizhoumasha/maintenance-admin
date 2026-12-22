@@ -225,8 +225,7 @@ async def _items(
     rows.extend(_event(row) for row in await session.scalars(event_statement))
     rows.extend(_command(row) for row in commands.values())
     rows.extend(
-        _send(row, commands.get(row.command_code))
-        for row in await session.scalars(send_statement)
+        _send(row, commands.get(row.command_code)) for row in await session.scalars(send_statement)
     )
     rows.extend(
         _result(row, commands.get(row.command_code))
@@ -274,9 +273,7 @@ def _matches(item: dict[str, Any], params) -> bool:
 
 async def list_interactions(session: AsyncSession, params):
     page_limit = None if params.cursor else params.limit + 1
-    rows = [
-        row for row in await _items(session, page_limit, params) if _matches(row, params)
-    ]
+    rows = [row for row in await _items(session, page_limit, params) if _matches(row, params)]
     return await paginate_items(
         rows, query_kind="device-interactions.list", filters=_filters(params), params=params
     )

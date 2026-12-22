@@ -304,9 +304,7 @@ def _matches(item, params):
 
 async def list_interactions(session: AsyncSession, params):
     page_limit = None if params.cursor else params.limit + 1
-    rows = [
-        item for item in await _items(session, page_limit, params) if _matches(item, params)
-    ]
+    rows = [item for item in await _items(session, page_limit, params) if _matches(item, params)]
     return await paginate_items(
         rows, query_kind="wms-interactions.list", filters=_filters(params), params=params
     )
