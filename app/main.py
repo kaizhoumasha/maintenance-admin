@@ -27,6 +27,7 @@ from app.controllers.health import router as health_router
 from app.controllers.integration_history import router as integration_history_router
 from app.controllers.maintenance import router as maintenance_router
 from app.controllers.menus import router as menus_router
+from app.controllers.monitoring_queries import router as monitoring_queries_router
 from app.controllers.permissions import router as permissions_router
 from app.controllers.roles import router as roles_router
 from app.controllers.sorting_tasks import router as sorting_tasks_router
@@ -185,6 +186,7 @@ app.include_router(auth_router, prefix="/api/v1")
 app.include_router(roles_router, prefix="/api/v1")
 app.include_router(permissions_router, prefix="/api/v1")
 app.include_router(maintenance_router, prefix="/api/v1")
+app.include_router(monitoring_queries_router, prefix="/api/v1")
 app.include_router(menus_router, prefix="/api/v1")
 app.include_router(health_router)
 app.include_router(ecs_result_router, prefix="/api/v1")

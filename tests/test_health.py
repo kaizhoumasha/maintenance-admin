@@ -88,9 +88,9 @@ async def test_lifespan_releases_pools(monkeypatch):
 
     monkeypatch.setattr(AsyncEngine, "dispose", dispose)
     monkeypatch.setattr(Redis, "aclose", aclose)
-    from app.core.config import get_settings
+    from app import main
 
-    monkeypatch.setattr(get_settings(), "RELIABLE_TARGETS", {})
+    monkeypatch.setattr(main.settings, "RELIABLE_TARGETS", {})
     async with app.router.lifespan_context(app):
         assert calls == []
     assert calls == ["engine", "engine", "redis"]
