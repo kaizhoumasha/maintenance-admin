@@ -90,6 +90,8 @@ def sqlite_tables(tmp_path_factory):
                 # Drain the source worker before resetting the destination on cancellation.
                 async with aiosqlite.connect(f"{template.as_uri()}?mode=ro", uri=True) as source:
                     await source.backup(raw.driver_connection)
+                # Reconcile after the backup so every destination has the full current schema.
+                await connection.run_sync(Base.metadata.create_all)
                 from migrations.http_exchange_views_v1 import create_http_views
 
                 await connection.run_sync(create_http_views, initiator=True)
