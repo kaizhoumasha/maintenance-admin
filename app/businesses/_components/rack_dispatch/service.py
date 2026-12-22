@@ -1922,7 +1922,14 @@ class RackDispatch:
             if xray:
                 await session.flush()
                 return _snapshot(job, actions)
-        if job.state == "CLOSED_BY_SCOPE":
+        auto_scope_closure = job.source_kind in AUTO_SOURCES and (job.closure_basis or {}).get(
+            "reason"
+        ) in ("TASK_CANCELLED", "TASK_COMPLETED")
+        if job.state == "CLOSED_BY_SCOPE" and auto_scope_closure:
+            job.state = "ACTIVE"
+            job.closure_reason = None
+            job.closure_basis = None
+        elif job.state == "CLOSED_BY_SCOPE":
             await self._advance_stopped(session, job, actions, demand, handoff, now_ms)
             await session.flush()
             return _snapshot(job, actions)

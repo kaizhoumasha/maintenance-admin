@@ -200,6 +200,11 @@ class TaskFlow:
             or task.business_type != work.business_type
         ):
             return False
+        if (
+            task.status == "CANCELLED"
+            and (work.terminal_basis or {}).get("kind") == "TASK_CANCELLED"
+        ):
+            return True
         has_plates = False
         for model, direction, reader in (
             (AutoInboundPlate, "inbound", self.inbound),
@@ -286,7 +291,6 @@ class TaskFlow:
                 or result.response_state != "VALID"
                 or result.http_status != 200
                 or result.response_code != "DECIDED"
-                or (round_.response_snapshot or {}).get("data") != result.response_data
             ):
                 return False
             try:
@@ -294,6 +298,10 @@ class TaskFlow:
                     result.response_data
                 )
             except (ValueError, TypeError):
+                return False
+            if (round_.response_snapshot or {}).get("data") != decision.model_dump(
+                exclude_defaults=True
+            ):
                 return False
             if round_ is last:
                 if source_racks_exhausted:
@@ -344,7 +352,9 @@ class TaskFlow:
                     return "WAITING"
             work.release_decided_at_ms = now_ms
             work.release_command_code = await self.roller.release_scan2(
-                session, arrival_id=arrival_id
+                session,
+                arrival_id=arrival_id,
+                bin_route=(work.terminal_basis or {}).get("bin_route", "NORMAL"),
             )
             await session.flush()
         return "RELEASING"

@@ -195,6 +195,38 @@ async def accept_scan(roller, ctx: EcsEventContext, payload: ScanCompletedData):
         if len(eligible) == 1:
             row = eligible[0]
     valid_return = bin_code is not None and payload.bin_code.endswith("-B")
+    ng_route = False
+    ng_route_passage = None
+    if point == "SCAN3" and bin_code is not None:
+        passages = roller.tables["bin_passage"]
+        route_scope = ()
+        if current.is_valid and current.task_id is not None:
+            route_scope = (
+                passages.c.scope_kind == "TASK",
+                passages.c.scope_id == current.task_id,
+            )
+        ng_route_passage = (
+            (
+                await ctx.session.execute(
+                    select(passages)
+                    .where(
+                        *repo.scoped(passages),
+                        *route_scope,
+                        passages.c.bin_code == bin_code,
+                        passages.c.release_command_code.is_not(None),
+                        passages.c.bin_route == "NG",
+                        passages.c.bin_route_consumed_at_ms.is_(None),
+                        passages.c.closed_at.is_(None),
+                    )
+                    .order_by(passages.c.id.desc())
+                    .limit(1)
+                    .with_for_update()
+                )
+            )
+            .mappings()
+            .one_or_none()
+        )
+        ng_route = ng_route_passage is not None
     if point == "SCAN4" and valid_return:
         roots = (
             (
@@ -310,6 +342,8 @@ async def accept_scan(roller, ctx: EcsEventContext, payload: ScanCompletedData):
                 first_scan4_received_at=receipt.record.received_at,
                 fifo_visit_key=visit_key,
             )
+    if point == "SCAN3" and ng_route_passage is not None:
+        values["bin_route_passage_id"] = ng_route_passage["id"]
     if row is None:
         if task_scope:
             scope = ScopeRef(repo.owner_domain, "TASK", current.task_id)
@@ -351,6 +385,13 @@ async def accept_scan(roller, ctx: EcsEventContext, payload: ScanCompletedData):
         )
         await create_direction(roller, ctx.session, repo, row, point, ctx.device_code, command)
     elif point == "SCAN3":
+        if ng_route and ng_route_passage is not None:
+            await repo.update(
+                ctx.session,
+                "bin_passage",
+                ng_route_passage["id"],
+                bin_route_consumed_at_ms=ctx.timestamp,
+            )
         await create_direction(
             roller,
             ctx.session,
@@ -358,9 +399,13 @@ async def accept_scan(roller, ctx: EcsEventContext, payload: ScanCompletedData):
             row,
             point,
             ctx.device_code,
-            MoveForward(bin_code=payload.bin_code)
-            if valid_return
-            else MoveLeft(bin_code=payload.bin_code),
+            MoveLeft(bin_code=payload.bin_code)
+            if ng_route
+            else (
+                MoveForward(bin_code=payload.bin_code)
+                if valid_return
+                else MoveLeft(bin_code=payload.bin_code)
+            ),
         )
     else:
         command = (
@@ -406,7 +451,7 @@ async def create_direction(roller, session, repo, row, point, device_code, comma
     return view.command_code
 
 
-async def release_scan2(roller, session, *, arrival_id):
+async def release_scan2(roller, session, *, arrival_id, bin_route="NORMAL"):
     row = await roller.original_record(session, "bin_passage", arrival_id, for_update=True)
     if row["closed_at"] is not None:
         raise ValueError("closed passage cannot release")
@@ -426,7 +471,11 @@ async def release_scan2(roller, session, *, arrival_id):
         scope=ScopeRef(roller.context.domain, row["scope_kind"], row["scope_id"]),
     )
     await roller.repository(row["work_line_id"]).update(
-        session, "bin_passage", row["id"], release_command_code=view.command_code
+        session,
+        "bin_passage",
+        row["id"],
+        release_command_code=view.command_code,
+        bin_route=bin_route if bin_route == "NG" else "NORMAL",
     )
     return view.command_code
 
@@ -472,8 +521,22 @@ async def consume_scan_result(roller, session, work):
         ):
             values["return_state"] = "READY"
         await repo.update(session, key, row["id"], **values)
-        if point == "SCAN4" and view.task_type == "MOVE_LEFT" and result.result == "SUCCESS":
+        if (
+            point in ("SCAN3", "SCAN4")
+            and view.task_type == "MOVE_LEFT"
+            and result.result == "SUCCESS"
+        ):
             await repo.close(session, key, row["id"], "NG_DIVERTED")
+            if key == "bin_return" and row["bin_route_passage_id"] is not None:
+                passages = await session.execute(
+                    select(repo.tables["bin_passage"]).where(
+                        *repo.scoped(repo.tables["bin_passage"]),
+                        repo.tables["bin_passage"].c.id == row["bin_route_passage_id"],
+                        repo.tables["bin_passage"].c.closed_at.is_(None),
+                    )
+                )
+                for passage in passages.mappings():
+                    await repo.close(session, "bin_passage", passage["id"], "NG_DIVERTED")
         status = result.result
     updated = await repo._one(session, repo.tables[key], repo.tables[key].c.id == row["id"])
     if (

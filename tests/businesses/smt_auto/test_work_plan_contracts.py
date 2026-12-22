@@ -74,6 +74,25 @@ def test_ready_bin_type_rejects_invalid_codes(bin_type):
         )
 
 
+@pytest.mark.parametrize(
+    ("payload", "route"),
+    [({"result": "NO_WORK"}, "NORMAL"), ({"result": "NO_WORK", "bin_route": "NG"}, "NG")],
+)
+def test_no_work_route_defaults_to_normal_and_accepts_ng(payload, route):
+    from app.businesses.smt_auto.work_plan_contracts import DECISIONS
+
+    result = DECISIONS["bin"].validate_python(payload)
+    assert result.bin_route == route
+    assert (result.model_dump(exclude_defaults=True).get("bin_route") or "NORMAL") == route
+
+
+def test_no_work_route_rejects_unknown_value():
+    from app.businesses.smt_auto.work_plan_contracts import DECISIONS
+
+    with pytest.raises(ValidationError):
+        DECISIONS["bin"].validate_python({"result": "NO_WORK", "bin_route": "BYPASS"})
+
+
 @pytest.mark.parametrize("bin_type", [8, 42, "8", "008", "WMS-CUSTOM"])
 def test_work_plan_preserves_wms_configured_bin_type(bin_type):
     from app.businesses.smt_auto.inbound_contracts import Target

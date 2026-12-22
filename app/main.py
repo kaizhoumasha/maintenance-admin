@@ -163,9 +163,11 @@ app = FastAPI(
     dependencies=[Depends(RateLimit(100))],
     # 刷新页面后保留已填的 token
     swagger_ui_parameters={"persistAuthorization": True},
-    docs_url="/docs" if settings.ENVIRONMENT == "local" else None,
+    docs_url="/docs" if settings.ENVIRONMENT == "local" or settings.OPENAPI_ENABLED else None,
     redoc_url=None,
-    openapi_url="/openapi.json" if settings.ENVIRONMENT == "local" else None,
+    openapi_url="/openapi.json"
+    if settings.ENVIRONMENT == "local" or settings.OPENAPI_ENABLED
+    else None,
 )
 app.middleware("http")(trace_id_middleware)
 app.add_middleware(AuditMiddleware)  # 后添加 = 最外层,能看到最终状态码

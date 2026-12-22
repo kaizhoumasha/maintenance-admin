@@ -4,6 +4,37 @@
 
 本文面向业务开发人员及 WMS/ECS 对接人员，先读业务流程，再查对应消息。它整理接口需求，**不登记新 operation、不表示真实业务已接入**。
 
+### 分拣任务查询
+
+管理员可以通过 `asset:workline:read` 权限查询 SMT 手工或自动工作线的分拣任务。接口只读，不创建任务，也不推进设备动作。
+
+```http
+GET /api/v1/work-lines/{workline_id}/sorting-tasks?start=1&end=50
+```
+
+返回分页对象，包含 `items`、`total`、`start`、`end` 和当前任务的 `current_task_id`。每个列表项包含 `task_id`、`business_type`、`status`、`issued_timestamp`、`closed_at_ms`、`plan_revision` 和可选的 `progress`。开放状态按 `QUEUED`、`PREPARING`、`EXECUTING` 优先排序，随后按签发时间、分派序号和任务 ID 倒序排列。
+
+`filter` 是筛选条件组 JSON，最多 2048 字节。每个条件使用 `field`、`op` 和 `value`，多个条件默认按 `and` 组合。例如只查询排队任务：
+
+```text
+filter={"conditions":[{"field":"status","op":"eq","value":"QUEUED"}]}
+```
+
+可筛选字段和操作符如下：
+
+- `task_id`，支持 `eq`、`in`、`ilike`
+- `business_type`，支持 `eq`、`in`、`ilike`
+- `status`，支持 `eq`、`in`
+- `issued_timestamp`、`plan_revision`，支持 `eq`、`ge`、`le`、`between`
+- `closed_at_ms`，支持上述比较以及 `is_null`、`not_null`
+
+管理员还可以读取指定任务的只读快照。`task_id` 选择历史任务，省略时读取当前任务。`sections` 选择返回的快照分区，传入的分区必须属于对应工作线支持的集合，例如 `task`，也可以传入逗号分隔的多个分区。未知工作线或未知任务返回 404，不支持的分区返回 400。
+
+```http
+GET /api/v1/work-lines/{workline_id}/sorting-task?task_id={task_id}&sections=task,positions,racks
+```
+
+
 | 文档 | 用途 | 合同状态 |
 | --- | --- | --- |
 | [SMT 手工线](manual-picking-api.md) | 一个业务承接入库/出库；共用供箱、SCAN2 箱级作业和任务生命周期，直接取料/可选转运架仅出库 | 当前设计采用 sorting.task.* 与 manual_bin.*；共享 sorting_task ST1/ST2 已随 PR #44 合入 develop，SMT 手工宿主仍未实施，BIN_Roller 正式生产接入仍待完成 |

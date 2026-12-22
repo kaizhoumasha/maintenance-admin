@@ -284,7 +284,11 @@ class WorkPlans:
             return round_
         data = result.response_data
         try:
-            data = DECISIONS["inbound" if inbound else "bin"].validate_python(data).model_dump()
+            data = (
+                DECISIONS["inbound" if inbound else "bin"]
+                .validate_python(data)
+                .model_dump(exclude_defaults=True)
+            )
         except (ValidationError, TypeError):
             return round_
         if inbound and data["result"] == "READY":
@@ -355,6 +359,8 @@ class WorkPlans:
                 "round_id": round_.id,
                 "operation_id": round_.operation_id,
             }
+            if data.get("bin_route") == "NG":
+                subject.terminal_basis["bin_route"] = "NG"
             subject.terminal_at_ms = now_ms
         else:
             source = data["source"] if inbound else data
@@ -1097,7 +1103,7 @@ class WorkPlans:
             return round_
         data = result.response_data
         try:
-            data = DECISIONS["rack"].validate_python(data).model_dump()
+            data = DECISIONS["rack"].validate_python(data).model_dump(exclude_defaults=True)
         except (ValidationError, TypeError):
             return round_
         if (

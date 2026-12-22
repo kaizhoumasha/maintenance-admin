@@ -214,6 +214,149 @@ async def test_force_closed_task_consumes_completion_and_clears_task_pending(s5_
         assert task.status == "CANCELLED" and not task.pending
 
 
+async def test_force_close_allows_cancelled_bin_ng_release(s5_roller):
+    from app.businesses._components.sorting_task.ports import ForceCloseRequest
+    from app.businesses.smt_auto.task_flow import TaskFlow
+    from app.businesses.smt_auto.task_service import AutoTaskService
+
+    host = s5_roller
+    work = await host.scan(timestamp=200, bin_code="A000000123-C")
+    async with host.factory.begin() as session:
+        service = AutoTaskService(roller=host.roller)
+        await service.force_close_task(
+            session,
+            ForceCloseRequest(
+                task_id="t",
+                reason="manual",
+                source="test",
+                operator="tester",
+                evidence={},
+            ),
+        )
+        await service.force_close_task(
+            session,
+            ForceCloseRequest(
+                task_id="t",
+                reason="manual-again",
+                source="test",
+                operator="tester",
+                evidence={},
+            ),
+        )
+        flow = TaskFlow(host.requests, roller=host.roller, dispatch=host.dispatch)
+        assert (
+            await flow.start_release(
+                session,
+                work_line_id=1,
+                arrival_id=work.arrival_id,
+                now_ms=220,
+            )
+            == "RELEASING"
+        )
+        work = await session.get(AutoBinWork, work.id)
+        assert work.terminal_basis == {"kind": "TASK_CANCELLED", "bin_route": "NG"}
+        passage = await host.roller.original_record(session, "bin_passage", work.arrival_id)
+        assert passage["bin_route"] == "NG" and passage["closed_at"] is None
+
+
+async def test_cancelled_task_advances_racks_when_line_configuration_is_unavailable(
+    s5_roller, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from app.businesses.smt_auto.service import SmtAutoService
+
+    host = s5_roller
+    calls = []
+
+    class Flow:
+        async def advance(self, session, *, task_id, now_ms):
+            calls.append((task_id, now_ms))
+
+    monkeypatch.setattr("app.businesses.smt_auto.service.SourceFlow", lambda _: Flow())
+    monkeypatch.setattr("app.businesses.smt_auto.service.OutboundRacks", lambda _: Flow())
+
+    service = SmtAutoService.__new__(SmtAutoService)
+    service.dispatch = host.dispatch
+    service.roller = host.roller
+    service.wms = host.requests
+    service.inbound = SimpleNamespace(settings={})
+    service.outbound = SimpleNamespace(settings={})
+
+    async def task_advance(session, *, task_id, now_ms, allow_new):
+        return "CANCELLED"
+
+    service.task_flow = SimpleNamespace(advance=task_advance)
+    service.work_plans = None
+    service.racks = Flow()
+
+    async def unconfigured(session, work_line_id):
+        return False
+
+    service._configured = unconfigured
+
+    from app.businesses.smt_auto.models import AutoTask
+
+    async with host.factory.begin() as session:
+        task = await session.get(AutoTask, "t")
+        task.status = "CANCELLED"
+        task.pending = True
+        await service.advance_original(session, "TASK", "t", now_ms=220)
+
+    assert calls == [("t", 220)]
+
+
+async def test_cancelled_rack_allows_departure_progress_when_line_configuration_is_unavailable(
+    s5_roller,
+):
+    from app.businesses._components.rack_dispatch.contracts import JobOrigin
+    from app.businesses.smt_auto.service import SmtAutoService
+    from app.core.identifiers import uuid7
+    from app.integrations.wms_transport import TransportCaller
+
+    host = s5_roller
+    allow_new_values = []
+
+    class Racks:
+        async def advance(self, session, *, job_id, now_ms, allow_new):
+            allow_new_values.append(allow_new)
+
+    service = SmtAutoService.__new__(SmtAutoService)
+    service.dispatch = host.dispatch
+    service.roller = host.roller
+    service.wms = host.requests
+    service.racks = Racks()
+
+    async def unconfigured(session, work_line_id):
+        return False
+
+    service._configured = unconfigured
+
+    async with host.factory.begin() as session:
+        job_id = await host.dispatch.register(
+            session,
+            JobOrigin(
+                "AUTO_OUTBOUND_TARGET",
+                "FIRST_TARGET:1",
+                1,
+                "RACK-1",
+                "t",
+                "LINE",
+                "RETURN_RACK",
+                "90",
+                TransportCaller("1"),
+                str(uuid7()),
+                {"device_code": "RACK_ARM"},
+            ),
+        )
+        task = await session.get(AutoTask, "t")
+        task.status = "CANCELLED"
+        task.pending = False
+        await service.advance_original(session, "RACK", job_id, now_ms=220)
+
+    assert allow_new_values == [True]
+
+
 async def test_force_closed_task_closes_stale_completion_confirm(s5_roller):
     from app.businesses._components.sorting_task.request.sorting_task_completion_confirm_v1 import (
         CompletionConfirm,

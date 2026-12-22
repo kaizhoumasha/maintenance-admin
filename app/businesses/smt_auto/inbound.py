@@ -1248,14 +1248,16 @@ class Inbound:
             ):
                 return False
             response = await read_decision(self.requests, session, round_)
-            if response is None or response.response_data != (round_.response_snapshot or {}).get(
-                "data"
-            ):
+            if response is None:
                 return False
             data = response.response_data
             try:
-                DECISIONS["inbound"].validate_python(data)
+                normalized = (
+                    DECISIONS["inbound"].validate_python(data).model_dump(exclude_defaults=True)
+                )
             except (ValueError, TypeError):
+                return False
+            if normalized != (round_.response_snapshot or {}).get("data"):
                 return False
             if round_.consumed_at_ms is None:
                 return False
@@ -1289,8 +1291,15 @@ class Inbound:
             ):
                 return False
             previous = round_
-        if rounds and rounds[-1].response_snapshot["data"] == {"result": "NO_WORK"}:
-            return work.terminal_basis == dict(
-                kind="NO_WORK", round_id=rounds[-1].id, operation_id=rounds[-1].operation_id
+        if (
+            rounds
+            and (rounds[-1].response_snapshot or {}).get("data", {}).get("result") == "NO_WORK"
+        ):
+            basis = work.terminal_basis or {}
+            return (
+                basis.get("kind") == "NO_WORK"
+                and basis.get("round_id") == rounds[-1].id
+                and basis.get("operation_id") == rounds[-1].operation_id
+                and basis.get("bin_route", "NORMAL") == "NORMAL"
             )
         return len(endings) == 1

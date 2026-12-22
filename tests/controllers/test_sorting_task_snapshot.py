@@ -58,6 +58,114 @@ async def test_sorting_task_returns_manual_snapshot(client, admin, sorting_lines
     }
 
 
+async def test_sorting_task_returns_selected_manual_history_snapshot(client, admin, sorting_lines):
+    manual, _, _ = sorting_lines
+    factory = app.state.audit_session_factory
+    async with factory.begin() as session:
+        session.add(
+            ManualTask(
+                task_id="MANUAL-finished",
+                business_type="inbound",
+                work_line_id=manual,
+                workline_code="MANUAL",
+                issued_operation_id="MANUAL-finished",
+                issued_timestamp=0,
+                issued_data={},
+                status="COMPLETED",
+                dispatch_sequence=0,
+                closed_at_ms=4,
+            )
+        )
+    response = await client.get(
+        f"/api/v1/work-lines/{manual}/sorting-task?task_id=MANUAL-finished&sections=task",
+        headers=admin,
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["task"]["task_id"] == "MANUAL-finished"
+    assert response.json()["task"]["status"] == "COMPLETED"
+
+
+async def test_sorting_task_list_and_selected_history_snapshot(client, admin, sorting_lines):
+    _, auto, _ = sorting_lines
+    response = await client.get(
+        f"/api/v1/work-lines/{auto}/sorting-tasks?start=1&end=50", headers=admin
+    )
+    assert response.status_code == 200, response.text
+    page = response.json()
+    assert page["current_task_id"] == "AUTO-active"
+    assert [item["task_id"] for item in page["items"]] == [
+        "AUTO-active",
+        "AUTO-queued",
+        "AUTO-finished",
+    ]
+    assert page["items"][2]["closed_at_ms"] == 4
+    assert page["items"][2]["plan_revision"] == 0
+
+    response = await client.get(
+        f"/api/v1/work-lines/{auto}/sorting-task?task_id=AUTO-finished&sections=task",
+        headers=admin,
+    )
+    assert response.status_code == 200, response.text
+    snapshot = response.json()
+    assert snapshot["task"]["task_id"] == "AUTO-finished"
+    assert snapshot["task"]["status"] == "COMPLETED"
+    assert snapshot["task"]["closed_at_ms"] == 4
+
+
+async def test_sorting_task_list_prioritizes_queued_tasks_over_newer_closed_tasks(
+    client, admin, sorting_lines
+):
+    _, auto, _ = sorting_lines
+    factory = app.state.audit_session_factory
+    async with factory.begin() as session:
+        session.add(
+            AutoTask(
+                task_id="AUTO-newer-finished",
+                business_type="inbound",
+                work_line_id=auto,
+                workline_code="AUTO",
+                issued_operation_id="AUTO-newer-finished",
+                issued_timestamp=10,
+                issued_data={},
+                status="COMPLETED",
+                dispatch_sequence=10,
+                closed_at_ms=10,
+            )
+        )
+    response = await client.get(
+        f"/api/v1/work-lines/{auto}/sorting-tasks?start=1&end=50", headers=admin
+    )
+    assert response.status_code == 200, response.text
+    assert [item["task_id"] for item in response.json()["items"][:2]] == [
+        "AUTO-active",
+        "AUTO-queued",
+    ]
+
+
+async def test_sorting_task_list_applies_status_filter(client, admin, sorting_lines):
+    _, auto, _ = sorting_lines
+    response = await client.get(
+        f"/api/v1/work-lines/{auto}/sorting-tasks",
+        params={
+            "start": 1,
+            "end": 50,
+            "filter": '{"conditions":[{"field":"status","op":"eq","value":"QUEUED"}]}',
+        },
+        headers=admin,
+    )
+    assert response.status_code == 200, response.text
+    assert [item["task_id"] for item in response.json()["items"]] == ["AUTO-queued"]
+
+
+async def test_sorting_task_snapshot_returns_404_for_unknown_task_id(client, admin, sorting_lines):
+    _, auto, _ = sorting_lines
+    response = await client.get(
+        f"/api/v1/work-lines/{auto}/sorting-task?task_id=missing&sections=task",
+        headers=admin,
+    )
+    assert response.status_code == 404, response.text
+
+
 async def test_sorting_task_auto_summary_is_scoped_and_supports_partial_refresh(
     client, admin, sorting_lines
 ):
