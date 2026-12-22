@@ -1,20 +1,22 @@
 from typing import Annotated
 
 from fastapi import Depends, Query, Request
-from sqlalchemy import text
+from sqlalchemy import select
 
 from app.businesses import catalog
+from app.businesses._components.sorting_task.models import SortingTaskRecord
 from app.controllers.asset_dependencies import actor
 from app.core import SessionDep, error_responses, require_permission
 from app.core.deps import require_admin
+from app.core.errors import AppError, ErrorCode
 from app.core.routing import new_router
 from app.schemas.base import DatabaseId, Page
 from app.schemas.query import UserListParams, parse_filter
-from app.schemas.sorting_task import SortingTaskListPage
-from app.schemas.sorting_task_snapshot import SortingTaskSnapshotResponse
+from app.schemas.sorting_task_monitoring import SortingTaskMonitoringResponse
 from app.schemas.workline import WorkLineCreate, WorkLineRead, WorkLineUpdate
 from app.services import workline_service as service
-from app.services.sorting_task_snapshot import list_sorting_tasks, read_sorting_task_snapshot
+from app.services.queries import sorting_task as sorting_task_query
+from app.services.queries.common import readonly_session
 
 router = new_router(
     prefix="/work-lines", tags=["work-lines"], dependencies=[Depends(require_admin)]
@@ -56,38 +58,36 @@ async def get_workline(workline_id: DatabaseId, session: SessionDep):
 
 
 @router.get(
-    "/{workline_id}/sorting-task",
-    response_model=SortingTaskSnapshotResponse,
-    responses=error_responses(400, 404),
+    "/{workline_id}/sorting-task/monitoring",
+    response_model=SortingTaskMonitoringResponse,
+    responses=error_responses(404, 503),
     dependencies=[Depends(require_permission("asset:workline:read"))],
 )
-async def get_sorting_task_snapshot(
+async def get_sorting_task_monitoring(
     request: Request,
     workline_id: DatabaseId,
-    sections: Annotated[str | None, Query()] = None,
     task_id: Annotated[str | None, Query(min_length=1, max_length=100)] = None,
 ):
-    """管理员只读查看 SMT 手工或自动作业运行快照。"""
-    async with request.app.state.integration_history_session_factory() as session, session.begin():
-        if session.get_bind().dialect.name == "postgresql":
-            await session.execute(
-                text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+    async with readonly_session(request) as session:
+        if task_id is None:
+            task_id = await session.scalar(
+                select(SortingTaskRecord.task_id)
+                .where(
+                    SortingTaskRecord.work_line_id == workline_id,
+                    SortingTaskRecord.status.in_(("PREPARING", "EXECUTING")),
+                )
+                .order_by(
+                    SortingTaskRecord.issued_timestamp.desc(),
+                    SortingTaskRecord.dispatch_sequence.desc(),
+                    SortingTaskRecord.task_id.desc(),
+                )
+                .limit(1)
             )
-        return await read_sorting_task_snapshot(session, workline_id, sections, task_id=task_id)
-
-
-@router.get(
-    "/{workline_id}/sorting-tasks",
-    response_model=SortingTaskListPage,
-    responses=error_responses(400, 404),
-    dependencies=[Depends(require_permission("asset:workline:read"))],
-)
-async def list_workline_sorting_tasks(
-    workline_id: DatabaseId,
-    params: Annotated[UserListParams, Query()],
-    session: SessionDep,
-):
-    return await list_sorting_tasks(session, workline_id, params)
+            if task_id is None:
+                raise AppError(ErrorCode.NOT_FOUND, "SORTING 任务不存在")
+        return await sorting_task_query.read_monitoring(
+            session, task_id, workline_id=workline_id
+        )
 
 
 @router.put(

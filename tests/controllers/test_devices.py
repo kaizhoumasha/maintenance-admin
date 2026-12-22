@@ -4,16 +4,16 @@ from scripts.seed_admin import INITIAL_PERMISSIONS
 from tests.helpers import bearer, make_user_with_perms
 
 
-@pytest.mark.parametrize("path", ["/devices", "/work-lines"])
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/devices",
+        "/work-lines",
+        "/work-lines/1/sorting-task/monitoring",
+    ],
+)
 async def test_asset_management_requires_login(client, path):
     assert (await client.get("/api/v1" + path)).status_code == 401
-
-
-# Value: protects=authenticated snapshot access; fails_when=route is exposed without login;
-# why_new=new route has its own path; seam=none; no_claim=authorized snapshot behavior
-async def test_sorting_snapshot_requires_login(client):
-    response = await client.get("/api/v1/work-lines/1/sorting-task")
-    assert response.status_code == 401
 
 
 async def test_admin_can_manage_empty_workline(client, admin, workline_business_catalog):
@@ -56,7 +56,7 @@ async def test_asset_grants_do_not_make_an_administrator(client, admin):
         ("GET", "/work-lines", None),
         ("POST", "/work-lines", {}),
         ("GET", "/work-lines/1", None),
-        ("GET", "/work-lines/1/sorting-task", None),
+        ("GET", "/work-lines/1/sorting-task/monitoring", None),
         ("PUT", "/work-lines/1", {}),
         ("DELETE", "/work-lines/1?version=1", None),
     ]:
@@ -132,8 +132,7 @@ async def test_every_asset_operation_requires_its_permission_even_for_admin(clie
         ("POST", "/devices/1/refresh", "asset:device:refresh"),
         ("GET", "/work-lines", "asset:workline:read"),
         ("GET", "/work-lines/1", "asset:workline:read"),
-        ("GET", "/work-lines/1/sorting-task", "asset:workline:read"),
-        ("GET", "/work-lines/1/sorting-tasks", "asset:workline:read"),
+        ("GET", "/work-lines/1/sorting-task/monitoring", "asset:workline:read"),
         ("POST", "/work-lines", "asset:workline:create"),
         ("PUT", "/work-lines/1", "asset:workline:update"),
         ("DELETE", "/work-lines/1?version=1", "asset:workline:delete"),

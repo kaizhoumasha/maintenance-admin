@@ -270,6 +270,9 @@ async def history(session: AsyncSession, scope_id: str, params):
                 "evidence_refs": [],
             }
         )
+    for event in events:
+        event["sort_at"] = event["occurred_at"]
+        event["visibility_at"] = event["recorded_at"]
     return await paginate_items(
         events,
         query_kind="bin-roller.history",

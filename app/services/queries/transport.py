@@ -304,6 +304,9 @@ async def history(session: AsyncSession, transport_task_id: str, params):
                 "evidence_refs": [],
             }
         )
+    for item in items:
+        item["sort_at"] = item["occurred_at"]
+        item["visibility_at"] = item["recorded_at"]
     return await paginate_items(
         items,
         query_kind="transport.history",
