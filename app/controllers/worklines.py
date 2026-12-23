@@ -1,7 +1,7 @@
 from typing import Annotated
 
 from fastapi import Depends, Query, Request
-from sqlalchemy import select
+from sqlalchemy import case, select
 
 from app.businesses import catalog
 from app.businesses._components.sorting_task.models import SortingTaskRecord
@@ -74,9 +74,15 @@ async def get_sorting_task_monitoring(
                 select(SortingTaskRecord.task_id)
                 .where(
                     SortingTaskRecord.work_line_id == workline_id,
-                    SortingTaskRecord.status.in_(("PREPARING", "EXECUTING")),
+                    SortingTaskRecord.status.in_(
+                        ("QUEUED", "PREPARING", "EXECUTING")
+                    ),
                 )
                 .order_by(
+                    case(
+                        (SortingTaskRecord.status.in_(("PREPARING", "EXECUTING")), 0),
+                        else_=1,
+                    ),
                     SortingTaskRecord.issued_timestamp.desc(),
                     SortingTaskRecord.dispatch_sequence.desc(),
                     SortingTaskRecord.task_id.desc(),

@@ -13,8 +13,9 @@ async def sorting_lines(client, monkeypatch):
     async with factory.begin() as session:
         manual = WorkLine(line_code="MANUAL", line_name="手工作业", business_code="smt_manual")
         auto = WorkLine(line_code="AUTO", line_name="自动作业", business_code="smt_auto")
+        queued = WorkLine(line_code="QUEUED", line_name="排队作业", business_code="smt_manual")
         other = WorkLine(line_code="OTHER", line_name="其他", business_code="coarse_sorting")
-        session.add_all((manual, auto, other))
+        session.add_all((manual, auto, queued, other))
         await session.flush()
         for model, line, status, suffix, timestamp in (
             (ManualTask, manual, "EXECUTING", "active", 5),
@@ -22,6 +23,7 @@ async def sorting_lines(client, monkeypatch):
             (AutoTask, auto, "EXECUTING", "active", 2),
             (AutoTask, auto, "COMPLETED", "finished", 0),
             (ManualTask, auto, "QUEUED", "other-owner", 3),
+            (ManualTask, queued, "QUEUED", "only-queued", 1),
         ):
             task_id = f"{line.line_code}-{suffix}"
             session.add(
@@ -38,11 +40,11 @@ async def sorting_lines(client, monkeypatch):
                     closed_at_ms=4 if status == "COMPLETED" else None,
                 )
             )
-    return manual.id, auto.id, other.id
+    return manual.id, auto.id, queued.id, other.id
 
 
 async def test_sorting_task_monitoring_returns_statistics_only(client, admin, sorting_lines):
-    manual, auto, _ = sorting_lines
+    manual, auto, _, _ = sorting_lines
 
     response = await client.get(
         f"/api/v1/work-lines/{manual}/sorting-task/monitoring", headers=admin
@@ -63,6 +65,10 @@ async def test_sorting_task_monitoring_returns_statistics_only(client, admin, so
         "device",
         "wms",
     ]
+    assert {
+        stats["completeness"]["state"]
+        for stats in manual_payload["domain_stats"].values()
+    } == {"NOT_RECORDED"}
     assert "items" not in manual_payload
     assert "facts" not in manual_payload
 
@@ -76,7 +82,7 @@ async def test_sorting_task_monitoring_returns_statistics_only(client, admin, so
 
 
 async def test_sorting_task_monitoring_rejects_cross_workline_task(client, admin, sorting_lines):
-    manual, _, _ = sorting_lines
+    manual, _, _, _ = sorting_lines
     response = await client.get(
         f"/api/v1/work-lines/{manual}/sorting-task/monitoring?task_id=AUTO-active",
         headers=admin,
@@ -87,3 +93,14 @@ async def test_sorting_task_monitoring_rejects_cross_workline_task(client, admin
         "/api/v1/sorting-tasks/missing/monitoring", headers=admin
     )
     assert response.status_code == 404, response.text
+
+
+async def test_workline_monitoring_selects_queued_task(client, admin, sorting_lines):
+    _, _, queued, _ = sorting_lines
+
+    response = await client.get(
+        f"/api/v1/work-lines/{queued}/sorting-task/monitoring", headers=admin
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["task"]["task_id"] == "QUEUED-only-queued"

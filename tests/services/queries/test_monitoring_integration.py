@@ -506,32 +506,34 @@ async def test_four_query_capabilities_read_real_facts_without_cross_domain_infe
         ids["scope"],
         _params(owner_domain="smt_auto", workline_id="12", limit=100),
     )
-    assert {
-        item["event_type"]
-        for item in bin_history["items"]
-    } >= {
+    history_event_types = {item["event_type"] for item in bin_history["items"]}
+    assert history_event_types >= {
         "PASSAGE_SCAN2_RECORDED",
-        "PASSAGE_DIRECTION_COMMAND_RECORDED",
-        "PASSAGE_RESULT_CONSUMED",
         "PASSAGE_CLOSED",
         "FACE_WORK_REGISTERED",
-        "FACE_RACK_PREPARATION_LINKED",
-        "FACE_FEED_REQUEST_RECORDED",
-        "FACE_RETURN_REQUEST_RECORDED",
-        "FACE_PHASE_OBSERVED",
-        "FACE_WINDOW_OBSERVED",
-        "FACE_OUTCOME_CONSUMED",
-        "FACE_REVIEW_RECORDED",
         "RETURN_SCAN3_RECORDED",
         "RETURN_SCAN4_FIFO_ANCHORED",
-        "RETURN_STATE_OBSERVED",
-        "RETURN_OUTCOME_CONSUMED",
         "BIN_RETURN_CLOSED",
-        "WORKLINE_STATE_OBSERVED",
-        "WORKLINE_DRAIN_REQUEST_RECORDED",
-        "WORKLINE_DRAIN_PHASE_OBSERVED",
-        "WORKLINE_DRAIN_CURSOR_OBSERVED",
     }
+    assert history_event_types.isdisjoint(
+        {
+            "PASSAGE_DIRECTION_COMMAND_RECORDED",
+            "PASSAGE_RESULT_CONSUMED",
+            "FACE_RACK_PREPARATION_LINKED",
+            "FACE_FEED_REQUEST_RECORDED",
+            "FACE_RETURN_REQUEST_RECORDED",
+            "FACE_PHASE_OBSERVED",
+            "FACE_WINDOW_OBSERVED",
+            "FACE_OUTCOME_CONSUMED",
+            "FACE_REVIEW_RECORDED",
+            "RETURN_STATE_OBSERVED",
+            "RETURN_OUTCOME_CONSUMED",
+            "WORKLINE_STATE_OBSERVED",
+            "WORKLINE_DRAIN_REQUEST_RECORDED",
+            "WORKLINE_DRAIN_PHASE_OBSERVED",
+            "WORKLINE_DRAIN_CURSOR_OBSERVED",
+        }
+    )
 
     device_page = await device_interaction.list_interactions(
         db, _params(owner_domain="smt_auto", device_code="BIN-ARM-1")

@@ -301,13 +301,14 @@ async def history(session: AsyncSession, scope_id: str, params):
         )
 
     def append_row_event(row, event_type: str, suffix: str, *, occurred_at=None):
-        occurred = occurred_at or row.get("updated_at") or row.get("created_at")
+        if occurred_at is None:
+            return
         append_event(
             stable_id=f"{row['stable_id']}:{suffix}",
             event_type=event_type,
-            occurred_at=occurred,
-            recorded_at=occurred,
-            time_basis="ROW_UPDATED_AT" if row.get("updated_at") else "ROW_CREATED_AT",
+            occurred_at=occurred_at,
+            recorded_at=occurred_at,
+            time_basis="EXPLICIT_SOURCE_TIME",
             fact_type=row["fact_type"],
             source_kind=row["fact_type"],
             source_id=row["fact_id"],
@@ -401,74 +402,6 @@ async def history(session: AsyncSession, scope_id: str, params):
                 append_row_event(row, "RETURN_OUTCOME_CONSUMED", "outcome")
             if row.get("closed_at") is not None and row.get("close_reason") is not None:
                 append_row_event(row, "BIN_RETURN_CLOSED", "closed", occurred_at=row["closed_at"])
-
-    state = await session.scalar(
-        select(WorklineState).where(
-            WorklineState.owner_domain == params.owner_domain,
-            WorklineState.work_line_id == _workline_id(params),
-            WorklineState.line_run_id == scope_id,
-        )
-    )
-    if state is not None:
-        state_row = _state(state)
-        append_event(
-            stable_id=f"{state_row['stable_id']}:observed",
-            event_type="WORKLINE_STATE_OBSERVED",
-            occurred_at=state_row["updated_at"],
-            recorded_at=state_row["updated_at"],
-            time_basis="ROW_UPDATED_AT",
-            fact_type="WORKLINE_STATE",
-            source_kind="WORKLINE_STATE",
-            source_id=state_row["fact_id"],
-            revision=state_row["revision"],
-        )
-        if state.drain_operation_id and state.drain_message_id:
-            append_event(
-                stable_id=f"{state_row['stable_id']}:request",
-                event_type="WORKLINE_DRAIN_REQUEST_RECORDED",
-                occurred_at=state.updated_at,
-                recorded_at=state.updated_at,
-                time_basis="ROW_UPDATED_AT",
-                fact_type="WORKLINE_STATE",
-                source_kind="WORKLINE_STATE",
-                source_id=state_row["fact_id"],
-                revision=state.revision,
-            )
-        append_event(
-            stable_id=f"{state_row['stable_id']}:phase",
-            event_type="WORKLINE_DRAIN_PHASE_OBSERVED",
-            occurred_at=state.updated_at,
-            recorded_at=state.updated_at,
-            time_basis="ROW_UPDATED_AT",
-            fact_type="WORKLINE_STATE",
-            source_kind="WORKLINE_STATE",
-            source_id=state_row["fact_id"],
-            revision=state.revision,
-        )
-        if state.candidate_cursor is not None:
-            append_event(
-                stable_id=f"{state_row['stable_id']}:cursor",
-                event_type="WORKLINE_DRAIN_CURSOR_OBSERVED",
-                occurred_at=state.updated_at,
-                recorded_at=state.updated_at,
-                time_basis="ROW_UPDATED_AT",
-                fact_type="WORKLINE_STATE",
-                source_kind="WORKLINE_STATE",
-                source_id=state_row["fact_id"],
-                revision=state.revision,
-            )
-        if state.drain_review_reason:
-            append_event(
-                stable_id=f"{state_row['stable_id']}:review",
-                event_type="WORKLINE_REVIEW_RECORDED",
-                occurred_at=state.updated_at,
-                recorded_at=state.updated_at,
-                time_basis="ROW_UPDATED_AT",
-                fact_type="WORKLINE_STATE",
-                source_kind="WORKLINE_STATE",
-                source_id=state_row["fact_id"],
-                revision=state.revision,
-            )
 
     for event in events:
         event["sort_at"] = event["occurred_at"]

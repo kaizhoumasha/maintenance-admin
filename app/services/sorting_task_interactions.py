@@ -178,14 +178,16 @@ async def _chain(session, model, root):
                 select(EcsCommand).where(EcsCommand.command_code == root.command_code)
             )
             if command and command.source_event_receipt_id is not None:
-                event = await session.scalar(
-                    select(EcsHttpExchange).where(
-                        EcsHttpExchange.receipt_id == command.source_event_receipt_id,
-                        EcsHttpExchange.interaction_kind == "EVENT",
+                rows.extend(
+                    await session.scalars(
+                        select(EcsHttpExchange)
+                        .where(
+                            EcsHttpExchange.receipt_id == command.source_event_receipt_id,
+                            EcsHttpExchange.interaction_kind == "EVENT",
+                        )
+                        .order_by(EcsHttpExchange.started_at, EcsHttpExchange.id)
                     )
                 )
-                if event:
-                    rows.append(event)
         return _dedupe(rows)
     key = model.transport_task_id if model is TransportHttpExchange else model.operation_id
     if key is None:

@@ -468,6 +468,9 @@ async def read_monitoring(
         "device": await _device_facts(session, task, evidence),
         "wms": await _wms_facts(session, task, evidence),
     }
+    for fact in facts.values():
+        if fact.related_count == 0:
+            fact.completeness.add("NO_RELATED_FACTS", "NOT_RECORDED")
     query_links = _query_links(task, evidence, facts)
     response = SortingTaskMonitoringResponse(
         task=SortingTaskMonitoringTask(

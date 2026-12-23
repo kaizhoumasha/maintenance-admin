@@ -417,7 +417,7 @@ GET /api/v1/bin-roller/work-lines/{workline_id}/current
 
 #### BinRoller 历史条目
 
-历史接口返回“可证明的证据观察”，不是从当前行重建的完整状态机。每项至少包含 `evidence_id`、`event_type`、`occurred_at`、`recorded_at`、`time_basis`、`source.kind`、`source.id`、可用时的 `source.revision`、`fact_type` 和 `evidence_refs`。`time_basis` 取 `SOURCE_EVENT_TIME`、`SOURCE_RECEIVED_AT`、`ROW_CREATED_AT` 或 `ROW_UPDATED_AT`，前两者才表示源事件时间；使用行时间时必须明确它只是观察/登记时间。
+历史接口返回“可证明的证据观察”，不是从当前行重建的完整状态机。每项至少包含 `evidence_id`、`event_type`、`occurred_at`、`recorded_at`、`time_basis`、`source.kind`、`source.id`、可用时的 `source.revision`、`fact_type` 和 `evidence_refs`。`time_basis` 取 `SOURCE_EVENT_TIME`、`SOURCE_RECEIVED_AT`、`ROW_CREATED_AT` 或 `EXPLICIT_SOURCE_TIME`，缺少这些时间证据的当前行只在详情中返回。
 
 允许的 `event_type` 与生成规则如下：
 
@@ -425,30 +425,20 @@ GET /api/v1/bin-roller/work-lines/{workline_id}/current
 |---|---|---|---|
 | `SCOPE_REGISTERED` | BinPassage、FaceWork 或 BinReturn 当前行 | 行存在 | `created_at` / `ROW_CREATED_AT` |
 | `PASSAGE_SCAN1_RECORDED`、`PASSAGE_SCAN2_RECORDED` | BinPassage 关联的 ECS callback/event 记录 | 对应 event id 与 visit key 成对存在，且源事件可读 | 源 event timestamp / `SOURCE_EVENT_TIME`；`recorded_at` 为源 receipt 接收时间 |
-| `PASSAGE_DIRECTION_COMMAND_RECORDED` | BinPassage 当前行 | `scan1_command_code` 或 `release_command_code` 存在 | `updated_at` / `ROW_UPDATED_AT`；不得冒充命令发送时间 |
-| `PASSAGE_RESULT_CONSUMED` | BinPassage 当前行 | 对应 command 和 consumed result marker 同时存在 | `updated_at` / `ROW_UPDATED_AT`；不得冒充 Result 发生时间 |
-| `PASSAGE_CLOSED` | BinPassage 当前行 | `closed_at` 和 `close_reason` 同时存在 | `closed_at` / `ROW_UPDATED_AT`，表示应用记录闭合的时间，不是物理完成时间 |
+| `PASSAGE_DIRECTION_COMMAND_RECORDED`、`PASSAGE_RESULT_CONSUMED` | BinPassage 当前行 | 当前引用成套存在 | 不生成历史项；当前事实仅在详情中返回 |
+| `PASSAGE_CLOSED` | BinPassage 当前行 | `closed_at` 和 `close_reason` 同时存在 | `closed_at` / `EXPLICIT_SOURCE_TIME`，表示应用记录闭合的时间，不是物理完成时间 |
 | `FACE_WORK_REGISTERED` | FaceWork 当前行 | 行存在 | `created_at` / `ROW_CREATED_AT` |
-| `FACE_RACK_PREPARATION_LINKED` | FaceWork 当前行和显式 RackDispatch 引用 | `rack_job_id` 与 `preparation_action_id` 均存在 | `updated_at` / `ROW_UPDATED_AT` |
-| `FACE_FEED_REQUEST_RECORDED`、`FACE_RETURN_REQUEST_RECORDED` | FaceWork 当前行 | 对应 operation id 与 message id 成对存在 | `updated_at` / `ROW_UPDATED_AT` |
-| `FACE_PHASE_OBSERVED` | FaceWork 当前行 | `phase` 可读 | `updated_at` / `ROW_UPDATED_AT`；这是当前观察，不是阶段转换 |
-| `FACE_WINDOW_OBSERVED` | FaceWork 当前行 | `window_id` 与 `window_kind` 成对存在 | `updated_at` / `ROW_UPDATED_AT`；不能还原已清除的窗口 |
-| `FACE_TRANSPORT_LINKED` | FaceWork 当前行 | current client request 和 Transport task 同时存在 | `updated_at` / `ROW_UPDATED_AT`；仅证明当前引用存在 |
-| `FACE_OUTCOME_CONSUMED` | FaceWork 当前行 | `consumed_outcome_revision` 存在 | `updated_at` / `ROW_UPDATED_AT`；不包含未保存的 outcome 内容 |
-| `FACE_REVIEW_RECORDED` | FaceWork 当前行 | `review_reason` 非空 | `updated_at` / `ROW_UPDATED_AT` |
-| `FACE_WORK_CLOSED` | FaceWork 当前行 | `closed_at` 和 `close_reason` 同时存在 | `closed_at` / `ROW_UPDATED_AT`，表示应用记录闭合的时间，不是供料或回流完成时间 |
+| `FACE_RACK_PREPARATION_LINKED`、`FACE_FEED_REQUEST_RECORDED`、`FACE_RETURN_REQUEST_RECORDED` | FaceWork 当前行 | 显式引用成套存在 | 不生成历史项；当前事实仅在详情中返回 |
+| `FACE_PHASE_OBSERVED`、`FACE_WINDOW_OBSERVED`、`FACE_TRANSPORT_LINKED` | FaceWork 当前行 | 当前字段可读且显式引用存在 | 不生成历史项；`updated_at` 不能伪造观察时间 |
+| `FACE_OUTCOME_CONSUMED`、`FACE_REVIEW_RECORDED` | FaceWork 当前行 | 对应当前字段存在 | 不生成历史项；当前事实仅在详情中返回 |
+| `FACE_WORK_CLOSED` | FaceWork 当前行 | `closed_at` 和 `close_reason` 同时存在 | `closed_at` / `EXPLICIT_SOURCE_TIME`，表示应用记录闭合的时间 |
 | `RETURN_SCAN3_RECORDED`、`RETURN_SCAN4_RECORDED` | BinReturn 关联的 ECS callback/event 记录 | 对应 event id 与 visit key 成对存在，且源事件可读 | 源 event timestamp / `SOURCE_EVENT_TIME`；`recorded_at` 为 receipt 接收时间 |
 | `RETURN_SCAN4_FIFO_ANCHORED` | BinReturn 当前行 | `first_scan4_event_id`、`first_scan4_received_at`、`fifo_visit_key` 均存在 | `first_scan4_received_at` / `SOURCE_RECEIVED_AT` |
-| `RETURN_STATE_OBSERVED` | BinReturn 当前行 | `return_state` 可读 | `updated_at` / `ROW_UPDATED_AT`；不是状态转换记录 |
-| `RETURN_FACE_SELECTED` | BinReturn 当前行 | selected FaceWork 和 step 成对存在且复合关联有效 | `updated_at` / `ROW_UPDATED_AT` |
-| `RETURN_TRANSPORT_LINKED` | BinReturn 当前行 | Transport task、client request 和 caller 均存在 | `updated_at` / `ROW_UPDATED_AT` |
-| `RETURN_OUTCOME_CONSUMED` | BinReturn 当前行 | `consumed_outcome_revision` 存在 | `updated_at` / `ROW_UPDATED_AT` |
-| `BIN_RETURN_CLOSED` | BinReturn 当前行 | `closed_at` 和 `close_reason` 同时存在 | `closed_at` / `ROW_UPDATED_AT`，表示应用记录闭合的时间，不是料箱物理到位时间 |
-| `WORKLINE_STATE_OBSERVED` | WorklineState 当前行 | 行存在 | `updated_at` / `ROW_UPDATED_AT` |
-| `WORKLINE_DRAIN_REQUEST_RECORDED` | WorklineState 当前行 | drain operation 和 message 同时存在 | `updated_at` / `ROW_UPDATED_AT`；不是 WMS 响应时间 |
-| `WORKLINE_DRAIN_PHASE_OBSERVED` | WorklineState 当前行 | `drain_phase` 可读 | `updated_at` / `ROW_UPDATED_AT`；不是阶段转换记录 |
-| `WORKLINE_DRAIN_CURSOR_OBSERVED` | WorklineState 当前行 | `candidate_cursor` 非空 | `updated_at` / `ROW_UPDATED_AT` |
-| `WORKLINE_REVIEW_RECORDED` | WorklineState 当前行 | `drain_review_reason` 非空 | `updated_at` / `ROW_UPDATED_AT` |
+| `RETURN_STATE_OBSERVED`、`RETURN_FACE_SELECTED`、`RETURN_TRANSPORT_LINKED` | BinReturn 当前行 | 当前字段可读且显式引用存在 | 不生成历史项；`updated_at` 不能伪造观察时间 |
+| `RETURN_OUTCOME_CONSUMED` | BinReturn 当前行 | `consumed_outcome_revision` 存在 | 不生成历史项；当前事实仅在详情中返回 |
+| `BIN_RETURN_CLOSED` | BinReturn 当前行 | `closed_at` 和 `close_reason` 同时存在 | `closed_at` / `EXPLICIT_SOURCE_TIME`，表示应用记录闭合的时间 |
+| `WORKLINE_STATE_OBSERVED`、`WORKLINE_DRAIN_REQUEST_RECORDED`、`WORKLINE_DRAIN_PHASE_OBSERVED` | WorklineState 当前行 | 当前行或显式引用存在 | 不生成历史项；WorklineState 仅在当前详情中返回 |
+| `WORKLINE_DRAIN_CURSOR_OBSERVED`、`WORKLINE_REVIEW_RECORDED` | WorklineState 当前行 | 当前字段存在 | 不生成历史项；`updated_at` 不能伪造观察时间 |
 
 查询不得为每个 `revision` 生成一条历史，也不得生成没有对应源记录的 `PHASE_CHANGED`、`STATE_CHANGED`、`TRANSPORT_COMPLETED`、`BIN_PLACED`、`SCOPE_CLOSED` 或字段级 diff。当前行被清空的 operation、window、step、Transport、selection 或 outcome 引用只能返回“当前不可用/未记录”的限制，不能恢复其过去值。若请求要求完整状态迁移而现有表没有行版本或独立事件记录，响应 `completeness.state=PARTIAL` 或 `NOT_RECORDED`，并列出限制码；这不是数据库查询失败。
 

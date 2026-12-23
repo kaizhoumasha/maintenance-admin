@@ -52,6 +52,14 @@ async def test_sorting_task_interaction_list_filters_and_detail_chain(client, ad
         event_type="SCAN_COMPLETED",
         handling_outcome="ACCEPTED",
     )
+    sibling_event = _exchange(
+        "EVENT",
+        event.started_at + timedelta(milliseconds=500),
+        {"data": {"event_id": "SIBLING"}},
+        receipt_id=700,
+        event_type="SCAN_RECORDED",
+        handling_outcome="ACCEPTED",
+    )
     command_exchange = _exchange(
         "COMMAND",
         event.started_at + timedelta(seconds=1),
@@ -78,7 +86,7 @@ async def test_sorting_task_interaction_list_filters_and_detail_chain(client, ad
         )
         await session.commit()
     async with app.state.audit_session_factory.begin() as session:
-        session.add_all((event, command_exchange, result))
+        session.add_all((event, sibling_event, command_exchange, result))
         session.add(
             EcsCommand(
                 id=command_exchange.id,
@@ -124,6 +132,12 @@ async def test_sorting_task_interaction_list_filters_and_detail_chain(client, ad
         "ecs_result",
     }
     assert all("payload" not in step for step in steps)
+
+    command_detail = await client.get(
+        f"/api/v1/sorting-tasks/interactions/{command_exchange.id}", headers=admin
+    )
+    assert command_detail.status_code == 200, command_detail.text
+    assert sum(step["step_type"] == "event" for step in command_detail.json()["steps"]) == 2
 
     event_step = next(step for step in steps if step["step_type"] == "event")
     payload = await client.get(
