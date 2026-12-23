@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import select
@@ -9,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.businesses._components.rack_dispatch.models import RackAction
 from app.models import (
+    CallbackReceipt,
     ReliableDeliveryAttempt,
     ReliableMessage,
     TransportHttpExchange,
@@ -216,26 +218,78 @@ async def get_transport(session: AsyncSession, transport_task_id: str) -> dict[s
     }
 
 
+def _from_epoch_ms(value: Any) -> datetime | None:
+    if not isinstance(value, int):
+        return None
+    return datetime.fromtimestamp(value / 1000, UTC)
+
+
 async def history(session: AsyncSession, transport_task_id: str, params):
     task = await session.scalar(
         select(TransportTask).where(TransportTask.transport_task_id == transport_task_id)
     )
     if task is None:
         return None
-    items: list[dict[str, Any]] = [
-        {
-            "stable_id": f"task:{task.transport_task_id}",
-            "evidence_id": f"task:{task.transport_task_id}",
-            "event_type": "TASK_REGISTERED",
-            "occurred_at": as_utc(task.created_at),
-            "recorded_at": as_utc(task.created_at),
-            "time_basis": "TASK_CREATED_AT",
-            "source": {"kind": "TRANSPORT_TASK", "id": task.transport_task_id},
-            "transport_task_id": task.transport_task_id,
-            "state": {"outcome": task.outcome_status},
-            "evidence_refs": [],
-        }
-    ]
+
+    items: list[dict[str, Any]] = []
+
+    def append_event(
+        *,
+        stable_id: str,
+        event_type: str,
+        occurred_at,
+        recorded_at,
+        time_basis: str,
+        source_kind: str,
+        source_id: str,
+        state: dict[str, Any],
+        revision: int | None = None,
+    ):
+        source = {"kind": source_kind, "id": source_id}
+        if revision is not None:
+            source["revision"] = revision
+        items.append(
+            {
+                "stable_id": stable_id,
+                "evidence_id": stable_id,
+                "event_type": event_type,
+                "occurred_at": as_utc(occurred_at),
+                "recorded_at": as_utc(recorded_at),
+                "time_basis": time_basis,
+                "source": source,
+                "transport_task_id": task.transport_task_id,
+                "state": state,
+                "evidence_refs": [],
+            }
+        )
+
+    append_event(
+        stable_id=f"task:{task.transport_task_id}",
+        event_type="TASK_REGISTERED",
+        occurred_at=task.created_at,
+        recorded_at=task.created_at,
+        time_basis="TASK_CREATED_AT",
+        source_kind="TRANSPORT_TASK",
+        source_id=task.transport_task_id,
+        state={"outcome": task.outcome_status},
+    )
+
+    acceptance = task.submission_acceptance
+    if isinstance(acceptance, dict):
+        accepted_at = _from_epoch_ms(acceptance.get("accepted_at"))
+        if accepted_at is not None:
+            recorded_at = _from_epoch_ms(acceptance.get("saved_at")) or accepted_at
+            append_event(
+                stable_id=f"acceptance:{task.transport_task_id}",
+                event_type="SUBMISSION_ACCEPTANCE_RECORDED",
+                occurred_at=accepted_at,
+                recorded_at=recorded_at,
+                time_basis="SUBMISSION_ACCEPTED_AT",
+                source_kind="TRANSPORT_TASK",
+                source_id=task.transport_task_id,
+                state={"response_code": acceptance.get("response_code")},
+            )
+
     attempts = list(
         await session.scalars(
             select(ReliableDeliveryAttempt).where(
@@ -245,35 +299,28 @@ async def history(session: AsyncSession, transport_task_id: str, params):
     )
     for attempt in attempts:
         if attempt.started_at:
-            items.append(
-                {
-                    "stable_id": f"attempt:{attempt.id}:started",
-                    "evidence_id": f"attempt:{attempt.id}:started",
-                    "event_type": "DELIVERY_ATTEMPT_STARTED",
-                    "occurred_at": as_utc(attempt.started_at),
-                    "recorded_at": as_utc(attempt.started_at),
-                    "time_basis": "ATTEMPT_STARTED_AT",
-                    "source": {"kind": "RELIABLE_DELIVERY_ATTEMPT", "id": str(attempt.id)},
-                    "transport_task_id": task.transport_task_id,
-                    "state": {"attempt_state": attempt.attempt_state},
-                    "evidence_refs": [],
-                }
+            append_event(
+                stable_id=f"attempt:{attempt.id}:started",
+                event_type="DELIVERY_ATTEMPT_STARTED",
+                occurred_at=attempt.started_at,
+                recorded_at=attempt.started_at,
+                time_basis="ATTEMPT_STARTED_AT",
+                source_kind="RELIABLE_DELIVERY_ATTEMPT",
+                source_id=str(attempt.id),
+                state={"attempt_state": attempt.attempt_state},
             )
         if attempt.finished_at:
-            items.append(
-                {
-                    "stable_id": f"attempt:{attempt.id}:finished",
-                    "evidence_id": f"attempt:{attempt.id}:finished",
-                    "event_type": "DELIVERY_ATTEMPT_FINISHED",
-                    "occurred_at": as_utc(attempt.finished_at),
-                    "recorded_at": as_utc(attempt.finished_at),
-                    "time_basis": "ATTEMPT_FINISHED_AT",
-                    "source": {"kind": "RELIABLE_DELIVERY_ATTEMPT", "id": str(attempt.id)},
-                    "transport_task_id": task.transport_task_id,
-                    "state": {"attempt_state": attempt.attempt_state},
-                    "evidence_refs": [],
-                }
+            append_event(
+                stable_id=f"attempt:{attempt.id}:finished",
+                event_type="DELIVERY_ATTEMPT_FINISHED",
+                occurred_at=attempt.finished_at,
+                recorded_at=attempt.finished_at,
+                time_basis="ATTEMPT_FINISHED_AT",
+                source_kind="RELIABLE_DELIVERY_ATTEMPT",
+                source_id=str(attempt.id),
+                state={"attempt_state": attempt.attempt_state},
             )
+
     exchanges = list(
         await session.scalars(
             select(TransportHttpExchange).where(
@@ -283,27 +330,94 @@ async def history(session: AsyncSession, transport_task_id: str, params):
     )
     for exchange in exchanges:
         occurred = exchange.response_observed_at or exchange.finished_at or exchange.started_at
-        items.append(
-            {
-                "stable_id": f"exchange:{exchange.id}",
-                "evidence_id": f"exchange:{exchange.id}",
-                "event_type": "HTTP_RESPONSE_OBSERVED"
-                if exchange.response_observed_at
-                else "SUBMISSION_RECONCILED",
-                "occurred_at": as_utc(occurred),
-                "recorded_at": as_utc(exchange.finished_at or exchange.started_at),
-                "time_basis": "HTTP_RESPONSE_OBSERVED_AT"
-                if exchange.response_observed_at
-                else "HTTP_STARTED_AT",
-                "source": {"kind": "TRANSPORT_HTTP_EXCHANGE", "id": str(exchange.id)},
-                "transport_task_id": transport_task_id,
-                "state": {
-                    "http_status": exchange.http_status,
-                    "protocol": exchange.protocol_verdict,
-                },
-                "evidence_refs": [],
-            }
+        event_type = {
+            "RESULT_CALLBACK": "RESULT_CALLBACK_RECEIVED",
+            "POSITION_CALLBACK": "POSITION_CALLBACK_RECEIVED",
+        }.get(
+            exchange.interaction_kind,
+            "HTTP_RESPONSE_OBSERVED"
+            if exchange.response_observed_at
+            else "SUBMISSION_RECONCILED",
         )
+        append_event(
+            stable_id=f"exchange:{exchange.id}",
+            event_type=event_type,
+            occurred_at=occurred,
+            recorded_at=exchange.finished_at or exchange.started_at,
+            time_basis="HTTP_RESPONSE_OBSERVED_AT"
+            if exchange.response_observed_at
+            else "HTTP_STARTED_AT",
+            source_kind="TRANSPORT_HTTP_EXCHANGE",
+            source_id=str(exchange.id),
+            state={
+                "http_status": exchange.http_status,
+                "protocol": exchange.protocol_verdict,
+            },
+        )
+
+    receipt_ids = {
+        receipt_id
+        for receipt_id in (
+            task.pending_result_receipt_id,
+            task.applied_result_receipt_id,
+            task.applied_trigger_receipt_id,
+            (task.position_observation or {}).get("arrival_receipt_id")
+            if isinstance(task.position_observation, dict)
+            else None,
+        )
+        if receipt_id is not None
+    }
+    receipts = {}
+    if receipt_ids:
+        receipts = {
+            row.receipt_id: row
+            for row in await session.scalars(
+                select(CallbackReceipt).where(CallbackReceipt.receipt_id.in_(receipt_ids))
+            )
+        }
+
+    pending_receipt = receipts.get(task.pending_result_receipt_id)
+    if task.pending_outcome is not None and pending_receipt is not None:
+        append_event(
+            stable_id=f"outcome:{pending_receipt.receipt_id}:recorded",
+            event_type="OUTCOME_RECORDED",
+            occurred_at=pending_receipt.created_at,
+            recorded_at=pending_receipt.created_at,
+            time_basis="CALLBACK_RECEIVED_AT",
+            source_kind="CALLBACK_RECEIPT",
+            source_id=str(pending_receipt.receipt_id),
+            state={"revision": (task.pending_outcome or {}).get("revision")},
+        )
+
+    applied_receipt = receipts.get(task.applied_result_receipt_id)
+    if task.applied_outcome is not None and applied_receipt is not None:
+        append_event(
+            stable_id=f"outcome:{applied_receipt.receipt_id}:applied",
+            event_type="OUTCOME_APPLIED",
+            occurred_at=applied_receipt.created_at,
+            recorded_at=applied_receipt.created_at,
+            time_basis="CALLBACK_RECEIVED_AT",
+            source_kind="CALLBACK_RECEIPT",
+            source_id=str(applied_receipt.receipt_id),
+            state={"revision": task.applied_outcome_revision},
+        )
+
+    observation = task.position_observation
+    observation_receipt = receipts.get(
+        observation.get("arrival_receipt_id") if isinstance(observation, dict) else None
+    )
+    if observation is not None and observation_receipt is not None:
+        append_event(
+            stable_id=f"position:{observation_receipt.receipt_id}",
+            event_type="POSITION_OBSERVATION_RECORDED",
+            occurred_at=observation_receipt.created_at,
+            recorded_at=observation_receipt.created_at,
+            time_basis="CALLBACK_RECEIVED_AT",
+            source_kind="CALLBACK_RECEIPT",
+            source_id=str(observation_receipt.receipt_id),
+            state={"observation": observation},
+        )
+
     for item in items:
         item["sort_at"] = item["occurred_at"]
         item["visibility_at"] = item["recorded_at"]

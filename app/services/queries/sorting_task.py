@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Any, Protocol
+from urllib.parse import quote
 from uuid import UUID
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.businesses._components.bin_roller.models import BinPassage, BinReturn, FaceWork
@@ -234,11 +235,14 @@ async def _bin_roller_facts(
     session: AsyncSession, task: SortingTaskRecord
 ) -> DomainFacts:
     def scope(model):
-        return (
+        conditions = [
             model.scope_id == task.task_id,
             model.owner_domain == task.owner_domain,
             model.work_line_id == task.work_line_id,
-        )
+        ]
+        if model is BinPassage:
+            conditions.append(model.scope_kind == "TASK")
+        return conditions
     rows = []
     for model in (BinPassage, FaceWork, BinReturn):
         rows.extend(await session.scalars(select(model).where(*scope(model))))
@@ -299,7 +303,10 @@ async def _wms_facts(
     message_conditions = [
         ReliableMessage.protocol.in_(("wms-decisions", "wms-facts", "wms-transport")),
         or_(
-            ReliableMessage.operation_id.in_(evidence.operation_ids),
+            and_(
+                ReliableMessage.operation_id.in_(evidence.operation_ids),
+                ReliableMessage.scope_owner == task.owner_domain,
+            ),
             ReliableMessage.id.in_(evidence.message_ids),
         ),
     ]
@@ -314,10 +321,17 @@ async def _wms_facts(
     ) if message_ids else []
     http_count = 0
     if evidence.uuid_operation_ids:
-        http_count += await _count(
-            session,
-            WmsHttpExchange,
-            WmsHttpExchange.operation_id.in_(evidence.uuid_operation_ids),
+        http_count += int(
+            await session.scalar(
+                select(func.count())
+                .select_from(WmsHttpExchange)
+                .join(ReliableMessage, ReliableMessage.id == WmsHttpExchange.message_id)
+                .where(
+                    WmsHttpExchange.operation_id.in_(evidence.uuid_operation_ids),
+                    ReliableMessage.scope_owner == task.owner_domain,
+                )
+            )
+            or 0
         )
     if evidence.transport_task_ids:
         http_count += await _count(
@@ -329,6 +343,7 @@ async def _wms_facts(
         await session.scalars(
             select(CallbackReceipt).where(
                 CallbackReceipt.protocol == "wms-callback",
+                CallbackReceipt.owner_domain == task.owner_domain,
                 CallbackReceipt.operation_id.in_(evidence.operation_ids),
             )
         )
@@ -372,6 +387,18 @@ def _business_stage(
             stage_basis=[*basis, "bin_roller_face_work.phase"],
             anomalies=anomalies,
         )
+    if facts["device"].open_count:
+        return SortingTaskBusinessState(
+            stage="WAIT_DEVICE_RESULT",
+            stage_basis=[*basis, "ecs_command.status"],
+            anomalies=anomalies,
+        )
+    if facts["wms"].open_count:
+        return SortingTaskBusinessState(
+            stage="WAIT_WMS_RESULT",
+            stage_basis=[*basis, "reliable_message.status"],
+            anomalies=anomalies,
+        )
     return SortingTaskBusinessState(stage="EXECUTING", stage_basis=basis, anomalies=anomalies)
 
 
@@ -383,14 +410,41 @@ def _merge_completeness(facts: dict[str, DomainFacts]) -> dict[str, Any]:
     return merged.as_dict()
 
 
-def _stats(fact: DomainFacts) -> SortingTaskDomainStats:
+def _stats(fact: DomainFacts, *, detail_available: bool) -> SortingTaskDomainStats:
     return SortingTaskDomainStats(
         related_count=fact.related_count,
         open_count=fact.open_count,
         anomaly_count=fact.anomaly_count,
-        detail_available=True,
+        detail_available=detail_available,
         completeness=fact.completeness.as_dict(),
     )
+
+
+def _query_links(task: SortingTaskRecord, evidence: TaskEvidence, facts: dict[str, DomainFacts]):
+    owner = quote(task.owner_domain, safe="")
+    workline = quote(str(task.work_line_id), safe="")
+    links = {
+        "transport": [
+            f"/api/v1/transports/{quote(task_id, safe='')}/history"
+            for task_id in sorted(evidence.transport_task_ids)
+        ],
+        "bin_roller": [],
+        "device": [
+            f"/api/v1/device-interactions?owner_domain={owner}&command_code={quote(code, safe='')}"
+            for code in sorted(evidence.command_codes)
+        ],
+        "wms": [
+            f"/api/v1/wms/operations/{quote(operation_id, safe='')}"
+            f"/history?owner_domain={owner}"
+            for operation_id in sorted(evidence.operation_ids)
+        ],
+    }
+    if facts["bin_roller"].related_count:
+        links["bin_roller"].append(
+            f"/api/v1/bin-roller/scopes/{quote(task.task_id, safe='')}/history"
+            f"?owner_domain={owner}&workline_id={workline}"
+        )
+    return links
 
 
 async def read_monitoring(
@@ -414,6 +468,7 @@ async def read_monitoring(
         "device": await _device_facts(session, task, evidence),
         "wms": await _wms_facts(session, task, evidence),
     }
+    query_links = _query_links(task, evidence, facts)
     response = SortingTaskMonitoringResponse(
         task=SortingTaskMonitoringTask(
             task_id=task.task_id,
@@ -426,10 +481,13 @@ async def read_monitoring(
             revision={"queue": task.queue_revision, "plan": task.plan_revision},
         ),
         business=_business_stage(task, facts),
-        domain_stats={domain: _stats(facts[domain]) for domain in DOMAINS},
+        domain_stats={
+            domain: _stats(facts[domain], detail_available=bool(query_links[domain]))
+            for domain in DOMAINS
+        },
         detail=SortingTaskMonitoringDetail(
-            history_endpoint=f"/api/v1/sorting-tasks/{task.task_id}/history",
             domains=list(DOMAINS),
+            query_links=query_links,
         ),
         observed_at=utc_now(),
         completeness=_merge_completeness(facts),

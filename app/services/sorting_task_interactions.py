@@ -158,7 +158,7 @@ async def _root(session, interaction_id: UUID):
 async def _chain(session, model, root):
     if model is EcsHttpExchange:
         rows = [root]
-        if root.receipt_id is not None:
+        if root.interaction_kind == "EVENT" and root.receipt_id is not None:
             commands = list(
                 await session.scalars(
                     select(EcsCommand).where(EcsCommand.source_event_receipt_id == root.receipt_id)
@@ -173,7 +173,7 @@ async def _chain(session, model, root):
                         .order_by(EcsHttpExchange.started_at, EcsHttpExchange.id)
                     )
                 )
-        elif root.command_code:
+        if root.command_code:
             command = await session.scalar(
                 select(EcsCommand).where(EcsCommand.command_code == root.command_code)
             )

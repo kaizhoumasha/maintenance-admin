@@ -1,5 +1,6 @@
 from datetime import UTC, datetime
 from hashlib import sha256
+from types import SimpleNamespace
 
 from app.businesses._components.bin_roller.models import (
     BinPassage,
@@ -22,7 +23,13 @@ from app.models import (
     WmsHttpExchange,
 )
 from app.schemas.monitoring import MonitoringParams
-from app.services.queries import bin_roller, device_interaction, transport, wms_interaction
+from app.services.queries import (
+    bin_roller,
+    device_interaction,
+    sorting_task,
+    transport,
+    wms_interaction,
+)
 
 NOW = datetime(2026, 12, 22, 10, 0, tzinfo=UTC)
 WIRE = b'{"private":"do-not-return"}'
@@ -68,6 +75,17 @@ async def _seed_four_domains(db):
         created_at=NOW,
         cycle_id="cycle-1",
         outcome_status="SUCCEEDED",
+        submission_acceptance={
+            "accepted_at": 1797933600000,
+            "saved_at": 1797933600100,
+            "response_code": "OK",
+        },
+        pending_outcome={"revision": 2},
+        pending_result_receipt_id=801,
+        applied_outcome={"revision": 1},
+        applied_outcome_revision=1,
+        applied_result_receipt_id=802,
+        position_observation={"arrival_receipt_id": 803, "position": "RACK-A"},
     )
     job = RackJob(
         id="rack-job-1",
@@ -139,6 +157,20 @@ async def _seed_four_domains(db):
         interaction_kind="SUBMIT",
         **_http_fields(),
     )
+    result_exchange = TransportHttpExchange(
+        id=uuid7(),
+        transport_task_id=transport_id,
+        task_match_state="MATCHED",
+        interaction_kind="RESULT_CALLBACK",
+        **_http_fields(),
+    )
+    position_exchange = TransportHttpExchange(
+        id=uuid7(),
+        transport_task_id=transport_id,
+        task_match_state="MATCHED",
+        interaction_kind="POSITION_CALLBACK",
+        **_http_fields(),
+    )
 
     scope = "scope-integration-1"
     passage = BinPassage(
@@ -150,6 +182,22 @@ async def _seed_four_domains(db):
         bin_code="bin-1",
         scan2_event_id=101,
         scan2_visit_key="visit-2",
+        release_command_code="RELEASE-1",
+        release_consumed_result_id="release-result-1",
+        close_reason="RELEASED",
+        closed_at=NOW,
+        created_at=NOW,
+        updated_at=NOW,
+    )
+    line_passage = BinPassage(
+        id="line-passage-1",
+        owner_domain="smt_auto",
+        work_line_id=12,
+        scope_id=scope,
+        scope_kind="LINE",
+        bin_code="bin-line",
+        scan1_event_id=104,
+        scan1_visit_key="line-visit-1",
         created_at=NOW,
         updated_at=NOW,
     )
@@ -163,8 +211,18 @@ async def _seed_four_domains(db):
         change_id="change-1",
         rack_id="rack-1",
         rack_face="A",
+        rack_job_id="rack-job-1",
+        preparation_action_id="rack-action-1",
         demand_state="ACTIVE",
         phase="WAIT_RACK",
+        feed_operation_id="feed-operation-1",
+        feed_message_id=1,
+        window_id="window-1",
+        window_kind="SEGMENT",
+        return_operation_id="return-operation-1",
+        return_message_id=2,
+        consumed_outcome_revision=1,
+        review_reason="MANUAL_REVIEW",
         created_at=NOW,
         updated_at=NOW,
     )
@@ -176,18 +234,27 @@ async def _seed_four_domains(db):
         bin_code="bin-1",
         scan3_event_id=102,
         scan3_visit_key="visit-3",
+        first_scan4_event_id=103,
+        first_scan4_received_at=NOW,
+        fifo_visit_key="fifo-1",
+        consumed_outcome_revision=1,
         return_state="OBSERVED",
         is_current=True,
+        close_reason="RETURNED",
+        closed_at=NOW,
         created_at=NOW,
         updated_at=NOW,
     )
     line_state = WorklineState(
         owner_domain="smt_auto",
         work_line_id=12,
-        line_run_id="run-1",
+        line_run_id=scope,
         revision=3,
         updated_at=NOW,
-        drain_phase="IDLE",
+        drain_phase="REQUESTED",
+        drain_operation_id="drain-operation-1",
+        drain_message_id=3,
+        candidate_cursor=0,
     )
 
     command = EcsCommand(
@@ -211,6 +278,75 @@ async def _seed_four_domains(db):
         blocked=False,
         needs_reconciliation=False,
     )
+    scan2_event = CallbackReceipt(
+        receipt_id=101,
+        id=uuid7(),
+        operation="ecs.event",
+        operation_id="scan2-operation-1",
+        protocol="ecs-event",
+        owner_domain="smt_auto",
+        device_code="BIN-ARM-1",
+        active=False,
+        raw_digest=sha256(WIRE).hexdigest(),
+        compare_mode="RAW",
+        status_code=200,
+        resp_timestamp=1,
+        created_at=NOW,
+        event_envelope={"event_type": "SCAN2"},
+    )
+    scan3_event = CallbackReceipt(
+        receipt_id=102,
+        id=uuid7(),
+        operation="ecs.event",
+        operation_id="scan3-operation-1",
+        protocol="ecs-event",
+        owner_domain="smt_auto",
+        device_code="BIN-ARM-1",
+        active=False,
+        raw_digest=sha256(WIRE).hexdigest(),
+        compare_mode="RAW",
+        status_code=200,
+        resp_timestamp=1,
+        created_at=NOW,
+        event_envelope={"event_type": "SCAN3"},
+    )
+    scan4_event = CallbackReceipt(
+        receipt_id=103,
+        id=uuid7(),
+        operation="ecs.event",
+        operation_id="scan4-operation-1",
+        protocol="ecs-event",
+        owner_domain="smt_auto",
+        device_code="BIN-ARM-1",
+        active=False,
+        raw_digest=sha256(WIRE).hexdigest(),
+        compare_mode="RAW",
+        status_code=200,
+        resp_timestamp=1,
+        created_at=NOW,
+        event_envelope={"event_type": "SCAN4"},
+    )
+    transport_receipts = [
+        CallbackReceipt(
+            receipt_id=receipt_id,
+            id=uuid7(),
+            operation=operation,
+            operation_id=f"{operation}-id",
+            protocol="wms-transport",
+            owner_domain="smt_auto",
+            active=False,
+            raw_digest=sha256(WIRE).hexdigest(),
+            compare_mode="RAW",
+            status_code=200,
+            resp_timestamp=1,
+            created_at=NOW,
+        )
+        for receipt_id, operation in (
+            (801, "transport.result"),
+            (802, "transport.applied"),
+            (803, "transport.position"),
+        )
+    ]
     event = CallbackReceipt(
         receipt_id=701,
         id=uuid7(),
@@ -287,11 +423,18 @@ async def _seed_four_domains(db):
             message,
             attempt,
             transport_exchange,
+            result_exchange,
+            position_exchange,
+            *transport_receipts,
             passage,
+            line_passage,
             face,
             returned,
             line_state,
             command,
+            scan2_event,
+            scan3_event,
+            scan4_event,
             event,
             send,
             result,
@@ -324,6 +467,15 @@ async def test_four_query_capabilities_read_real_facts_without_cross_domain_infe
     assert {item["source"]["kind"] for item in transport_history["items"]} >= {
         "TRANSPORT_TASK",
         "TRANSPORT_HTTP_EXCHANGE",
+        "CALLBACK_RECEIPT",
+    }
+    assert {item["event_type"] for item in transport_history["items"]} >= {
+        "SUBMISSION_ACCEPTANCE_RECORDED",
+        "RESULT_CALLBACK_RECEIVED",
+        "POSITION_CALLBACK_RECEIVED",
+        "OUTCOME_RECORDED",
+        "OUTCOME_APPLIED",
+        "POSITION_OBSERVATION_RECORDED",
     }
 
     bin_page = await bin_roller.list_scopes(db, _params(owner_domain="smt_auto", workline_id="12"))
@@ -337,6 +489,11 @@ async def test_four_query_capabilities_read_real_facts_without_cross_domain_infe
         ids["scope"],
         _params(owner_domain="smt_auto", workline_id="12"),
     )
+    task_facts = await sorting_task._bin_roller_facts(
+        db,
+        SimpleNamespace(task_id=ids["scope"], owner_domain="smt_auto", work_line_id=12),
+    )
+    assert task_facts.related_count == 3
     assert {item["fact_type"] for item in bin_detail["facts"]} == {
         "BIN_PASSAGE",
         "FACE_WORK",
@@ -344,6 +501,37 @@ async def test_four_query_capabilities_read_real_facts_without_cross_domain_infe
     }
     current = await bin_roller.current_workline(db, 12, "smt_auto")
     assert current["workline_state"]["fact_type"] == "WORKLINE_STATE"
+    bin_history = await bin_roller.history(
+        db,
+        ids["scope"],
+        _params(owner_domain="smt_auto", workline_id="12", limit=100),
+    )
+    assert {
+        item["event_type"]
+        for item in bin_history["items"]
+    } >= {
+        "PASSAGE_SCAN2_RECORDED",
+        "PASSAGE_DIRECTION_COMMAND_RECORDED",
+        "PASSAGE_RESULT_CONSUMED",
+        "PASSAGE_CLOSED",
+        "FACE_WORK_REGISTERED",
+        "FACE_RACK_PREPARATION_LINKED",
+        "FACE_FEED_REQUEST_RECORDED",
+        "FACE_RETURN_REQUEST_RECORDED",
+        "FACE_PHASE_OBSERVED",
+        "FACE_WINDOW_OBSERVED",
+        "FACE_OUTCOME_CONSUMED",
+        "FACE_REVIEW_RECORDED",
+        "RETURN_SCAN3_RECORDED",
+        "RETURN_SCAN4_FIFO_ANCHORED",
+        "RETURN_STATE_OBSERVED",
+        "RETURN_OUTCOME_CONSUMED",
+        "BIN_RETURN_CLOSED",
+        "WORKLINE_STATE_OBSERVED",
+        "WORKLINE_DRAIN_REQUEST_RECORDED",
+        "WORKLINE_DRAIN_PHASE_OBSERVED",
+        "WORKLINE_DRAIN_CURSOR_OBSERVED",
+    }
 
     device_page = await device_interaction.list_interactions(
         db, _params(owner_domain="smt_auto", device_code="BIN-ARM-1")

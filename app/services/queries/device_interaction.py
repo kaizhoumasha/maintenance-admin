@@ -280,7 +280,20 @@ def _matches(item: dict[str, Any], params) -> bool:
 
 
 async def list_interactions(session: AsyncSession, params):
-    page_limit = None if params.cursor else params.limit + 1
+    post_filter = any(
+        getattr(params, name, None) is not None
+        for name in (
+            "owner_domain",
+            "interaction_kind",
+            "event_type",
+            "result_state",
+            "command_code",
+            "receipt_id",
+            "exchange_id",
+            "fact_type",
+        )
+    )
+    page_limit = None if params.cursor or post_filter else params.limit + 1
     rows = [row for row in await _items(session, page_limit, params) if _matches(row, params)]
     return await paginate_items(
         rows, query_kind="device-interactions.list", filters=_filters(params), params=params

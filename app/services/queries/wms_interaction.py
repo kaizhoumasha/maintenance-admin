@@ -316,7 +316,20 @@ def _matches(item, params):
 
 
 async def list_interactions(session: AsyncSession, params):
-    page_limit = None if params.cursor else params.limit + 1
+    post_filter = any(
+        getattr(params, name, None) is not None
+        for name in (
+            "owner_domain",
+            "operation_id",
+            "message_id",
+            "transport_task_id",
+            "receipt_id",
+            "exchange_id",
+            "interaction_kind",
+            "fact_type",
+        )
+    )
+    page_limit = None if params.cursor or post_filter else params.limit + 1
     rows = [item for item in await _items(session, page_limit, params) if _matches(item, params)]
     return await paginate_items(
         rows, query_kind="wms-interactions.list", filters=_filters(params), params=params

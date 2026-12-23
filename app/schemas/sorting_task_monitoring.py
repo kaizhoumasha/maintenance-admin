@@ -32,8 +32,9 @@ class SortingTaskDomainStats(BaseModel):
 
 
 class SortingTaskMonitoringDetail(BaseModel):
-    history_endpoint: str
+    history_endpoint: str | None = None
     domains: list[Literal["transport", "bin_roller", "device", "wms"]]
+    query_links: dict[str, list[str]] = Field(default_factory=dict)
 
 
 class SortingTaskMonitoringResponse(BaseModel):
