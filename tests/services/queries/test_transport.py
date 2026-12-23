@@ -1,9 +1,41 @@
 from datetime import UTC, datetime
+from types import SimpleNamespace
+
+import pytest
 
 from app.core.identifiers import uuid7
 from app.models import TransportTask
 from app.schemas.monitoring import MonitoringParams
 from app.services.queries import transport
+
+
+@pytest.mark.parametrize(
+    ("kind", "expected"),
+    [("ENTER", "ENTRY"), ("ROTATE", "ROTATION"), ("DEPART", "DEPARTURE")],
+)
+def test_transport_lifecycle_maps_only_physical_actions(kind, expected):
+    action = SimpleNamespace(
+        kind=kind,
+        target={"rack_id": "rack-1"},
+        job_id="job-1",
+        id="action-1",
+        phase="REGISTERED",
+        ordinal=1,
+    )
+    assert transport._lifecycle([action])["type"] == expected
+    assert transport._lifecycle([])["type"] == "UNKNOWN"
+
+
+def test_departure_decide_is_not_physical_departure():
+    action = SimpleNamespace(
+        kind="DEPARTURE_DECIDE",
+        target={"rack_id": "rack-1"},
+        job_id="job-1",
+        id="action-1",
+        phase="READY",
+        ordinal=1,
+    )
+    assert transport._lifecycle([action])["type"] == "UNKNOWN"
 
 
 async def test_transport_list_and_detail_preserve_task_identity(db):

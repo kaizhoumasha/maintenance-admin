@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import exists, select
@@ -13,6 +14,7 @@ from app.businesses._components.bin_roller.models import (
     FaceWork,
     WorklineState,
 )
+from app.models import CallbackReceipt
 from app.services.queries.common import as_utc, paginate_items
 
 
@@ -244,32 +246,162 @@ async def scope_exists(session: AsyncSession, scope_id: str, params) -> bool:
 async def history(session: AsyncSession, scope_id: str, params):
     rows = await _scope_rows(session, params)
     rows = [row for row in rows if row.get("scope_id") == scope_id]
+    scan_ids = {
+        row[field]
+        for row in rows
+        for field in (
+            "scan1_event_id",
+            "scan2_event_id",
+            "scan3_event_id",
+            "scan4_event_id",
+        )
+        if row.get(field) is not None
+    }
+    receipts = {}
+    if scan_ids:
+        receipts = {
+            row.receipt_id: row
+            for row in await session.scalars(
+                select(CallbackReceipt).where(
+                    CallbackReceipt.operation == "ecs.event",
+                    CallbackReceipt.receipt_id.in_(scan_ids),
+                )
+            )
+        }
     events = []
-    for row in rows:
-        occurred = row.get("updated_at") or row.get("created_at")
+
+    def append_event(
+        *,
+        stable_id: str,
+        event_type: str,
+        occurred_at,
+        recorded_at,
+        time_basis: str,
+        fact_type: str,
+        source_kind: str,
+        source_id: str,
+        revision: int | None = None,
+        evidence_refs: list | None = None,
+    ):
+        source = {"kind": source_kind, "id": source_id}
+        if revision is not None:
+            source["revision"] = revision
         events.append(
             {
-                "stable_id": f"{row['stable_id']}:observed",
-                "evidence_id": f"{row['stable_id']}:observed",
-                "event_type": {
-                    "BIN_PASSAGE": "PASSAGE_SCAN2_RECORDED"
-                    if row.get("scan2_event_id")
-                    else "SCOPE_REGISTERED",
-                    "FACE_WORK": "FACE_PHASE_OBSERVED",
-                    "BIN_RETURN": "RETURN_STATE_OBSERVED",
-                }[row["fact_type"]],
-                "occurred_at": occurred,
-                "recorded_at": occurred,
-                "time_basis": "ROW_UPDATED_AT" if row.get("updated_at") else "ROW_CREATED_AT",
-                "fact_type": row["fact_type"],
-                "source": {
-                    "kind": row["fact_type"],
-                    "id": row["fact_id"],
-                    "revision": row["revision"],
-                },
-                "evidence_refs": [],
+                "stable_id": stable_id,
+                "evidence_id": stable_id,
+                "event_type": event_type,
+                "occurred_at": as_utc(occurred_at),
+                "recorded_at": as_utc(recorded_at),
+                "time_basis": time_basis,
+                "fact_type": fact_type,
+                "source": source,
+                "evidence_refs": evidence_refs or [],
             }
         )
+
+    def append_row_event(row, event_type: str, suffix: str, *, occurred_at=None):
+        if occurred_at is None:
+            return
+        append_event(
+            stable_id=f"{row['stable_id']}:{suffix}",
+            event_type=event_type,
+            occurred_at=occurred_at,
+            recorded_at=occurred_at,
+            time_basis="EXPLICIT_SOURCE_TIME",
+            fact_type=row["fact_type"],
+            source_kind=row["fact_type"],
+            source_id=row["fact_id"],
+            revision=row.get("revision"),
+        )
+
+    def append_scan_event(row, field: str, event_type: str):
+        receipt = receipts.get(row.get(field))
+        if receipt is None:
+            return
+        envelope = receipt.event_envelope if isinstance(receipt.event_envelope, dict) else {}
+        timestamp = envelope.get("timestamp")
+        occurred_at = (
+            datetime.fromtimestamp(timestamp / 1000, UTC)
+            if isinstance(timestamp, int)
+            else receipt.created_at
+        )
+        append_event(
+            stable_id=f"{row['stable_id']}:{event_type}",
+            event_type=event_type,
+            occurred_at=occurred_at,
+            recorded_at=receipt.created_at,
+            time_basis="SOURCE_EVENT_TIME" if isinstance(timestamp, int) else "SOURCE_RECEIVED_AT",
+            fact_type=row["fact_type"],
+            source_kind="CALLBACK_RECEIPT",
+            source_id=str(receipt.receipt_id),
+            evidence_refs=[],
+        )
+
+    for row in rows:
+        registration_type = (
+            "FACE_WORK_REGISTERED" if row["fact_type"] == "FACE_WORK" else "SCOPE_REGISTERED"
+        )
+        append_row_event(row, registration_type, "registered", occurred_at=row.get("created_at"))
+        if row["fact_type"] == "BIN_PASSAGE":
+            append_scan_event(row, "scan1_event_id", "PASSAGE_SCAN1_RECORDED")
+            append_scan_event(row, "scan2_event_id", "PASSAGE_SCAN2_RECORDED")
+            if row.get("scan1_command_code") or row.get("release_command_code"):
+                append_row_event(row, "PASSAGE_DIRECTION_COMMAND_RECORDED", "direction")
+            if (
+                row.get("scan1_command_code")
+                and row.get("scan1_consumed_result_id")
+                or row.get("release_command_code")
+                and row.get("release_consumed_result_id")
+            ):
+                append_row_event(row, "PASSAGE_RESULT_CONSUMED", "result")
+            if row.get("closed_at") is not None and row.get("close_reason") is not None:
+                append_row_event(row, "PASSAGE_CLOSED", "closed", occurred_at=row["closed_at"])
+        elif row["fact_type"] == "FACE_WORK":
+            if row.get("rack_job_id") and row.get("preparation_action_id"):
+                append_row_event(row, "FACE_RACK_PREPARATION_LINKED", "rack")
+            if row.get("feed_operation_id") and row.get("feed_message_id"):
+                append_row_event(row, "FACE_FEED_REQUEST_RECORDED", "feed")
+            if row.get("return_operation_id") and row.get("return_message_id"):
+                append_row_event(row, "FACE_RETURN_REQUEST_RECORDED", "return")
+            append_row_event(row, "FACE_PHASE_OBSERVED", "phase")
+            if row.get("window_id") and row.get("window_kind"):
+                append_row_event(row, "FACE_WINDOW_OBSERVED", "window")
+            if row.get("current_client_request_id") and row.get("current_transport_task_id"):
+                append_row_event(row, "FACE_TRANSPORT_LINKED", "transport")
+            if row.get("consumed_outcome_revision") is not None:
+                append_row_event(row, "FACE_OUTCOME_CONSUMED", "outcome")
+            if row.get("review_reason"):
+                append_row_event(row, "FACE_REVIEW_RECORDED", "review")
+            if row.get("closed_at") is not None and row.get("close_reason") is not None:
+                append_row_event(row, "FACE_WORK_CLOSED", "closed", occurred_at=row["closed_at"])
+        elif row["fact_type"] == "BIN_RETURN":
+            append_scan_event(row, "scan3_event_id", "RETURN_SCAN3_RECORDED")
+            append_scan_event(row, "scan4_event_id", "RETURN_SCAN4_RECORDED")
+            if (
+                row.get("first_scan4_event_id")
+                and row.get("first_scan4_received_at")
+                and row.get("fifo_visit_key")
+            ):
+                append_row_event(
+                    row,
+                    "RETURN_SCAN4_FIFO_ANCHORED",
+                    "fifo",
+                    occurred_at=row["first_scan4_received_at"],
+                )
+            append_row_event(row, "RETURN_STATE_OBSERVED", "state")
+            if row.get("selected_face_work_id") and row.get("selected_step_id"):
+                append_row_event(row, "RETURN_FACE_SELECTED", "face")
+            if row.get("transport_task_id") and row.get("client_request_id") and row.get("caller"):
+                append_row_event(row, "RETURN_TRANSPORT_LINKED", "transport")
+            if row.get("consumed_outcome_revision") is not None:
+                append_row_event(row, "RETURN_OUTCOME_CONSUMED", "outcome")
+            if row.get("closed_at") is not None and row.get("close_reason") is not None:
+                append_row_event(row, "BIN_RETURN_CLOSED", "closed", occurred_at=row["closed_at"])
+
+    for event in events:
+        event["sort_at"] = event["occurred_at"]
+        event["visibility_at"] = event["recorded_at"]
     return await paginate_items(
         events,
         query_kind="bin-roller.history",

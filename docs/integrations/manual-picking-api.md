@@ -21,11 +21,11 @@
 
 共享任务的[原消息重验保护](../superpowers/plans/2026-10-31-sorting-task-implementation.md#sorting-task-recheck)保证并发重报只应用一次，成功收妥不被迟到失败覆盖，原身份及创建信息保留；不新增wire字段。首个正式接入前完整交付四分支，发布后按[冻结兼容规则](../superpowers/plans/2026-10-31-sorting-task-implementation.md#sorting-task-v1-freeze)恢复旧成功/确定拒绝/待定计划，不能以新模型改变原有效内容。ST1隔离扩展、ST2真实登记与宿主验收的分工见[共享交付归属](../superpowers/plans/2026-10-31-sorting-task-implementation.md#sorting-task-ownership)，不将文档要求当作已通过证据。
 
-## SMT 手工工作线只读快照
+## SMT 工作线监控查询
 
-管理员可通过 `GET /api/v1/work-lines/{workline_id}/sorting-task` 查看 SMT 工作线的只读运行快照。接口要求管理员身份及 `asset:workline:read` 权限。后端根据工作线所属业务返回 `business_code` 为 `smt_manual` 或 `smt_auto` 的快照。`scripts.seed_admin` 会写入 `Runtime → 人工作业` 菜单，使用同一权限。
+管理员可通过 `GET /api/v1/work-lines/{workline_id}/sorting-task/monitoring` 查看 SMT 工作线的只读监控统计。接口要求管理员身份及 `asset:workline:read` 权限。后端根据工作线所属业务返回 `business_code` 为 `smt_manual` 或 `smt_auto` 的任务监控结果。`scripts.seed_admin` 会写入 `Runtime → 人工作业` 菜单，使用同一权限。
 
-手工快照的可选 `sections` 查询参数用于部分刷新，值为逗号分隔的 `task`、`positions`、`scans`、`inlet`、`outlet`、`racks`。省略参数时返回全部区域，空值或未知区域返回参数校验错误。响应区域按同一 PostgreSQL `REPEATABLE READ`、只读事务读取，任务和货架动作查询使用有界分页。完整快照的空区域固定返回空数组或空对象，部分刷新未请求的区域返回 `null`。
+监控响应返回任务状态、业务阶段、四类领域统计、查询入口和完整性信息。领域详细事实通过响应中的查询入口调用 Transport、BIN_Roller、设备交互和 WMS 交互通用查询接口获取。
 
 `task` 区域同时返回当前任务和最近结束任务 `recent_task`。最近结束任务只包含 `COMPLETED`、`CANCELLED`，并返回 `closed_at_ms` 与取消原因。该终态身份和时间参与 `snapshot_revision.task`。
 
@@ -34,7 +34,7 @@
 `outlet.return_batch` 返回当前批次成员的顺序、箱号、状态和目标槽位，并显式回显 `history_limit=10` 与 `current_batch_limit=4`。出口 `bins` 是最多 10 条回流历史，当前批次成员最多 4 箱。
 
 ```text
-GET /api/v1/work-lines/17/sorting-task?sections=task,positions,racks
+GET /api/v1/work-lines/17/sorting-task/monitoring
 ```
 
 该接口只提供数据库事实投影。HTTP 成功、快照读取完成和各区域存在不代表设备、WMS 或 ECS 已确认应用，也不代表现场物理完成。快照合同与查询性能覆盖见[SMT 手工测试记录](../testing/smt-manual.md#snapshot-readonly-api)。

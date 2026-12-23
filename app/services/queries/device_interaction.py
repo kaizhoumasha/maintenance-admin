@@ -133,8 +133,13 @@ def _result(row: EcsResultEvidence, command: EcsCommand | None = None) -> dict[s
     }
 
 
-def _http(row: EcsHttpExchange) -> dict[str, Any]:
-    return _base("HTTP_EXCHANGE", str(row.id), owner_domain=None, device_code=row.device_code) | {
+def _http(row: EcsHttpExchange, command: EcsCommand | None = None) -> dict[str, Any]:
+    return _base(
+        "HTTP_EXCHANGE",
+        str(row.id),
+        owner_domain=command.owner_domain if command else None,
+        device_code=row.device_code,
+    ) | {
         "exchange_id": str(row.id),
         "initiator": row.initiator,
         "traffic_source": row.traffic_source,
@@ -231,7 +236,9 @@ async def _items(
         _result(row, commands.get(row.command_code))
         for row in await session.scalars(result_statement)
     )
-    rows.extend(_http(row) for row in await session.scalars(http_statement))
+    rows.extend(
+        _http(row, commands.get(row.command_code)) for row in await session.scalars(http_statement)
+    )
     for row in rows:
         row["sort_at"] = row.get("observed_at")
         row["visibility_at"] = row.get("created_at") or row.get("observed_at")
@@ -272,7 +279,20 @@ def _matches(item: dict[str, Any], params) -> bool:
 
 
 async def list_interactions(session: AsyncSession, params):
-    page_limit = None if params.cursor else params.limit + 1
+    post_filter = any(
+        getattr(params, name, None) is not None
+        for name in (
+            "owner_domain",
+            "interaction_kind",
+            "event_type",
+            "result_state",
+            "command_code",
+            "receipt_id",
+            "exchange_id",
+            "fact_type",
+        )
+    )
+    page_limit = None if params.cursor or post_filter else params.limit + 1
     rows = [row for row in await _items(session, page_limit, params) if _matches(row, params)]
     return await paginate_items(
         rows, query_kind="device-interactions.list", filters=_filters(params), params=params

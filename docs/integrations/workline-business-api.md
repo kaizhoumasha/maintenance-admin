@@ -28,10 +28,10 @@ filter={"conditions":[{"field":"status","op":"eq","value":"QUEUED"}]}
 - `issued_timestamp`、`plan_revision`，支持 `eq`、`ge`、`le`、`between`
 - `closed_at_ms`，支持上述比较以及 `is_null`、`not_null`
 
-管理员还可以读取指定任务的只读快照。`task_id` 选择历史任务，省略时读取当前任务。`sections` 选择返回的快照分区，传入的分区必须属于对应工作线支持的集合，例如 `task`，也可以传入逗号分隔的多个分区。未知工作线或未知任务返回 404，不支持的分区返回 400。
+管理员还可以直接读取指定任务的监控统计，详细事实通过四类通用查询接口按明确关联身份分页获取。
 
 ```http
-GET /api/v1/work-lines/{workline_id}/sorting-task?task_id={task_id}&sections=task,positions,racks
+GET /api/v1/sorting-tasks/{task_id}/monitoring
 ```
 
 

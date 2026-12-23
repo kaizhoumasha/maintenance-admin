@@ -107,10 +107,13 @@ def _attempt(
     }
 
 
-def _http(row, source_kind: str, fact_kind: str) -> dict[str, Any]:
+def _http(
+    row, source_kind: str, fact_kind: str, message: ReliableMessage | None = None
+) -> dict[str, Any]:
     return _base("HTTP_EXCHANGE", str(row.id), source_kind) | {
         "protocol": "wms-transport" if source_kind == "TRANSPORT_HTTP_EXCHANGE" else None,
         "interaction_kind": row.interaction_kind,
+        "owner_domain": message.scope_owner if message else None,
         "initiator": row.initiator,
         "traffic_source": row.traffic_source,
         "operation_id": str(row.operation_id) if getattr(row, "operation_id", None) else None,
@@ -176,8 +179,13 @@ def _receipt(row: CallbackReceipt) -> dict[str, Any]:
 
 
 def _application(row: CallbackReceipt) -> dict[str, Any]:
-    return _base("APPLICATION", str(row.receipt_id), "WMS_CALLBACK_RECEIPT") | {
+    return _base(
+        "APPLICATION",
+        str(row.receipt_id),
+        "WMS_CALLBACK_RECEIPT",
+    ) | {
         "receipt_id": row.receipt_id,
+        "owner_domain": row.owner_domain,
         "operation_id": row.operation_id,
         "application_ref": row.application_ref,
         "diagnostic": row.diagnostic,
@@ -246,11 +254,16 @@ async def _items(
     message_by_id = {row.id: row for row in messages}
     items.extend(_attempt(row, message_by_id.get(row.message_id)) for row in attempts)
     items.extend(
-        _http(row, "WMS_HTTP_EXCHANGE", "WMS_HTTP_EXCHANGE")
+        _http(row, "WMS_HTTP_EXCHANGE", "WMS_HTTP_EXCHANGE", message_by_id.get(row.message_id))
         for row in await session.scalars(wms_http_statement)
     )
     items.extend(
-        _http(row, "TRANSPORT_HTTP_EXCHANGE", "TRANSPORT_HTTP_EXCHANGE")
+        _http(
+            row,
+            "TRANSPORT_HTTP_EXCHANGE",
+            "TRANSPORT_HTTP_EXCHANGE",
+            message_by_id.get(row.message_id),
+        )
         for row in await session.scalars(transport_http_statement)
     )
     receipts = list(await session.scalars(receipt_statement))
@@ -303,7 +316,20 @@ def _matches(item, params):
 
 
 async def list_interactions(session: AsyncSession, params):
-    page_limit = None if params.cursor else params.limit + 1
+    post_filter = any(
+        getattr(params, name, None) is not None
+        for name in (
+            "owner_domain",
+            "operation_id",
+            "message_id",
+            "transport_task_id",
+            "receipt_id",
+            "exchange_id",
+            "interaction_kind",
+            "fact_type",
+        )
+    )
+    page_limit = None if params.cursor or post_filter else params.limit + 1
     rows = [item for item in await _items(session, page_limit, params) if _matches(item, params)]
     return await paginate_items(
         rows, query_kind="wms-interactions.list", filters=_filters(params), params=params
