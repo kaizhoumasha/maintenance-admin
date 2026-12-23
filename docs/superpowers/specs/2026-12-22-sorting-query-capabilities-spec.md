@@ -730,7 +730,7 @@ SORTING-TASK 业务查询在四类通用查询完成并验证后实现。
 
 ```text
 GET /api/v1/sorting-tasks/{task_id}/monitoring
-GET /api/v1/sorting-tasks/{task_id}/history
+详细历史通过四类通用查询接口的 `history` 能力按明确关联身份分页获取。
 GET /api/v1/work-lines/{workline_id}/sorting-task/monitoring
 ```
 

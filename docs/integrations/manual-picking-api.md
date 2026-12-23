@@ -34,7 +34,7 @@
 `outlet.return_batch` 返回当前批次成员的顺序、箱号、状态和目标槽位，并显式回显 `history_limit=10` 与 `current_batch_limit=4`。出口 `bins` 是最多 10 条回流历史，当前批次成员最多 4 箱。
 
 ```text
-GET /api/v1/work-lines/17/sorting-task?sections=task,positions,racks
+GET /api/v1/work-lines/17/sorting-task/monitoring
 ```
 
 该接口只提供数据库事实投影。HTTP 成功、快照读取完成和各区域存在不代表设备、WMS 或 ECS 已确认应用，也不代表现场物理完成。快照合同与查询性能覆盖见[SMT 手工测试记录](../testing/smt-manual.md#snapshot-readonly-api)。
