@@ -12,7 +12,11 @@ from app.core.errors import AppError, ErrorCode
 from app.core.routing import new_router
 from app.schemas.base import DatabaseId, Page
 from app.schemas.query import UserListParams, parse_filter
-from app.schemas.sorting_task_monitoring import SortingTaskMonitoringResponse
+from app.schemas.sorting_task_monitoring import (
+    SortingTaskListPage,
+    SortingTaskListParams,
+    SortingTaskMonitoringResponse,
+)
 from app.schemas.workline import WorkLineCreate, WorkLineRead, WorkLineUpdate
 from app.services import workline_service as service
 from app.services.queries import sorting_task as sorting_task_query
@@ -55,6 +59,21 @@ async def create_workline(request: Request, data: WorkLineCreate, session: Sessi
 )
 async def get_workline(workline_id: DatabaseId, session: SessionDep):
     return await service.read_workline(session, workline_id)
+
+
+@router.get(
+    "/{workline_id}/sorting-tasks",
+    response_model=SortingTaskListPage,
+    responses=error_responses(400, 404, 503),
+    dependencies=[Depends(require_permission("asset:workline:read"))],
+)
+async def list_workline_sorting_tasks(
+    request: Request,
+    workline_id: DatabaseId,
+    params: Annotated[SortingTaskListParams, Query()],
+):
+    async with readonly_session(request) as session:
+        return await sorting_task_query.list_tasks(session, workline_id, params)
 
 
 @router.get(

@@ -23,7 +23,11 @@ from app.schemas.sorting_task import (
     SortingTaskForceNgAndResumeIn,
     SortingTaskForceNgAndResumeOut,
 )
-from app.schemas.sorting_task_monitoring import SortingTaskMonitoringResponse
+from app.schemas.sorting_task_monitoring import (
+    SortingTaskHistoryPage,
+    SortingTaskHistoryParams,
+    SortingTaskMonitoringResponse,
+)
 from app.schemas.sorting_task_runtime import (
     SortingTaskInteractionDetail,
     SortingTaskInteractionPage,
@@ -50,6 +54,42 @@ async def get_sorting_task_monitoring(
 ):
     async with readonly_session(request) as session:
         return await sorting_task_query.read_monitoring(session, task_id)
+
+
+@router.get(
+    "/{task_id}/history",
+    response_model=SortingTaskHistoryPage,
+    responses=error_responses(400, 404, 503),
+)
+async def get_sorting_task_history(
+    request: Request,
+    task_id: Annotated[str, Path(min_length=1, max_length=100)],
+    params: Annotated[SortingTaskHistoryParams, Query()],
+    user: Annotated[User, Depends(require_permission("asset:workline:read"))],
+):
+    async with readonly_session(request) as session:
+        result = await sorting_task_query.task_history(session, task_id, params)
+    if result is None:
+        raise AppError(ErrorCode.NOT_FOUND, "SORTING 任务不存在")
+    return result
+
+
+@router.get(
+    "/{task_id}/history",
+    response_model=SortingTaskHistoryPage,
+    responses=error_responses(400, 404, 503),
+)
+async def get_sorting_task_history(
+    request: Request,
+    task_id: Annotated[str, Path(min_length=1, max_length=100)],
+    params: Annotated[SortingTaskHistoryParams, Query()],
+    user: Annotated[User, Depends(require_permission("asset:workline:read"))],
+):
+    async with readonly_session(request) as session:
+        result = await sorting_task_query.task_history(session, task_id, params)
+    if result is None:
+        raise AppError(ErrorCode.NOT_FOUND, "SORTING 任务不存在")
+    return result
 
 
 @router.post(

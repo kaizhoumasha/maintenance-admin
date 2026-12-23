@@ -99,3 +99,55 @@ async def test_workline_monitoring_selects_queued_task(client, admin, sorting_li
 
     assert response.status_code == 200, response.text
     assert response.json()["task"]["task_id"] == "QUEUED-only-queued"
+
+
+async def test_sorting_task_list_defaults_to_open_and_filters_history(client, admin, sorting_lines):
+    _, auto, _, _ = sorting_lines
+
+    active = await client.get(
+        f"/api/v1/work-lines/{auto}/sorting-tasks?start=1&end=20", headers=admin
+    )
+    assert active.status_code == 200, active.text
+    payload = active.json()
+    assert [item["task_id"] for item in payload["items"]] == ["AUTO-active", "AUTO-queued"]
+    assert all(item["work_line_id"] == auto for item in payload["items"])
+
+    completed = await client.get(
+        f"/api/v1/work-lines/{auto}/sorting-tasks?status=COMPLETED&start=1&end=20",
+        headers=admin,
+    )
+    assert completed.status_code == 200, completed.text
+    assert [item["task_id"] for item in completed.json()["items"]] == ["AUTO-finished"]
+
+    invalid = await client.get(
+        f"/api/v1/work-lines/{auto}/sorting-tasks?status=UNKNOWN&start=1&end=20",
+        headers=admin,
+    )
+    assert invalid.status_code == 400
+
+
+async def test_sorting_task_history_is_evidence_only_and_monitoring_links_to_it(
+    client, admin, sorting_lines
+):
+    _, auto, _, _ = sorting_lines
+
+    monitoring = await client.get("/api/v1/sorting-tasks/AUTO-active/monitoring", headers=admin)
+    assert monitoring.status_code == 200, monitoring.text
+    assert monitoring.json()["detail"]["history_endpoint"] == (
+        "/api/v1/sorting-tasks/AUTO-active/history"
+    )
+
+    history = await client.get(
+        "/api/v1/sorting-tasks/AUTO-active/history",
+        headers=admin,
+        params={
+            "from_at": "1970-01-01T00:00:00Z",
+            "until_at": "1970-01-02T00:00:00Z",
+            "limit": 20,
+        },
+    )
+    assert history.status_code == 200, history.text
+    events = history.json()["items"]
+    assert any(event["event_type"] == "TASK_ISSUED" for event in events)
+    assert all(event["event_type"] != "TASK_CLOSED" for event in events)
+    assert all(event["task_id"] == "AUTO-active" for event in events)
