@@ -66,15 +66,12 @@ async def test_sorting_task_monitoring_returns_statistics_only(client, admin, so
         "wms",
     ]
     assert {
-        stats["completeness"]["state"]
-        for stats in manual_payload["domain_stats"].values()
+        stats["completeness"]["state"] for stats in manual_payload["domain_stats"].values()
     } == {"NOT_RECORDED"}
     assert "items" not in manual_payload
     assert "facts" not in manual_payload
 
-    response = await client.get(
-        "/api/v1/sorting-tasks/AUTO-active/monitoring", headers=admin
-    )
+    response = await client.get("/api/v1/sorting-tasks/AUTO-active/monitoring", headers=admin)
     assert response.status_code == 200, response.text
     auto_payload = response.json()
     assert auto_payload["task"]["business_code"] == "smt_auto"
@@ -89,9 +86,7 @@ async def test_sorting_task_monitoring_rejects_cross_workline_task(client, admin
     )
     assert response.status_code == 404, response.text
 
-    response = await client.get(
-        "/api/v1/sorting-tasks/missing/monitoring", headers=admin
-    )
+    response = await client.get("/api/v1/sorting-tasks/missing/monitoring", headers=admin)
     assert response.status_code == 404, response.text
 
 

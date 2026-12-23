@@ -177,9 +177,7 @@ async def _collect_business_evidence(
             message_ids.add(row.message_id)
         for row in (*plates, *outbound):
             command_codes.update(
-                value
-                for value in (row.pick_command_code, row.put_command_code)
-                if value
+                value for value in (row.pick_command_code, row.put_command_code) if value
             )
             if row.report_operation_id:
                 operation_ids.add(row.report_operation_id)
@@ -201,16 +199,12 @@ class SortingTaskMonitoringReader(Protocol):
 
 class SmtManualMonitoringReader:
     async def read(self, session: AsyncSession, task: SortingTaskRecord) -> TaskEvidence:
-        return await _collect_business_evidence(
-            session, task, expected_owner="smt_manual"
-        )
+        return await _collect_business_evidence(session, task, expected_owner="smt_manual")
 
 
 class SmtAutoMonitoringReader:
     async def read(self, session: AsyncSession, task: SortingTaskRecord) -> TaskEvidence:
-        return await _collect_business_evidence(
-            session, task, expected_owner="smt_auto"
-        )
+        return await _collect_business_evidence(session, task, expected_owner="smt_auto")
 
 
 async def _transport_facts(
@@ -231,9 +225,7 @@ async def _transport_facts(
     )
 
 
-async def _bin_roller_facts(
-    session: AsyncSession, task: SortingTaskRecord
-) -> DomainFacts:
+async def _bin_roller_facts(session: AsyncSession, task: SortingTaskRecord) -> DomainFacts:
     def scope(model):
         conditions = [
             model.scope_id == task.task_id,
@@ -243,15 +235,14 @@ async def _bin_roller_facts(
         if model is BinPassage:
             conditions.append(model.scope_kind == "TASK")
         return conditions
+
     rows = []
     for model in (BinPassage, FaceWork, BinReturn):
         rows.extend(await session.scalars(select(model).where(*scope(model))))
     return DomainFacts(
         related_count=len(rows),
         open_count=sum(row.closed_at is None for row in rows),
-        anomaly_count=sum(
-            getattr(row, "return_state", None) == "WAIT_FACT" for row in rows
-        ),
+        anomaly_count=sum(getattr(row, "return_state", None) == "WAIT_FACT" for row in rows),
     )
 
 
@@ -271,25 +262,39 @@ async def _device_facts(
         command_conditions.append(EcsCommand.command_code.in_(evidence.command_codes))
     if receipt_ids:
         command_conditions.append(EcsCommand.source_event_receipt_id.in_(receipt_ids))
-    commands = list(
-        await session.scalars(select(EcsCommand).where(or_(*command_conditions)))
-    ) if command_conditions else []
+    commands = (
+        list(await session.scalars(select(EcsCommand).where(or_(*command_conditions))))
+        if command_conditions
+        else []
+    )
     command_codes = {row.command_code for row in commands}
-    send_count = await _count(
-        session,
-        EcsSendEvidence,
-        EcsSendEvidence.command_code.in_(command_codes),
-    ) if command_codes else 0
-    result_count = await _count(
-        session,
-        EcsResultEvidence,
-        EcsResultEvidence.command_code.in_(command_codes),
-    ) if command_codes else 0
-    http_count = await _count(
-        session,
-        EcsHttpExchange,
-        EcsHttpExchange.command_code.in_(command_codes),
-    ) if command_codes else 0
+    send_count = (
+        await _count(
+            session,
+            EcsSendEvidence,
+            EcsSendEvidence.command_code.in_(command_codes),
+        )
+        if command_codes
+        else 0
+    )
+    result_count = (
+        await _count(
+            session,
+            EcsResultEvidence,
+            EcsResultEvidence.command_code.in_(command_codes),
+        )
+        if command_codes
+        else 0
+    )
+    http_count = (
+        await _count(
+            session,
+            EcsHttpExchange,
+            EcsHttpExchange.command_code.in_(command_codes),
+        )
+        if command_codes
+        else 0
+    )
     return DomainFacts(
         related_count=len(receipt_ids) + len(commands) + send_count + result_count + http_count,
         open_count=sum(row.status not in TERMINAL_COMMAND_STATES for row in commands),
@@ -312,13 +317,17 @@ async def _wms_facts(
     ]
     messages = list(await session.scalars(select(ReliableMessage).where(*message_conditions)))
     message_ids = {row.id for row in messages}
-    attempts = list(
-        await session.scalars(
-            select(ReliableDeliveryAttempt).where(
-                ReliableDeliveryAttempt.message_id.in_(message_ids)
+    attempts = (
+        list(
+            await session.scalars(
+                select(ReliableDeliveryAttempt).where(
+                    ReliableDeliveryAttempt.message_id.in_(message_ids)
+                )
             )
         )
-    ) if message_ids else []
+        if message_ids
+        else []
+    )
     http_count = 0
     if evidence.uuid_operation_ids:
         http_count += int(
@@ -434,8 +443,7 @@ def _query_links(task: SortingTaskRecord, evidence: TaskEvidence, facts: dict[st
             for code in sorted(evidence.command_codes)
         ],
         "wms": [
-            f"/api/v1/wms/operations/{quote(operation_id, safe='')}"
-            f"/history?owner_domain={owner}"
+            f"/api/v1/wms/operations/{quote(operation_id, safe='')}/history?owner_domain={owner}"
             for operation_id in sorted(evidence.operation_ids)
         ],
     }

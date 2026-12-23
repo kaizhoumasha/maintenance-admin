@@ -392,11 +392,7 @@ async def history(session: AsyncSession, scope_id: str, params):
             append_row_event(row, "RETURN_STATE_OBSERVED", "state")
             if row.get("selected_face_work_id") and row.get("selected_step_id"):
                 append_row_event(row, "RETURN_FACE_SELECTED", "face")
-            if (
-                row.get("transport_task_id")
-                and row.get("client_request_id")
-                and row.get("caller")
-            ):
+            if row.get("transport_task_id") and row.get("client_request_id") and row.get("caller"):
                 append_row_event(row, "RETURN_TRANSPORT_LINKED", "transport")
             if row.get("consumed_outcome_revision") is not None:
                 append_row_event(row, "RETURN_OUTCOME_CONSUMED", "outcome")

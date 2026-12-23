@@ -335,9 +335,7 @@ async def history(session: AsyncSession, transport_task_id: str, params):
             "POSITION_CALLBACK": "POSITION_CALLBACK_RECEIVED",
         }.get(
             exchange.interaction_kind,
-            "HTTP_RESPONSE_OBSERVED"
-            if exchange.response_observed_at
-            else "SUBMISSION_RECONCILED",
+            "HTTP_RESPONSE_OBSERVED" if exchange.response_observed_at else "SUBMISSION_RECONCILED",
         )
         append_event(
             stable_id=f"exchange:{exchange.id}",

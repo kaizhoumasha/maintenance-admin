@@ -74,9 +74,7 @@ async def get_sorting_task_monitoring(
                 select(SortingTaskRecord.task_id)
                 .where(
                     SortingTaskRecord.work_line_id == workline_id,
-                    SortingTaskRecord.status.in_(
-                        ("QUEUED", "PREPARING", "EXECUTING")
-                    ),
+                    SortingTaskRecord.status.in_(("QUEUED", "PREPARING", "EXECUTING")),
                 )
                 .order_by(
                     case(
@@ -91,9 +89,7 @@ async def get_sorting_task_monitoring(
             )
             if task_id is None:
                 raise AppError(ErrorCode.NOT_FOUND, "SORTING 任务不存在")
-        return await sorting_task_query.read_monitoring(
-            session, task_id, workline_id=workline_id
-        )
+        return await sorting_task_query.read_monitoring(session, task_id, workline_id=workline_id)
 
 
 @router.put(

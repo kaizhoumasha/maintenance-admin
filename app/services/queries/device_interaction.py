@@ -237,8 +237,7 @@ async def _items(
         for row in await session.scalars(result_statement)
     )
     rows.extend(
-        _http(row, commands.get(row.command_code))
-        for row in await session.scalars(http_statement)
+        _http(row, commands.get(row.command_code)) for row in await session.scalars(http_statement)
     )
     for row in rows:
         row["sort_at"] = row.get("observed_at")
