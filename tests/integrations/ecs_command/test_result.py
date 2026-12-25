@@ -180,11 +180,131 @@ async def test_failed_result_ignores_error_notes_and_replays_original_digest(
     assert (await receive(extended("note") | {"result": "SUCCESS"})).status_code == 400
     different = original | {"error_detail": {"code": "E", "msg": "different failure"}}
     assert (await receive(different)).status_code == 409
+    from app.models import EcsCommand, EcsResultEvidence
+
     async with ecs.factory() as session:
         view = await ecs.service.get_command(
             session, owner=ecs.owner, command_code=command.command_code
         )
         assert view.result == original
+        evidence = await session.scalar(
+            select(EcsResultEvidence).where(
+                EcsResultEvidence.command_code == command.command_code,
+                EcsResultEvidence.semantic_digest == original_digest,
+            )
+        )
+        persisted = await session.get(EcsCommand, command.command_code)
+        assert evidence is not None
+        assert evidence.applied is True
+        assert evidence.effective_payload["error_detail"] == original["error_detail"]
+        assert persisted.status == "FAILED"
+
+
+async def test_failed_result_callback_is_concurrent_idempotent(ecs):
+    import asyncio
+
+    from app.integrations.ecs_command.lifecycle import EcsLifecycle
+    from app.integrations.ecs_command.protocol import PROTOCOL
+    from app.models import EcsResultEvidence
+    from app.reliable.store import MessageStore
+
+    async with ecs.factory.begin() as session:
+        command = await ecs.service.create(
+            session,
+            owner=ecs.owner,
+            call_key="k3",
+            device_code="D1",
+            timeout_ms=1000,
+            command=EcsMove(qty=1),
+        )
+    store = MessageStore(
+        ecs.factory, lifecycles={PROTOCOL: EcsLifecycle(ecs.service)}, records=history_records
+    )
+    claim = (await store.claim(1, ecs.targets))[0]
+    await store.before_send(claim, ecs.targets["ecs"])
+    body = {
+        "command_code": command.command_code,
+        "device_code": "D1",
+        "result": "FAILED",
+        "finish_time": 1,
+        "data": {"qty": 1},
+        "error_detail": {"code": "BUFFER_NOT_READY", "msg": "buffer is occupied"},
+    }
+
+    async def receive():
+        async with ecs.factory.begin() as session:
+            return await receive_ecs_result(session, json.dumps(body).encode(), ecs.service)
+
+    if ecs.engine.dialect.name == "postgresql":
+        replies = await asyncio.gather(receive(), receive())
+        assert [reply.status_code for reply in replies] == [200, 200]
+    else:
+        assert (await receive()).status_code == 200
+        assert (await receive()).status_code == 200
+
+    async with ecs.factory() as session:
+        evidence = list(
+            await session.scalars(
+                select(EcsResultEvidence).where(
+                    EcsResultEvidence.command_code == command.command_code
+                )
+            )
+        )
+        assert len(evidence) == 1
+        assert evidence[0].effective_payload["error_detail"]["code"] == "BUFFER_NOT_READY"
+
+
+async def test_failed_result_rejects_success_correction_and_keeps_reconciliation(ecs):
+    from app.integrations.ecs_command.lifecycle import EcsLifecycle
+    from app.integrations.ecs_command.protocol import PROTOCOL
+    from app.models import EcsCommand, EcsResultEvidence
+    from app.reliable.store import MessageStore
+
+    async with ecs.factory.begin() as session:
+        command = await ecs.service.create(
+            session,
+            owner=ecs.owner,
+            call_key="k4",
+            device_code="D1",
+            timeout_ms=1000,
+            command=EcsMove(qty=1),
+        )
+    store = MessageStore(
+        ecs.factory, lifecycles={PROTOCOL: EcsLifecycle(ecs.service)}, records=history_records
+    )
+    claim = (await store.claim(1, ecs.targets))[0]
+    await store.before_send(claim, ecs.targets["ecs"])
+
+    async def receive(body):
+        async with ecs.factory.begin() as session:
+            return await receive_ecs_result(session, json.dumps(body).encode(), ecs.service)
+
+    failed = {
+        "command_code": command.command_code,
+        "device_code": "D1",
+        "result": "FAILED",
+        "finish_time": 1,
+        "data": {"qty": 1},
+        "error_detail": {"code": "BUFFER_NOT_READY", "msg": "buffer is occupied"},
+    }
+    assert (await receive(failed)).status_code == 200
+    corrected = failed | {"result": "SUCCESS", "finish_time": 2}
+    corrected.pop("error_detail")
+    correction = await receive(corrected)
+    assert correction.status_code == 409
+    async with ecs.factory() as session:
+        persisted = await session.get(EcsCommand, command.command_code)
+        evidence = list(
+            await session.scalars(
+                select(EcsResultEvidence).where(
+                    EcsResultEvidence.command_code == command.command_code
+                )
+            )
+        )
+        assert persisted.status == "FAILED"
+        assert persisted.needs_reconciliation is True
+        assert len(evidence) == 2
+        assert sum(row.applied for row in evidence) == 1
 
 
 async def test_result_transaction_rollback_removes_evidence_and_projection(ecs):

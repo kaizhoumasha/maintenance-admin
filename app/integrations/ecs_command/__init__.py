@@ -15,7 +15,7 @@ from .declaration import compile_commands, ecs_command
 if TYPE_CHECKING:
     from .roles import RoleRoutes
     from .runtime import configure_ecs
-    from .service import CommandOwner, EcsCommands
+    from .service import CommandOwner, EcsCommands, UnsupportedEcsCommand
 
 
 def __getattr__(name):
@@ -24,6 +24,7 @@ def __getattr__(name):
         "configure_ecs": ".runtime",
         "CommandOwner": ".service",
         "EcsCommands": ".service",
+        "UnsupportedEcsCommand": ".service",
     }
     if name not in modules:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
@@ -36,6 +37,7 @@ __all__ = [
     "PROTOCOL_RETRY_WINDOW",
     "CommandOwner",
     "EcsCommands",
+    "UnsupportedEcsCommand",
     "RoleRoutes",
     "TriggerResult",
     "configure_ecs",

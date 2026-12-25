@@ -83,6 +83,7 @@ async def test_budget_stalls_after_n_definite_non_deliveries(storage, caplog):
     assert stalled.next_attempt_at is None and stalled.fail_reason is None
     assert stalled.delivery_uncertain is False
     assert stalled.request_raw == original and stalled.lease_id is None
+    assert await rig.store.claim(1, rig.targets) == ()
     assert "reliable stalled" in caplog.text
 
 

@@ -5,10 +5,9 @@ POSITION_ROLES = (
     ("LOWER_SOURCE", "下盖纸箱来源"),
     ("CARTON_INLET", "纸箱上料位"),
     ("CARTON_SCAN", "纸箱扫码位"),
-    ("PICKING_STATION", "取料位"),
+    ("WORK_POSITION", "人工工作位"),
     ("REMAINING_BUFFER", "余箱缓存位"),
     ("NG_BUFFER", "异常缓存位"),
-    ("OUTPUT_STATION", "投料结果位"),
 )
 
 DEFINITION = BusinessDefinition(
@@ -17,7 +16,8 @@ DEFINITION = BusinessDefinition(
     device_roles=(
         DeviceRole(role_key="ARM01", display_name="供箱机械臂"),
         DeviceRole(role_key="ARM02", display_name="开箱机械臂"),
-        DeviceRole(role_key="ARM03", display_name="取料机械臂"),
+        DeviceRole(role_key="WORK", display_name="人工工作位"),
+        DeviceRole(role_key="REMAINING_BUFFER", display_name="余料缓存位"),
     ),
     position_slots=tuple(
         PositionSlot(
@@ -36,5 +36,9 @@ DEFINITION = BusinessDefinition(
             "opening_machine.task.completed@v1",
         )
     )
-    + (InitialEntry(kind="ecs_event", name="SCAN_COMPLETED", device_role="ARM02"),),
+    + (
+        InitialEntry(kind="ecs_event", name="SCAN_COMPLETED", device_role="ARM02"),
+        InitialEntry(kind="ecs_event", name="CARTON_ARRIVED", device_role="WORK"),
+        InitialEntry(kind="ecs_event", name="CARTON_ARRIVED", device_role="REMAINING_BUFFER"),
+    ),
 )
