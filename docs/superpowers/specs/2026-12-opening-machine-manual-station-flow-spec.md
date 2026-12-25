@@ -17,6 +17,7 @@
 - WES 只与 ECS（开箱机）交互。ECS（开箱机）负责把载板需求转交 ECS（BUFFER）。
 - ARM01 提供对应盖型纸箱，SCAN1 提供箱码事件，ARM02 执行开箱。
 - 纸箱到达业务位置时，ECS 上报 `CARTON_ARRIVED`，WES 使用条码和箱号绑定纸箱。
+- 新箱扫码复用现有已注册的 `SCAN_COMPLETED` ECS 事件合同。该事件由开箱机业务按 `ARM02` 角色接收，现场的 `OP-STATION_SCAN1` 是设备绑定编码，不在本 SPEC 中新增第二个扫码处理器。
 - 尾单允许保留纸箱余料。第一种盖型的余料进入 `OP-BUFFER01`，另一种盖型的余料保留在 `OP-WORK01`。
 
 ## 2. 参与方与边界
@@ -195,7 +196,7 @@ sequenceDiagram
         else 需要新纸箱
             WES->>ECSM: PICK_AND_PUT<br/>device_code=OP-ARM01<br/>source.cover_type、target=OP-STATION_INPUT01
             ECSM-->>WES: HTTP ACK 200<br/>command_code
-            ECSM-->>WES: PICK_AND_PUT Result<br/>result、actual_qty、error_detail
+            ECSM-->>WES: PICK_AND_PUT Result<br/>result、error_detail（沿现有空结果合同）
             ECSM-->>WES: SCAN_COMPLETED<br/>device_code=OP-STATION_SCAN1<br/>barcode、source_command_code
             WES-->>ECSM: 事件 ACK 200
 
@@ -304,12 +305,12 @@ AT_WORK
 | `processed_qty` | WES | 当前纸箱已纳入结算的数量 |
 | `remaining_qty` | WES | 当前盖型工单尚未完成的数量 |
 | `max_get_layers` | WES → ECS | Buffer 需要准备的载板数量 |
-| `actual_qty` | ARM01 Result | 取箱动作结果字段，不直接作为物料数量 |
+| `actual_qty` | — | 本流程不使用该字段，ARM01 的 `PICK_AND_PUT` 结果沿现有空结果合同处理 |
 
 数量关系：
 
 ```text
-remaining_qty = planned_qty - processed_qty
+remaining_qty = cover_target_qty - cover_processed_qty
 ```
 
 纸箱库存扣减规则如下。
@@ -370,9 +371,9 @@ target_location=OP-WORK01
 1. WMS 工单接口的正式 operation 名称和字段。
 2. `planned_qty` 的单位是否固定为片数。
 3. `max_get_layers` 的单位是否为载板数量，以及 `planned_qty` 到 `max_get_layers` 的换算规则。
-4. `CARTON_LOAD_REQUEST` 的字段已按本 SPEC 固定。设备方仍需确认是否直接复用
+4. `CARTON_LOAD_REQUEST` 当前已在 WES 侧声明为正式命令，设备方仍需确认是否直接复用
    `OPEN_CARTON.max_get_layers` 的寄存器握手。
-5. `CARTON_LOAD_REQUEST` 是否需要 ECS（开箱机）向 WES 返回业务 Result。
+5. 对于不支持 `CARTON_LOAD_REQUEST` 的旧 ECS，WES 可沿现有兼容逻辑回退为 `OPEN_CARTON`。设备方仍需确认新命令是否需要独立业务 Result。
 6. 人工不记录数量时，当前实现采用 `CARTON_LOAD_REQUEST Result=SUCCESS` 作为计划结算依据。
    若现场要求以 Buffer ECS 的独立完成事实结算，需要增加对应 Result 或事件。
 7. `OP-WORK01` 和 `OP-BUFFER01` 同时有余箱时，哪一种盖型进入 `OP-BUFFER01`。当前规则采用“第一种盖型进入缓存，另一种盖型留在工作位”。
