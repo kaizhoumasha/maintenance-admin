@@ -38,6 +38,15 @@ class PickAndPut(BaseModel):
     target: OpeningLocation
 
 
+class _CartonCommandFields(BaseModel):
+    model_config = ConfigDict(strict=True, extra="ignore")
+
+    task_id: Annotated[str, Field(min_length=1)]
+    carton_id: Annotated[str, Field(min_length=1)]
+    product_code: Annotated[str, Field(min_length=1)]
+    cover_type: Annotated[str, Field(pattern="^(UPPER|LOWER)$")]
+
+
 @ecs_command(
     "OPEN_CARTON",
     device_roles=("ARM02",),
@@ -48,26 +57,61 @@ class PickAndPut(BaseModel):
     timeout_min_ms=1,
     timeout_max_ms=60000,
 )
-class OpenCarton(BaseModel):
-    model_config = ConfigDict(strict=True, extra="ignore")
-
-    carton_id: Annotated[str, Field(min_length=1)]
+class OpenCarton(_CartonCommandFields):
+    max_get_layers: Annotated[int, Field(strict=True, ge=1, le=1000)]
     source_command_code: Annotated[str, Field(min_length=1)]
 
 
 @ecs_command(
-    "PICK_LAYER_QUOTA",
-    device_roles=("ARM03",),
-    annex_id="opening_machine.pick_layer_quota",
+    "CARTON_LOAD_REQUEST",
+    device_roles=("ARM02",),
+    annex_id="opening_machine.carton_load_request",
     annex_version="1",
     result=OpeningResult,
     error=ErrorDetail,
     timeout_min_ms=1,
     timeout_max_ms=60000,
 )
-class PickLayerQuota(BaseModel):
+class CartonLoadRequest(_CartonCommandFields):
+    planned_qty: Annotated[int, Field(strict=True, ge=1, le=2000)]
+    max_get_layers: Annotated[int, Field(strict=True, ge=1, le=1000)]
+    source_command_code: Annotated[str, Field(min_length=1)]
+
+    def as_open_carton(self) -> OpenCarton:
+        """Return the compatible OPEN_CARTON payload for ECS versions without a load verb."""
+        return OpenCarton(**self.model_dump(exclude={"planned_qty"}))
+
+
+@ecs_command(
+    "MOVE_BACKWARD",
+    device_roles=("REMAINING_BUFFER",),
+    annex_id="opening_machine.move_backward",
+    annex_version="1",
+    result=OpeningResult,
+    error=ErrorDetail,
+    timeout_min_ms=1,
+    timeout_max_ms=60000,
+)
+class MoveBackward(BaseModel):
     model_config = ConfigDict(strict=True, extra="ignore")
 
     carton_id: Annotated[str, Field(min_length=1)]
-    max_layers: Annotated[int, Field(strict=True, ge=1, le=1000)]
-    source_command_code: Annotated[str, Field(min_length=1)]
+    source: OpeningLocation
+
+
+@ecs_command(
+    "TASK_COMPLETED",
+    device_roles=("REMAINING_BUFFER",),
+    annex_id="opening_machine.task_completed",
+    annex_version="1",
+    result=OpeningResult,
+    error=ErrorDetail,
+    timeout_min_ms=1,
+    timeout_max_ms=60000,
+)
+class TaskCompleted(BaseModel):
+    model_config = ConfigDict(strict=True, extra="ignore")
+
+    task_id: Annotated[str, Field(min_length=1)]
+    product_code: Annotated[str, Field(min_length=1)]
+    notice_operation_id: Annotated[str, Field(min_length=1)]

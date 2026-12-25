@@ -37,6 +37,10 @@ class CommandOwner:
             raise ValueError("invalid command owner")
 
 
+class UnsupportedEcsCommand(ValueError):
+    """The active device route cannot accept the declared command contract."""
+
+
 async def _resolve_source_event(session, owner_domain, source_event_receipt_id, trigger_result):
     if trigger_result is not None:
         parent = EcsCommand
@@ -126,7 +130,7 @@ class EcsCommands:
             route = await self.routes.resolve_declared(session, device_code, declaration)
             annex_key = (binding.annex_id, binding.annex_version)
             if annex_key != (route.annex_id, route.annex_version):
-                raise ValueError("declared command does not match active route annex")
+                raise UnsupportedEcsCommand("declared command does not match active route annex")
             models = self.annexes.get(annex_key)
             if models is None:
                 raise ValueError("confirmed annex required")
@@ -228,7 +232,7 @@ class EcsCommands:
         )
         route = await resolve_route()
         if route.device_code != device_code or task_type not in route.commands:
-            raise ValueError("route/device/action mismatch")
+            raise UnsupportedEcsCommand("route/device/action mismatch")
         if (
             not isinstance(route.retry_window, timedelta)
             or route.retry_window != PROTOCOL_RETRY_WINDOW
