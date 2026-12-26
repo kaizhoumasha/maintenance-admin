@@ -3,7 +3,9 @@ from app.businesses.opening_machine.mock_wms import (
     CARTON_VALIDATE,
     DISCREPANCY,
     SUPPLY_REPORT,
+    TASK_COMPLETED,
     TASK_STARTED,
+    TASK_SUBMIT,
     OpeningMachineWmsMock,
 )
 
@@ -20,7 +22,7 @@ def test_mock_wms_issues_and_confirms_start_once():
             "workline_code": "OPEN-LINE-01",
             "product_code": "548",
             "task_version": 1,
-            "execution_target_sets": 6,
+            "execution_target_sets": 5,
         },
     }
     assert mock.receive(message) == (200, "RECORDED", {})
@@ -40,7 +42,7 @@ def test_mock_wms_validates_carton_and_rejects_conflicting_replay():
                     "workline_code": "OPEN-LINE-01",
                     "product_code": "548",
                     "task_version": 1,
-                    "execution_target_sets": 6,
+                    "execution_target_sets": 5,
                 },
             }
         )[0]
@@ -72,6 +74,119 @@ def test_mock_wms_can_update_or_cancel_queued_tasks():
     assert cancelled["data"] == {"task_id": "OPEN-002"}
 
 
+def test_mock_wms_preserves_independent_upper_and_lower_targets():
+    mock = OpeningMachineWmsMock("OPEN-LINE-01", "548")
+    issued = mock.issue_task(
+        operation_id="issued-qty",
+        task_id="OPEN-QTY-001",
+        upper_qty=10,
+        lower_qty=6,
+    )
+    assert issued["data"]["requested_sets"] == 10
+    assert issued["data"]["upper_qty"] == 10
+    assert issued["data"]["lower_qty"] == 6
+
+    updated = mock.update_task(
+        operation_id="updated-qty",
+        task_id="OPEN-QTY-001",
+        upper_qty=12,
+        lower_qty=8,
+    )
+    assert updated["data"]["task_version"] == 2
+    assert updated["data"]["requested_sets"] == 12
+    assert updated["data"]["upper_qty"] == 12
+    assert updated["data"]["lower_qty"] == 8
+
+
+def test_mock_wms_submits_the_spec_operation_with_upper_and_lower_targets():
+    mock = OpeningMachineWmsMock("OPEN-LINE-01", "548")
+    submitted = mock.submit_task(
+        operation_id="submit-qty",
+        task_id="OPEN-SUBMIT-001",
+        upper_qty=10,
+        lower_qty=6,
+    )
+    assert submitted["operation"] == TASK_SUBMIT
+    assert submitted["data"]["upper_qty"] == 10
+    assert submitted["data"]["lower_qty"] == 6
+
+
+def test_mock_wms_carton_validation_returns_requested_outbound_quantity():
+    mock = OpeningMachineWmsMock("OPEN-LINE-01", "548")
+    mock.issue_task(operation_id="issued-planned", task_id="OPEN-PLANNED-001", requested_sets=5)
+    mock.receive(
+        {
+            "operation_id": "started-planned",
+            "operation": TASK_STARTED,
+            "data": {
+                "task_id": "OPEN-PLANNED-001",
+                "workline_code": "OPEN-LINE-01",
+                "product_code": "548",
+                "task_version": 1,
+                "execution_target_sets": 5,
+            },
+        }
+    )
+    status, code, data = mock.receive(
+        {
+            "operation_id": "validate-planned",
+            "operation": CARTON_VALIDATE,
+            "data": {
+                "task_id": "OPEN-PLANNED-001",
+                "carton_id": "U-PLANNED",
+                "expected_cover_type": "UPPER",
+                "barcode": "U-PLANNED-RAW",
+                "planned_qty": 7,
+            },
+        }
+    )
+    assert (status, code) == (200, "DECIDED")
+    assert data["outbound_qty"] == 7
+
+
+def test_mock_wms_spec_lifecycle_submit_start_supply_complete():
+    mock = OpeningMachineWmsMock("OPEN-LINE-01", "548")
+    submitted = mock.submit_task(
+        operation_id="e2e-submit",
+        task_id="OPEN-E2E-001",
+        upper_qty=10,
+        lower_qty=6,
+    )
+    assert submitted["operation"] == TASK_SUBMIT
+
+    started = {
+        "operation_id": "e2e-start",
+        "operation": TASK_STARTED,
+        "data": {
+            "task_id": "OPEN-E2E-001",
+            "workline_code": "OPEN-LINE-01",
+            "product_code": "548",
+            "task_version": 1,
+            "execution_target_sets": 10,
+        },
+    }
+    assert mock.receive(started) == (200, "RECORDED", {})
+    supply = {
+        "operation_id": "e2e-supply",
+        "operation": SUPPLY_REPORT,
+        "data": {
+            "task_id": "OPEN-E2E-001",
+            "product_code": "548",
+            "execution_target_sets": 10,
+            "upper": {"drawn_pcs": 10, "success_pcs": 10, "ng_pcs": 0},
+            "lower": {"drawn_pcs": 6, "success_pcs": 6, "ng_pcs": 0},
+        },
+    }
+    assert mock.receive(supply) == (200, "RECORDED", {})
+    completed = mock.complete_task(
+        operation_id="e2e-complete",
+        task_id="OPEN-E2E-001",
+        supply_report_operation_id="e2e-supply",
+    )
+    assert completed["operation"] == TASK_COMPLETED
+    assert completed["data"]["supply_report_operation_id"] == "e2e-supply"
+
+
 def test_mock_wms_deduplicates_supply_and_discrepancy_reports():
     mock = OpeningMachineWmsMock("OPEN-LINE-01", "548")
     mock.issue_task(operation_id="issued", task_id="OPEN-003", requested_sets=5)
@@ -83,7 +198,7 @@ def test_mock_wms_deduplicates_supply_and_discrepancy_reports():
             "workline_code": "OPEN-LINE-01",
             "product_code": "548",
             "task_version": 1,
-            "execution_target_sets": 6,
+            "execution_target_sets": 5,
         },
     }
     assert mock.receive(start)[0] == 200
@@ -93,7 +208,7 @@ def test_mock_wms_deduplicates_supply_and_discrepancy_reports():
         "data": {
             "task_id": "OPEN-003",
             "product_code": "548",
-            "execution_target_sets": 6,
+            "execution_target_sets": 5,
             "upper": {"drawn_pcs": 8, "success_pcs": 6, "ng_pcs": 2},
             "lower": {"drawn_pcs": 6, "success_pcs": 6, "ng_pcs": 0},
         },
@@ -127,11 +242,24 @@ def test_mock_wms_replays_the_same_completion_notification():
                     "workline_code": "OPEN-LINE-01",
                     "product_code": "548",
                     "task_version": 1,
-                    "execution_target_sets": 6,
+                    "execution_target_sets": 5,
                 },
             }
         )[0]
         == 200
+    )
+    mock.receive(
+        {
+            "operation_id": "supply-004",
+            "operation": SUPPLY_REPORT,
+            "data": {
+                "task_id": "OPEN-004",
+                "product_code": "548",
+                "execution_target_sets": 5,
+                "upper": {"drawn_pcs": 5, "success_pcs": 5, "ng_pcs": 0},
+                "lower": {"drawn_pcs": 5, "success_pcs": 5, "ng_pcs": 0},
+            },
+        }
     )
     first = mock.complete_task(
         operation_id="completed", task_id="OPEN-004", supply_report_operation_id="supply-004"

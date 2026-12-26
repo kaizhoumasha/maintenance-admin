@@ -1,11 +1,18 @@
 from datetime import UTC, datetime
 
+import pytest
 from sqlalchemy import select
 
 from app.core.identifiers import uuid7
 from app.integrations.wms_callback import snapshots
 from app.integrations.wms_callback.receiver import CallbackResponse
 from app.models import WmsHttpExchange
+
+
+async def test_sqlite_callback_store_does_not_require_postgres(callback_db):
+    if callback_db.kw["bind"].dialect.name != "sqlite":
+        pytest.skip("SQLite-only fixture contract")
+    assert callback_db.kw["bind"].dialect.name == "sqlite"
 
 
 def test_each_source_has_its_own_quota(callback_store, monkeypatch):

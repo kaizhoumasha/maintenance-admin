@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 TASK_ISSUED = "opening_machine.task.issued@v1"
+TASK_SUBMIT = "opening_machine.task.submit@v1"
 TASK_QUANTITY_UPDATED = "opening_machine.task.quantity_updated@v1"
 TASK_CANCELLED = "opening_machine.task.cancelled@v1"
 TASK_STARTED = "opening_machine.task.started@v1"
@@ -27,9 +28,12 @@ class _Task:
     product_code: str
     task_version: int
     requested_sets: int
+    upper_qty: int
+    lower_qty: int
     started: bool = False
     cancelled: bool = False
     execution_target_sets: int | None = None
+    supply_report_operation_id: str | None = None
 
 
 def _piece_counts(totals: dict[str, Any]) -> bool:
@@ -60,19 +64,24 @@ class OpeningMachineWmsMock:
         *,
         operation_id: str,
         task_id: str,
-        requested_sets: int,
+        requested_sets: int | None = None,
+        upper_qty: int | None = None,
+        lower_qty: int | None = None,
         task_version: int = 1,
         dispatch_sequence: int = 1,
         timestamp: int = 0,
     ) -> dict[str, Any]:
-        if (
-            not isinstance(requested_sets, int)
-            or isinstance(requested_sets, bool)
-            or requested_sets <= 0
-        ):
-            raise ValueError("requested_sets must be a positive integer")
+        requested_sets, upper_qty, lower_qty = self._normalize_quantities(
+            requested_sets, upper_qty, lower_qty
+        )
         self._tasks[task_id] = _Task(
-            task_id, self.workline_code, self.product_code, task_version, requested_sets
+            task_id,
+            self.workline_code,
+            self.product_code,
+            task_version,
+            requested_sets,
+            upper_qty,
+            lower_qty,
         )
         return self._envelope(
             operation_id,
@@ -83,6 +92,8 @@ class OpeningMachineWmsMock:
                 "workline_code": self.workline_code,
                 "product_code": self.product_code,
                 "requested_sets": requested_sets,
+                "upper_qty": upper_qty,
+                "lower_qty": lower_qty,
                 "task_version": task_version,
                 "dispatch_sequence": dispatch_sequence,
             },
@@ -97,7 +108,11 @@ class OpeningMachineWmsMock:
         timestamp: int = 0,
     ) -> dict[str, Any]:
         task = self._tasks[task_id]
-        if not task.started or task.cancelled:
+        if (
+            not task.started
+            or task.cancelled
+            or task.supply_report_operation_id != supply_report_operation_id
+        ):
             raise ValueError("task is not ready for completion")
         return self._envelope(
             operation_id,
@@ -110,20 +125,32 @@ class OpeningMachineWmsMock:
             },
         )
 
+    def submit_task(self, **kwargs) -> dict[str, Any]:
+        """Emit the SPEC task.submit operation while retaining the issued-task helper."""
+        envelope = self.issue_task(**kwargs)
+        envelope["operation"] = TASK_SUBMIT
+        return envelope
+
     def update_task(
-        self, *, operation_id: str, task_id: str, requested_sets: int, timestamp: int = 0
+        self,
+        *,
+        operation_id: str,
+        task_id: str,
+        requested_sets: int | None = None,
+        upper_qty: int | None = None,
+        lower_qty: int | None = None,
+        timestamp: int = 0,
     ) -> dict[str, Any]:
         task = self._tasks[task_id]
-        if (
-            task.started
-            or task.cancelled
-            or not isinstance(requested_sets, int)
-            or isinstance(requested_sets, bool)
-            or requested_sets <= 0
-        ):
+        if task.started or task.cancelled:
             raise ValueError("task is no longer mutable")
+        requested_sets, upper_qty, lower_qty = self._normalize_quantities(
+            requested_sets, upper_qty, lower_qty
+        )
         task.task_version += 1
         task.requested_sets = requested_sets
+        task.upper_qty = upper_qty
+        task.lower_qty = lower_qty
         return self._envelope(
             operation_id,
             TASK_QUANTITY_UPDATED,
@@ -132,6 +159,8 @@ class OpeningMachineWmsMock:
                 "task_id": task_id,
                 "task_version": task.task_version,
                 "requested_sets": requested_sets,
+                "upper_qty": upper_qty,
+                "lower_qty": lower_qty,
             },
         )
 
@@ -173,12 +202,14 @@ class OpeningMachineWmsMock:
                 return 409, "CONFLICT", {"reason_code": "IDEMPOTENCY_CONFLICT"}
             status, code, response = original[1]
             return status, "DUPLICATE", response
-        result = self._handle(operation, data)
+        result = self._handle(operation, data, operation_id=operation_id)
         if result[0] != 503:
             self._replies[operation_id] = (digest, result)
         return result
 
-    def _handle(self, operation: str, data: dict[str, Any]) -> tuple[int, str, dict[str, Any]]:
+    def _handle(
+        self, operation: str, data: dict[str, Any], *, operation_id: str
+    ) -> tuple[int, str, dict[str, Any]]:
         if operation == TASK_STARTED:
             task = self._tasks.get(data.get("task_id"))
             target = data.get("execution_target_sets")
@@ -192,7 +223,7 @@ class OpeningMachineWmsMock:
                 task.started
                 or task.cancelled
                 or data.get("task_version") != task.task_version
-                or target != task.requested_sets + task.requested_sets % 2
+                or target != task.requested_sets
             ):
                 return 409, "CONFLICT", {"reason_code": "OPENING_BINDING_MISMATCH"}
             task.started = True
@@ -209,6 +240,14 @@ class OpeningMachineWmsMock:
                 or not data["carton_id"]
                 or not isinstance(data.get("barcode"), str)
                 or not data["barcode"]
+                or (
+                    "planned_qty" in data
+                    and (
+                        not isinstance(data["planned_qty"], int)
+                        or isinstance(data["planned_qty"], bool)
+                        or data["planned_qty"] <= 0
+                    )
+                )
             ):
                 return 200, "DECIDED", {"decision": "REJECT", "reason_code": "INVALID_DATA"}
             return (
@@ -221,6 +260,9 @@ class OpeningMachineWmsMock:
                     "cover_type": data["expected_cover_type"],
                     "material_code": f"{data['expected_cover_type']}-{self.product_code}",
                     "available_pcs": 22 if data["expected_cover_type"] == "UPPER" else 16,
+                    "outbound_qty": data.get(
+                        "planned_qty", 22 if data["expected_cover_type"] == "UPPER" else 16
+                    ),
                 },
             )
         if operation == REPLENISHMENT:
@@ -245,6 +287,7 @@ class OpeningMachineWmsMock:
                 totals = data.get(side)
                 if not isinstance(totals, dict) or not _piece_counts(totals):
                     return 422, "REJECTED", {"reason_code": "INVALID_DATA"}
+            task.supply_report_operation_id = operation_id
             return 200, "RECORDED", {}
         if operation == DISCREPANCY:
             task = self._tasks.get(data.get("task_id"))
@@ -271,3 +314,22 @@ class OpeningMachineWmsMock:
             "timestamp": timestamp,
             "data": data,
         }
+
+    @staticmethod
+    def _normalize_quantities(
+        requested_sets: int | None, upper_qty: int | None, lower_qty: int | None
+    ) -> tuple[int, int, int]:
+        values = (requested_sets, upper_qty, lower_qty)
+        if any(
+            value is not None
+            and (not isinstance(value, int) or isinstance(value, bool) or value <= 0)
+            for value in values
+        ):
+            raise ValueError("quantities must be positive integers")
+        if requested_sets is None:
+            if upper_qty is None or lower_qty is None:
+                raise ValueError("requested_sets or both upper_qty and lower_qty are required")
+            requested_sets = max(upper_qty, lower_qty)
+        upper_qty = requested_sets if upper_qty is None else upper_qty
+        lower_qty = requested_sets if lower_qty is None else lower_qty
+        return requested_sets, upper_qty, lower_qty

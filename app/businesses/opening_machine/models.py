@@ -13,9 +13,13 @@ class OpeningTask(Base):
             "state IN ('QUEUED','STARTING','STARTED','COMPLETED','CANCELLED')", name="state"
         ),
         CheckConstraint(
-            "requested_sets > 0 AND (execution_target_sets IS NULL OR "
-            "(execution_target_sets > 0 AND execution_target_sets % 2 = 0))",
+            "requested_sets > 0 AND (execution_target_sets IS NULL OR execution_target_sets > 0)",
             name="quantities",
+        ),
+        CheckConstraint(
+            "(upper_qty IS NULL OR upper_qty > 0) AND (lower_qty IS NULL OR lower_qty > 0) "
+            "AND upper_processed_qty >= 0 AND lower_processed_qty >= 0",
+            name="cover_quantities",
         ),
         UniqueConstraint("task_id", name="task_id"),
         Index("opening_machine_task_pending_idx", "pending", "id"),
@@ -36,6 +40,12 @@ class OpeningTask(Base):
     started_message_id: Mapped[int | None] = mapped_column(BigInteger)
     upper_carton_id: Mapped[str | None] = mapped_column(String(128))
     lower_carton_id: Mapped[str | None] = mapped_column(String(128))
+    upper_qty: Mapped[int | None] = mapped_column(BigInteger)
+    lower_qty: Mapped[int | None] = mapped_column(BigInteger)
+    upper_processed_qty: Mapped[int] = mapped_column(BigInteger, server_default="0")
+    lower_processed_qty: Mapped[int] = mapped_column(BigInteger, server_default="0")
+    supply_report_operation_id: Mapped[str | None] = mapped_column(String(36))
+    supply_report_message_id: Mapped[int | None] = mapped_column(BigInteger)
     completed_operation_id: Mapped[str | None] = mapped_column(String(36))
 
 
@@ -44,7 +54,10 @@ class OpeningCarton(Base):
     __table_args__ = (
         CheckConstraint("cover_type IN ('UPPER','LOWER')", name="cover_type"),
         CheckConstraint("available_pcs >= 0", name="available_pcs"),
-        CheckConstraint("state IN ('AVAILABLE','RESERVED','CONSUMED')", name="state"),
+        CheckConstraint("location IN ('OP-WORK01','OP-BUFFER01')", name="location"),
+        CheckConstraint(
+            "state IN ('AVAILABLE','AT_WORK','CACHED','RESERVED','CONSUMED')", name="state"
+        ),
         UniqueConstraint("carton_id", name="carton_id"),
     )
 
@@ -55,6 +68,8 @@ class OpeningCarton(Base):
     cover_type: Mapped[str] = mapped_column(String(8))
     barcode: Mapped[str] = mapped_column(String(512))
     available_pcs: Mapped[int] = mapped_column(BigInteger)
+    location: Mapped[str] = mapped_column(String(64), server_default="OP-WORK01")
+    source_command_code: Mapped[str | None] = mapped_column(String(36))
     state: Mapped[str] = mapped_column(String(16), server_default="AVAILABLE")
 
 
@@ -87,7 +102,10 @@ class OpeningAction(Base):
     __tablename__ = "opening_machine_action"
     __table_args__ = (
         CheckConstraint(
-            "kind IN ('PICK_AND_PUT','OPEN_CARTON','PICK_LAYER_QUOTA','EXCEPTION_NOTIFY')",
+            "kind IN ("
+            "'PICK_AND_PUT','OPEN_CARTON','CARTON_LOAD_REQUEST','MOVE_BACKWARD',"
+            "'TASK_COMPLETED','EXCEPTION_NOTIFY'"
+            ")",
             name="kind",
         ),
         CheckConstraint("state IN ('PENDING','SENT','APPLIED','FAILED')", name="state"),

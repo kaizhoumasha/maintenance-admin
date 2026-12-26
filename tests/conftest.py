@@ -194,7 +194,8 @@ async def postgres_tables():
 @pytest.fixture(params=["sqlite", "postgres"])
 async def callback_db(request, tmp_path, monkeypatch, sqlite_tables):
     if request.param == "postgres":
-        engine = create_async_engine(request.getfixturevalue("pg_url"))
+        pg_url = request.getfixturevalue("pg_url")
+        engine = create_async_engine(pg_url)
         async with engine.begin() as connection:
             from app.models import CallbackReceipt, ReliableMessage, TransportTask
 

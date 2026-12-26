@@ -20,6 +20,8 @@ async def accept(ctx: CallbackContext, payload: TaskCompleted):
         raise Conflict({"task_id": payload.task_id, "reason_code": "STATE_CONFLICT"})
     if task.state != "STARTED" or task.product_code != payload.product_code:
         raise Conflict({"task_id": payload.task_id, "reason_code": "STATE_CONFLICT"})
+    if task.supply_report_operation_id != payload.supply_report_operation_id:
+        raise Conflict({"task_id": payload.task_id, "reason_code": "REFERENCE_CONFLICT"})
     if not await ctx.session.scalar(
         select(OpeningSupplyEntry.id).where(
             OpeningSupplyEntry.task_id == task.task_id,
@@ -28,6 +30,7 @@ async def accept(ctx: CallbackContext, payload: TaskCompleted):
     ):
         raise Conflict({"task_id": payload.task_id, "reason_code": "REFERENCE_CONFLICT"})
     task.completed_operation_id = ctx.operation_id
+    task.state = "COMPLETED"
     task.pending = True
     return {"task_id": payload.task_id}
 

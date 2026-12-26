@@ -15,8 +15,12 @@ from tests.helpers import run_alembic
 
 
 def upgrade_postgres_to_head(url):
+    upgrade_postgres_revision(url, "head")
+
+
+def upgrade_postgres_revision(url, revision):
     result = subprocess.run(
-        [sys.executable, "-m", "alembic", "upgrade", "head"],
+        [sys.executable, "-m", "alembic", "upgrade", revision],
         env={**os.environ, "DATABASE_URL": url},
         capture_output=True,
         text=True,
