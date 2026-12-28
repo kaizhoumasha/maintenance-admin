@@ -1642,10 +1642,12 @@ async def test_opening_http_delivery_waits_and_recovers_without_reissuing(
         )
         return wire
 
-    async def result(command, *, failed=False):
+    async def result(command, *, failed=False, data=None):
         body = {"result": "SUCCESS"}
         if failed:
             body = {"result": "FAILED", "error_detail": {"code": "BUFFER_BUSY", "msg": "occupied"}}
+        if data is not None:
+            body["data"] = data
         return await peer.post(f"/mock/commands/{command['command_code']}/result", json=body)
 
     async def event(command, device, **data):
@@ -1721,8 +1723,8 @@ async def test_opening_http_delivery_waits_and_recovers_without_reissuing(
                 assert (await session.scalar(select(OpeningCarton))).available_pcs == 22
             assert (await operator.post(task_path + "/complete")).status_code == 409
             return
-        assert (await result(load)).status_code == 200
-        assert (await result(load)).status_code == 200
+        assert (await result(load, data={"actual_qty": qty})).status_code == 200
+        assert (await result(load, data={"actual_qty": qty})).status_code == 200
         await advance()
         if cover == "UPPER":
             await waiting()
@@ -1730,6 +1732,8 @@ async def test_opening_http_delivery_waits_and_recovers_without_reissuing(
         await advance()
 
     async def complete(task_path):
+        import asyncio
+
         report = await send("opening_machine.task.supply_report@v1")
         await advance()
         status = (await operator.get(task_path)).json()
@@ -1739,8 +1743,11 @@ async def test_opening_http_delivery_waits_and_recovers_without_reissuing(
         await advance()
         close = await send("TASK_COMPLETED")
         await waiting()
-        assert (await result(close)).status_code == 200
-        await advance()
+        assert (await result(close, data={"ready_for_next_task": False})).status_code == 200
+        if callback_db.kw["bind"].dialect.name == "postgresql":
+            assert sorted(await asyncio.gather(advance(), advance())) == [0, 1]
+        else:
+            await advance()
 
     await complete(task_path)
     async with callback_db() as session:

@@ -14,6 +14,10 @@ class OpeningResult(BaseModel):
     model_config = ConfigDict(strict=True, extra="ignore")
 
 
+class CartonLoadResult(OpeningResult):
+    actual_qty: Annotated[int, Field(strict=True, ge=0)] | None = None
+
+
 class OpeningLocation(BaseModel):
     model_config = ConfigDict(strict=True, extra="ignore")
 
@@ -73,7 +77,7 @@ class OpenCarton(_CartonCommandFields):
     device_roles=("ARM02",),
     annex_id="opening_machine.carton_load_request",
     annex_version="1",
-    result=OpeningResult,
+    result=CartonLoadResult,
     error=ErrorDetail,
     timeout_min_ms=1,
     timeout_max_ms=60000,
