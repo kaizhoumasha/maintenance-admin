@@ -95,7 +95,7 @@ curl --json "{\"device_code\":\"MOCK-SCAN1\",\"data\":{\"source_command_code\":\
 | `INVALID_OUTBOUND_DECISION`、`CARTON_ALREADY_REGISTERED`、`OUTBOUND_DELIVERY_FAILED` | 分别核对校验结果、重复纸箱或已终止的投递。暂时性 503 沿原请求重试 |
 | `CARTON_VALIDATION_CONFLICT` | 另一供箱动作已为同箱码申请出库。核对两线扫码记录和 WMS 原请求，禁止再次申请出库。若升级前已有多个在途请求，暂停自动开箱 |
 | `ACTION_RESULT_CONFLICT` | 供箱、开箱、取料或回推命令的回执待核对。保留原命令，不重复扣量。末次取料结算后、创建汇总前出现冲突时保留已结算数量，暂停发送供料汇总 |
-| `LEGACY_SUPPLY_UNCONFIRMED` | 历史工单双侧数量已满足，但原动作未结、结果冲突或供料证据不完整。保留工作线，核对原命令和汇总记录 |
+| `LEGACY_SUPPLY_UNCONFIRMED` | 历史工单汇总或工作位余箱复用缺少结算证据。按箱号核对末次取料、原工单扣量和 ECS Result。末两次取料同毫秒且无法判定先后时暂停复用 |
 | `MULTIPLE_ACTIVE_TASKS` | 同线存在多张已启动或待收尾工单。核对原启动、在途动作和收尾记录。系统继续结算原回执，恢复唯一执行工单前不新增供箱或取料 |
 | `LEGACY_CACHE_UNCONFIRMED` | 即使已标记为 `CACHED`，若历史余箱的原取料命令、成功回执、数量或动作顺序无法核实，也暂停准入和回推。核对缓存位条码、原工单和最后一次移动，禁止用新箱替代或重复扣量 |
 | `AMBIGUOUS_OPENING_ACTION` | 同一工单有多个未结动作。保留原命令，核对在途纸箱和设备执行记录，禁止自动补箱 |
@@ -103,7 +103,7 @@ curl --json "{\"device_code\":\"MOCK-SCAN1\",\"data\":{\"source_command_code\":\
 | `SUPPLY_REPORT_UNCONFIRMED` | 已收完成通知，但原汇总尚未发出、明确被拒绝或缺少投递依据。保留明细及工作线，核对原请求 |
 | `CLOSE_RESULT_CONFLICT` | 消费收尾结果时发现原命令待核对，保持工作线占用，禁止启动下一单 |
 
-WMS 拒绝和原纸箱移除两项事实可乱序到达。两者齐备后解除该次条码占用，允许重新供箱并以新请求校验，保留原校验和移除记录。WES 不主动发送未确认的 NG 退箱指令。当前没有通过 MOCK 强制解除拒绝或收尾冲突的入口。
+WMS 拒绝和原纸箱移除两项事实可乱序到达。两者齐备后解除该次条码占用，允许重新供箱并以新请求校验，保留原校验和移除记录。历史供箱动作已扫码且 pending 已清除时，仍按原供箱命令保留首次移除凭据。若开箱或取料已登记，迟到移除会触发 REMOVAL_OUTBOUND_CONFLICT，暂停后续调度和工作线释放。已登记命令仍可能执行，须核对 ECS 实物动作及原回执。WES 不主动发送未确认的 NG 退箱指令。当前没有通过 MOCK 强制解除拒绝或收尾冲突的入口。
 
 - 用 `PUT /mock/available?value=false` 令 ECS 拒收新投递，再设为 true，观察原命令重投。WMS 可用带令牌的 `PUT /api/v1/dev/mock-wms/mode` 切换 `{"mode":"unavailable"}` 和 `{"mode":"accept"}`，该开关影响同一进程全部 WMS MOCK 请求。
 - 延迟扫码或到位时，确认后续命令未下发。补发匹配的事件后继续；重复提交同一成功 Result 不应重复扣量。

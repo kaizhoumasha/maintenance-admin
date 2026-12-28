@@ -1,7 +1,16 @@
 """Independent opening-machine business facts and pending work."""
 
-from sqlalchemy import JSON, BigInteger, CheckConstraint, Index, String, UniqueConstraint, text
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy import (
+    JSON,
+    BigInteger,
+    CheckConstraint,
+    Index,
+    String,
+    UniqueConstraint,
+    select,
+    text,
+)
+from sqlalchemy.orm import Mapped, aliased, mapped_column
 
 from app.models.base import Base
 
@@ -125,3 +134,17 @@ class OpeningAction(Base):
     device_code: Mapped[str] = mapped_column(String(128))
     request_data: Mapped[dict] = mapped_column(JSON)
     pending: Mapped[bool] = mapped_column(server_default=text("true"))
+
+    @classmethod
+    def has_carton_successor(cls):
+        """Old workers cleared pending before the scan or arrival was consumed."""
+        successor = aliased(cls)
+        return (
+            select(successor.id)
+            .where(
+                successor.task_id == cls.task_id,
+                successor.kind.in_(("OPEN_CARTON", "CARTON_LOAD_REQUEST")),
+                successor.carton_id == cls.carton_id,
+            )
+            .exists()
+        )

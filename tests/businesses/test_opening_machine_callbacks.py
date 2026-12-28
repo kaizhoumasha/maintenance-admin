@@ -3037,3 +3037,129 @@ async def test_removal_without_rejection_never_releases_pick(
             "REMOVAL_OUTBOUND_CONFLICT" if scanned else "REMOVAL_UNCONFIRMED"
         )
     assert not await line.store.claim(1, line.targets)
+
+
+@pytest.mark.parametrize("source", ["input", "missing"])
+@pytest.mark.parametrize("evidence", ["open_only", "quantity", "conflict", "tie", "valid"])
+async def test_upgrade_checks_prior_load_before_reusing_work_tail(
+    opening_line, callback_store, callback_client, source, evidence
+):
+    from app.businesses.opening_machine.models import OpeningCarton
+
+    line = opening_line
+    await _start_with_tail_boxes(
+        line,
+        callback_store,
+        callback_client,
+        cache_evidence="unrelated" if evidence == "valid" else evidence,
+    )
+    await _migrate_opening(callback_store, "downgrade", "om_task_completed_20261224")
+    async with callback_store.begin() as db:
+        upper = await db.scalar(select(OpeningCarton).where(OpeningCarton.carton_id == "UPPER"))
+        upper.state, upper.available_pcs = "CONSUMED", 0
+        lower = await db.scalar(select(OpeningCarton).where(OpeningCarton.carton_id == "LOWER"))
+        load = await db.scalar(select(OpeningAction))
+        lower.location, lower.state = "OP-WORK01", "AT_WORK"
+        lower.source_command_code = (
+            load.request_data["source_command_code"] if source == "input" else None
+        )
+        if evidence == "tie":
+            # The suffix cannot order two settlements in the same millisecond.
+            db.add(
+                OpeningAction(
+                    id=load.id[:13] + str(uuid7())[13:],
+                    task_id=load.task_id,
+                    carton_id=load.carton_id,
+                    kind=load.kind,
+                    sequence_no=2,
+                    state="APPLIED",
+                    action_ref=str(uuid7()),
+                    command_code=str(uuid7()),
+                    device_code=load.device_code,
+                    request_data=load.request_data,
+                    pending=False,
+                )
+            )
+    await _migrate_opening(callback_store, "upgrade", "head")
+    await _scan_concurrently(line, callback_store)
+    if evidence == "valid":
+        await line.deliver("task.started")
+        await _scan_concurrently(line, callback_store)
+        wire = await line.finish("CARTON_LOAD_REQUEST")
+        assert (wire["params"]["carton_id"], wire["params"]["planned_qty"]) == ("LOWER", 6)
+    else:
+        async with callback_store() as db:
+            first = await db.scalar(select(OpeningTask).where(OpeningTask.task_id == "first"))
+            assert (first.state, first.wait_reason) == ("QUEUED", "LEGACY_SUPPLY_UNCONFIRMED")
+            assert (
+                await db.scalar(
+                    select(OpeningCarton.available_pcs).where(OpeningCarton.carton_id == "LOWER")
+                )
+                == 6
+            )
+    assert not await line.store.claim(1, line.targets)
+
+
+@pytest.mark.parametrize("decision", ["unrequested", "reject", "allow", "opened"])
+async def test_removal_survives_legacy_pick_and_committed_open(
+    opening_line, callback_store, callback_client, decision
+):
+    import asyncio
+
+    line = opening_line
+    code = (await _issued_pick(line, callback_client))["command_code"]
+    if decision != "unrequested":
+        await _opening_event(callback_store, "SCAN1", code, "U001")
+        await line.service.scan_pending()
+        await line.deliver("carton.validate", scenario="reject" if decision == "reject" else None)
+    if decision == "opened":
+        await line.service.scan_pending()
+    else:
+        await _migrate_opening(callback_store, "downgrade", "om_task_completed_20261224")
+        async with callback_store.begin() as db:
+            pick = await db.scalar(select(OpeningAction))
+            pick.state, pick.pending, pick.carton_id = "APPLIED", False, "U001"
+            pick.request_data = {k: v for k, v in pick.request_data.items() if k != "barcode"}
+        await _migrate_opening(callback_store, "upgrade", "head")
+
+    async def removed(stamp):
+        await _station_event(
+            line,
+            callback_store,
+            "NG",
+            "REJECTED_CARTON_REMOVED",
+            dict(location="STATION_INPUT01", source_command_code=code),
+            stamp,
+        )
+
+    async def first_receipt():
+        async with callback_store() as db:
+            pick = await db.scalar(select(OpeningAction).where(OpeningAction.command_code == code))
+            return pick.request_data["removal_receipt"]
+
+    await removed(1)
+    receipt = await first_receipt()
+    assert receipt
+    if callback_store.kw["bind"].dialect.name == "postgresql":
+        await asyncio.gather(removed(1), removed(2), line.service.scan_pending())
+    else:
+        await removed(1)
+        await removed(2)
+    await _scan_concurrently(line, callback_store)
+    await _scan_concurrently(line, callback_store)
+    assert await first_receipt() == receipt
+    if decision == "reject":
+        assert (await line.finish("PICK_AND_PUT"))["command_code"] != code
+    else:
+        if decision == "opened":
+            # Finish the original frozen command. Do not manufacture a replacement.
+            original = await line.finish("OPEN_CARTON")
+            await _opening_event(callback_store, "WORK", original["command_code"], "U001", "UPPER")
+            await _scan_concurrently(line, callback_store)
+        async with callback_store() as db:
+            task = await db.scalar(select(OpeningTask))
+            assert task.pending and task.wait_reason == (
+                "REMOVAL_UNCONFIRMED" if decision == "unrequested" else "REMOVAL_OUTBOUND_CONFLICT"
+            )
+            assert task.upper_processed_qty == 0
+    assert not await line.store.claim(1, line.targets)
