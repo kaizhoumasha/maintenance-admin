@@ -4,7 +4,7 @@
 
 ## 现场接入边界
 
-MOCK 固化四项 P0 合同。`OPEN_CARTON` 成功即整箱出库，`CARTON_LOAD_REQUEST` 的 `data.actual_qty`（如返回）必须等于 `planned_qty`，纸箱到位事件只有 `CARTON_ARRIVED`。`TASK_COMPLETED` 成功 Result 省略 `ready_for_next_task` 时按旧合同视为可接下一单，显式 `false` 时保持等待，不释放工作线。
+MOCK 固化四项 P0 合同。`OPEN_CARTON` 成功即整箱出库，`CARTON_LOAD_REQUEST` 的 `data.actual_qty`（如返回）必须等于 `planned_qty`，纸箱到位事件只有 `CARTON_ARRIVED`。`TASK_COMPLETED` 按现有 ECS 合同处理，成功 Result 即完成收尾并释放工作线，Result 可为空对象，未知扩展字段不会改变该事实。
 
 本地 MOCK 演练独立取料命令扩展，现场 v1.19 仅声明开箱时传载板数量。**设备方确认前不得把 MOCK 配置复制到实机。** 在途物理命令先停止新增并与设备核对，旧 outbox 的既有投递不会因下述准入检查而自动撤销。无新增数据库迁移。API、发送进程和业务 worker 使用同一部署配置，变更配置需重启对应进程。
 

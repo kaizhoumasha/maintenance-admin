@@ -1385,11 +1385,6 @@ class OpeningMachineService:
             return
         result_status = command.result.get("result")
         if result_status == "SUCCESS":
-            details = command.result.get("data") or {}
-            if details.get("ready_for_next_task") is False:
-                task.wait_reason = "CLOSE_NOT_READY"
-                task.pending = True
-                return
             task.wait_reason = None
             action.state = "APPLIED"
             action.pending = False

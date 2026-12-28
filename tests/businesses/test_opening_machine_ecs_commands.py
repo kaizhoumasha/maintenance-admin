@@ -7,7 +7,6 @@ from app.businesses.opening_machine.ecs_command import (
     OpenCarton,
     OpeningLocation,
     PickAndPut,
-    TaskCompletedResult,
 )
 from app.integrations.ecs_command import compile_commands
 from scripts.opening_ecs_mock import Outcome
@@ -105,11 +104,6 @@ def test_opening_ecs_mock_result_can_carry_frozen_contract_data():
         {"result": "SUCCESS", "data": {"actual_qty": 5, "ready_for_next_task": False}}
     )
     assert outcome.data == {"actual_qty": 5, "ready_for_next_task": False}
-    assert TaskCompletedResult.model_validate({}).ready_for_next_task is True
-    assert (
-        TaskCompletedResult.model_validate({"ready_for_next_task": False}).ready_for_next_task
-        is False
-    )
 
 
 @pytest.mark.parametrize(
