@@ -143,6 +143,7 @@ class OpeningAction(Base):
             select(successor.id)
             .where(
                 successor.task_id == cls.task_id,
+                successor.id != cls.id,
                 successor.kind.in_(("OPEN_CARTON", "CARTON_LOAD_REQUEST")),
                 successor.carton_id == cls.carton_id,
             )

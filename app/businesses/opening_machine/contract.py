@@ -14,3 +14,4 @@ class LineContract(BaseModel):
     completion_device: str = Field(min_length=1)
     pcs_per_board: int = Field(ge=1, le=2000)
     exception_notify: bool = False
+    report_carton_opened: bool = False

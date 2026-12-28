@@ -39,6 +39,7 @@ class _Session:
             "ARM01": "OP-ARM01",
             "ARM02": "OP-ARM02",
             "CARTON_SCAN": "OP-STATION_SCAN1",
+            "NG_BUFFER": "OP-NG",
             "WORK": "OP-WORK01",
             "REMAINING_BUFFER": "OP-BUFFER01",
             **self.line.device_bindings,
@@ -389,6 +390,8 @@ async def test_scan_pending_moves_cached_carton_after_work_position_is_empty():
     owner.upper_processed_qty = 2
     load = SimpleNamespace(
         id="load-1",
+        task_id=owner.task_id,
+        state="APPLIED",
         command_code=cached.source_command_code,
         pending=False,
         request_data=dict(
@@ -401,10 +404,12 @@ async def test_scan_pending_moves_cached_carton_after_work_position_is_empty():
     )
 
     class CacheSession(_CartonProgressSession):
-        async def execute(self, query):
-            if query.column_descriptions[0]["name"] == "OpeningAction":
-                return SimpleNamespace(one_or_none=lambda: (load, owner))
-            return await super().execute(query)
+        async def scalar(self, query):
+            if query.column_descriptions[0]["name"] == "OpeningTask":
+                return owner
+            if query.column_descriptions[0]["name"] == "OpeningAction" and self._scalar_calls:
+                return load
+            return await super().scalar(query)
 
     session = CacheSession(task, line, None, cached)
     result = SimpleNamespace(

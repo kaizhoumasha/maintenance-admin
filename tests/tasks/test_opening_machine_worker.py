@@ -81,6 +81,7 @@ def observe_tick(task, state, **kwargs):
                         pcs_per_board=2,
                         load_contract="OPEN_ONLY_THEN_LOAD_RESULT_AFTER_TRANSFER",
                         exception_notify=True,
+                        report_carton_opened=True,
                     )
                 }
             ),
@@ -250,6 +251,9 @@ async def test_opening_worker_recovers_deliveries_and_consumes_two_orders(openin
         await success(code)
         await until(task, lambda row: row.state == "COMPLETED" and not row.pending)
 
+    async def first_status():
+        return (await api.get(tasks + "/first")).raise_for_status().json()
+
     (await peer.put("/mock/available?value=false")).raise_for_status()
     await submit("first", 1, 5, 3)
     original = await until(outage)
@@ -273,7 +277,16 @@ async def test_opening_worker_recovers_deliveries_and_consumes_two_orders(openin
             (await api.put(mode, json={"mode": "accept"})).raise_for_status()
         opened, params = await next_command("OPEN_CARTON")
         assert params["carton_id"] == cover
+        assert cover not in (await first_status())["outbound_cartons"]
         await success(opened)
+        await success(opened)
+        status = await until(
+            first_status, lambda row, cover=cover: cover in row["outbound_cartons"]
+        )
+        outbound = status["outbound_cartons"][cover]
+        assert outbound["command_code"] == opened
+        assert outbound["outbound_qty"] == (22 if cover == "UPPER" else 16)
+        assert len(await commands()) == index
         await event(
             opened, "MOCK-ROLL", "OP-BUFFER_BEFORE_WORK", cover, carton_id=cover, cover_type=cover
         )
@@ -327,6 +340,7 @@ async def test_opening_worker_recovers_deliveries_and_consumes_two_orders(openin
     assert (params["carton_id"], params["planned_qty"]) == ("UPPER", 17)
     await success(load)
     await complete("second", 17, 13)
+    assert not (await second_status())["outbound_cartons"]
     assert len(await commands()) == index
     async with factory() as session:
         boxes = (await session.scalars(select(OpeningCarton))).all()
