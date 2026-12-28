@@ -17,6 +17,7 @@ async def accept(ctx: CallbackContext, payload: TaskRef):
     ):
         raise Conflict({"task_id": payload.task_id, "reason_code": "ACTION_EXISTS"})
     task.state = "CANCELLED"
+    task.wait_reason = None
     task.pending = False
     return {"task_id": payload.task_id}
 

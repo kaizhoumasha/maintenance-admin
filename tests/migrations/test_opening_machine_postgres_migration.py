@@ -61,7 +61,7 @@ async def test_opening_machine_postgres_migrates_from_baseline_to_head(pg_url):
                     await connection.scalar(
                         text("SELECT version_num FROM enterprise_backend.alembic_version")
                     )
-                    == "om_task_completed_20261224"
+                    == "om_wait_reason_20261227"
                 )
                 task_columns = set(
                     (
@@ -77,6 +77,7 @@ async def test_opening_machine_postgres_migrates_from_baseline_to_head(pg_url):
                 assert {
                     "upper_qty",
                     "lower_qty",
+                    "wait_reason",
                     "upper_processed_qty",
                     "lower_processed_qty",
                 } <= task_columns
@@ -130,7 +131,7 @@ async def test_opening_machine_sqlite_migration_matches_final_contract(tmp_path)
     try:
         async with engine.connect() as connection:
             assert await connection.scalar(text("SELECT version_num FROM alembic_version")) == (
-                "om_task_completed_20261224"
+                "om_wait_reason_20261227"
             )
             columns = set(
                 (
@@ -140,6 +141,7 @@ async def test_opening_machine_sqlite_migration_matches_final_contract(tmp_path)
             assert {
                 "upper_qty",
                 "lower_qty",
+                "wait_reason",
                 "upper_processed_qty",
                 "lower_processed_qty",
             } <= {row["name"] for row in columns}

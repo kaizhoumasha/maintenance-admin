@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 
 TASK_ISSUED = "opening_machine.task.issued@v1"
@@ -30,6 +31,8 @@ class _Task:
     requested_sets: int
     upper_qty: int
     lower_qty: int
+    dispatch_sequence: int = 1
+    completed_operation_id: str | None = None
     started: bool = False
     cancelled: bool = False
     execution_target_sets: int | None = None
@@ -59,6 +62,67 @@ class OpeningMachineWmsMock:
     _tasks: dict[str, _Task] = field(default_factory=dict)
     _replies: dict[str, tuple[str, tuple[int, str, dict[str, Any]]]] = field(default_factory=dict)
 
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    _outgoing: dict[tuple, dict] = field(default_factory=dict)
+
+    _pending: dict[str, tuple[tuple, dict]] = field(default_factory=dict)
+
+    def task_status(self, task_id: str) -> dict:
+        return asdict(self._tasks[task_id])
+
+    def prepare(self, action: str, task_id: str, operation_id: str, timestamp: int, **values):
+        """Stage a local operator action without changing the peer until WES accepts it."""
+        operation_ref = (task_id, action, values.get("task_version"))
+        previous = self._outgoing.get(operation_ref)
+        task = self._tasks.get(task_id)
+        if previous is not None:
+            if any(previous["data"].get(k) != v for k, v in values.items()):
+                raise ValueError("conflicting task operation")
+            return previous, None
+        if task_id in self._pending:
+            pending_key, pending = self._pending[task_id]
+            if pending_key != operation_ref or any(
+                pending["data"].get(k) != v for k, v in values.items()
+            ):
+                raise ValueError("retry the unresolved operation first")
+            operation_id, timestamp = pending["operation_id"], pending["timestamp"]
+        staged = OpeningMachineWmsMock(self.workline_code, self.product_code)
+        if task is not None:
+            staged._tasks[task_id] = replace(task)
+        common = dict(operation_id=operation_id, task_id=task_id, timestamp=timestamp)
+        if action == "submit":
+            if task is not None:
+                raise ValueError("task exists")
+            envelope = staged.submit_task(**common, **values)
+        elif task is None:
+            raise KeyError(task_id)
+        elif action == "update":
+            if values.pop("task_version") != task.task_version + 1:
+                raise ValueError("unexpected task version")
+            envelope = staged.update_task(**common, **values)
+        elif action == "cancel":
+            envelope = staged.cancel_task(**common)
+        elif action == "complete":
+            if not task.supply_report_operation_id:
+                raise ValueError("missing supply report")
+            envelope = staged.complete_task(
+                **common, supply_report_operation_id=task.supply_report_operation_id
+            )
+            staged._tasks[task_id].completed_operation_id = operation_id
+        else:
+            raise ValueError("unknown operation")
+        self._pending[task_id] = operation_ref, envelope
+        return envelope, (operation_ref, staged._tasks[task_id])
+
+    def finish_delivery(self, envelope, change, status: int):
+        if change is None or status >= 500 or status in (408, 429):
+            return
+        key, task = change
+        del self._pending[task.task_id]
+        if status in (200, 202):
+            self._tasks[task.task_id] = task
+            self._outgoing[key] = envelope
+
     def issue_task(
         self,
         *,
@@ -82,6 +146,7 @@ class OpeningMachineWmsMock:
             requested_sets,
             upper_qty,
             lower_qty,
+            dispatch_sequence=dispatch_sequence,
         )
         return self._envelope(
             operation_id,
@@ -201,6 +266,8 @@ class OpeningMachineWmsMock:
             if original[0] != digest:
                 return 409, "CONFLICT", {"reason_code": "IDEMPOTENCY_CONFLICT"}
             status, code, response = original[1]
+            if status >= 400 or operation == CARTON_VALIDATE:
+                return original[1]
             return status, "DUPLICATE", response
         result = self._handle(operation, data, operation_id=operation_id)
         if result[0] != 503:
@@ -287,6 +354,13 @@ class OpeningMachineWmsMock:
                 totals = data.get(side)
                 if not isinstance(totals, dict) or not _piece_counts(totals):
                     return 422, "REJECTED", {"reason_code": "INVALID_DATA"}
+            if not task.started or task.cancelled or task.supply_report_operation_id is not None:
+                return 409, "CONFLICT", {"reason_code": "STATE_CONFLICT"}
+            if (data["upper"]["drawn_pcs"], data["lower"]["drawn_pcs"]) != (
+                task.upper_qty,
+                task.lower_qty,
+            ):
+                return 409, "CONFLICT", {"reason_code": "STATE_CONFLICT"}
             task.supply_report_operation_id = operation_id
             return 200, "RECORDED", {}
         if operation == DISCREPANCY:

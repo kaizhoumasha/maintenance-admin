@@ -10,7 +10,8 @@ from app.businesses.opening_machine.ecs_event.carton_arrived import (
     CartonArrivedData,
     carton_arrived,
 )
-from app.businesses.opening_machine.models import OpeningCarton, OpeningTask
+from app.businesses.opening_machine.models import OpeningAction, OpeningCarton, OpeningTask
+from app.models import WorkLine
 from tests.migration_helpers import isolated_schema_database
 
 
@@ -22,9 +23,33 @@ class _Session:
         return self.values.pop(0)
 
 
-def _context(session, notes):
+def _line():
+    return WorkLine(
+        id=101, line_code="OPEN-LINE-01", line_name="Opening", business_code="opening_machine"
+    )
+
+
+def _applied(task_id, carton_id, kind, code):
+    return OpeningAction(
+        id=code,
+        task_id=task_id,
+        carton_id=carton_id,
+        kind=kind,
+        sequence_no=1,
+        state="APPLIED",
+        action_ref=code,
+        command_code=code,
+        device_code="TEST",
+        request_data={},
+        pending=kind == "MOVE_BACKWARD",
+    )
+
+
+def _context(session, notes, role="WORK"):
     return SimpleNamespace(
         session=session,
+        work_line_id=101,
+        device_role=role,
         note=lambda reason_code, **detail: notes.append((reason_code, detail)),
     )
 
@@ -43,7 +68,9 @@ async def test_carton_arrived_at_work_updates_location_and_task_binding():
     notes = []
 
     await carton_arrived(
-        _context(_Session(carton, task), notes),
+        _context(
+            _Session(carton, _applied("NEW-TASK", "C-001", "MOVE_BACKWARD", "move-1"), task), notes
+        ),
         CartonArrivedData(
             location="OP-WORK01",
             carton_id="C-001",
@@ -142,9 +169,13 @@ async def test_carton_arrived_persists_cache_state_in_database(tmp_path, sqlite_
         session_factory = async_sessionmaker(engine, expire_on_commit=False)
 
         async with session_factory.begin() as session:
+            session.add(_line())
+            session.add(_applied("TASK-CACHE", "C-CACHE", "CARTON_LOAD_REQUEST", "pick-cache"))
             session.add(
                 OpeningTask(
                     id="task-row-cache",
+                    state="STARTED",
+                    upper_processed_qty=5,
                     task_id="TASK-CACHE",
                     workline_code="OPEN-LINE-01",
                     product_code="548",
@@ -157,6 +188,7 @@ async def test_carton_arrived_persists_cache_state_in_database(tmp_path, sqlite_
             session.add(
                 OpeningCarton(
                     id="carton-row-cache",
+                    source_command_code="pick-cache",
                     carton_id="C-CACHE",
                     task_id="TASK-CACHE",
                     product_code="548",
@@ -171,7 +203,7 @@ async def test_carton_arrived_persists_cache_state_in_database(tmp_path, sqlite_
         notes = []
         async with session_factory.begin() as session:
             await carton_arrived(
-                _context(session, notes),
+                _context(session, notes, "REMAINING_BUFFER"),
                 CartonArrivedData(
                     location="OP-BUFFER01",
                     carton_id="C-CACHE",
@@ -211,6 +243,16 @@ async def test_carton_arrived_rejects_second_carton_in_same_business_location(
         async with session_factory.begin() as session:
             session.add_all(
                 [
+                    _line(),
+                    OpeningTask(
+                        id="task-occupied",
+                        task_id="TASK-OCCUPIED",
+                        workline_code="OPEN-LINE-01",
+                        product_code="548",
+                        task_version=1,
+                        requested_sets=4,
+                        dispatch_sequence=1,
+                    ),
                     OpeningCarton(
                         id="carton-row-occupied",
                         carton_id="C-OCCUPIED",
@@ -239,7 +281,7 @@ async def test_carton_arrived_rejects_second_carton_in_same_business_location(
         notes = []
         async with session_factory.begin() as session:
             await carton_arrived(
-                _context(session, notes),
+                _context(session, notes, "REMAINING_BUFFER"),
                 CartonArrivedData(
                     location="OP-BUFFER01",
                     carton_id="C-SECOND",
@@ -271,8 +313,22 @@ async def test_postgres_carton_arrived_serializes_same_location_callbacks(pg_url
         async with session_factory.begin() as session:
             session.add_all(
                 [
+                    _line(),
+                    _applied(
+                        "TASK-CONCURRENT-1",
+                        "C-CONCURRENT-1",
+                        "MOVE_BACKWARD",
+                        "move-TASK-CONCURRENT-1",
+                    ),
+                    _applied(
+                        "TASK-CONCURRENT-2",
+                        "C-CONCURRENT-2",
+                        "MOVE_BACKWARD",
+                        "move-TASK-CONCURRENT-2",
+                    ),
                     OpeningTask(
                         id="task-concurrent-1",
+                        state="STARTED",
                         task_id="TASK-CONCURRENT-1",
                         workline_code="OPEN-LINE-01",
                         product_code="548",
@@ -283,6 +339,7 @@ async def test_postgres_carton_arrived_serializes_same_location_callbacks(pg_url
                     ),
                     OpeningTask(
                         id="task-concurrent-2",
+                        state="STARTED",
                         task_id="TASK-CONCURRENT-2",
                         workline_code="OPEN-LINE-01",
                         product_code="548",

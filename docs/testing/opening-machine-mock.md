@@ -1,0 +1,114 @@
+# 开箱机本地 HTTP 联调
+
+仅使用隔离的本地 PostgreSQL 和 Redis。WES API、Celery worker、Beat 和 ECS MOCK 在同一台机器运行。WMS MOCK 提供独立工单 API，复用 WES 的 local 进程，操作通过 ASGI 调用正式 `/api/v1/wms/events`。WES 向 WMS 投递请求、向 ECS 下发命令以及 ECS 回调 WES 都走 HTTP。两个 MOCK 的状态都在内存中，使用单个 API worker，联调中不要热重载。进程重启后请使用干净的测试库和新的工单号。
+
+## 启动
+
+各终端使用同一套本地配置，确认 `DATABASE_URL`、`REDIS_URL`、`JWT_SECRET_KEY` 已配置。不要使用现场库。以下目标配置仅用于独立联调环境。
+
+```sh
+export ENVIRONMENT=local
+export RELIABLE_TARGETS='{"targets":{"wms-transport":{"base_url":"http://127.0.0.1:8000","protocol":"wms-transport"},"wms-facts":{"base_url":"http://127.0.0.1:8000","protocol":"wms-facts"},"wms-decisions":{"base_url":"http://127.0.0.1:8000","protocol":"wms-decisions"}}}'
+uv run alembic upgrade head
+# 下列四条命令分别在独立终端运行
+uv run python -m scripts.opening_ecs_mock --prepare-line --port 18081 --wes-port 8000
+uv run uvicorn app.main:app --host 127.0.0.1 --port 8000
+uv run celery -A app.tasks.celery_app worker -l info
+uv run celery -A app.tasks.celery_app beat -l info
+```
+
+`--prepare-line` 在 local 库中创建 OPEN-MOCK-01 和四台回环设备。配置相同可重复运行，已有绑定冲突时拒绝覆盖。WMS MOCK 使用产品 548，上盖整箱 22 片，下盖整箱 16 片。
+
+## 工单操作
+
+用拥有 `dev:ecs:send_real` 权限的本地账号登录，将访问令牌放入环境变量 TOKEN。可在 WES 的 /docs 操作，或执行下列命令。
+
+```sh
+tasks=http://127.0.0.1:8000/api/v1/dev/opening-machine/wms/tasks
+ecs=http://127.0.0.1:18081/mock
+curl -H "Authorization: Bearer $TOKEN" --json '{"task_id":"HTTP-001","upper_qty":5,"lower_qty":3,"dispatch_sequence":1}' "$tasks"
+curl -H "Authorization: Bearer $TOKEN" "$tasks/HTTP-001"
+curl "$ecs/commands"
+```
+
+启动前可用 `PUT /{task_id}/quantities` 提交 `{"task_version":2,"upper_qty":8,"lower_qty":4}`，版本每次递增 1。也可用 `POST /{task_id}/cancel` 取消。若要测试这两个操作，可先暂停 worker。相同请求重试复用操作号，出现暂时故障后应先重试原请求。
+
+## 手动驱动 ECS
+
+从命令列表读取当前 command_code，替换下例 CODE。每条命令收到 ACK 后仍需单独回传 Result。需要事件时再发送 event，source_command_code 使用对应命令号。
+
+```sh
+curl --json '{"result":"SUCCESS"}' "$ecs/commands/$CODE/result"
+curl --json "{\"device_code\":\"MOCK-ARM02\",\"data\":{\"source_command_code\":\"$CODE\",\"location\":\"OP-STATION_SCAN1\",\"barcode\":\"BOX-UPPER\"}}" "$ecs/commands/$CODE/event"
+```
+
+| 命令 | 成功后需要的事件 |
+| --- | --- |
+| PICK_AND_PUT | 发送上述扫码事件，下盖换用新条码 BOX-LOWER |
+| OPEN_CARTON | MOCK-WORK 上报到达 OP-WORK01 |
+| CARTON_LOAD_REQUEST | 第一种盖型有余箱且需要让位时，由 MOCK-BUFFER 上报到达 OP-BUFFER01。最后一箱留在工作位 |
+| MOVE_BACKWARD | MOCK-WORK 上报缓存箱已到达 OP-WORK01 |
+| TASK_COMPLETED | 无，等待 WES 消费成功 Result 释放工作线 |
+
+工作位到达的 event 请求示例，按实际命令替换来源、条码和盖型。缓存位到达需同步更换设备、位置，并在 data 中加 `"buffer_no":1`。
+
+```json
+{"device_code":"MOCK-WORK","data":{"source_command_code":"原命令号","location":"OP-WORK01","carton_id":"BOX-UPPER","barcode":"BOX-UPPER","cover_type":"UPPER"}}
+```
+
+工单查询出现 supply_report_operation_id 后执行 `curl -X POST -H "Authorization: Bearer $TOKEN" "$tasks/HTTP-001/complete"`，再回传 TASK_COMPLETED 成功。第二单改用 HTTP-002、序号 2、上盖 17、下盖 13，应先取工作位下盖，再回推上盖并取完，无须新开箱。
+
+## 异常与恢复
+
+升级到 `om_wait_reason_20261227` 后，工单查询的 `wes_wait_reason` 返回 WES 当前记录的等待原因。普通的设备回执等待也可能返回空值，不能据此判定任务完成。
+
+| 等待原因 | 处理方式 |
+| --- | --- |
+| `BOTH_POSITIONS_OCCUPIED` | 两处均有余箱，工作位取料后仍有余料且还需另一盖型。未启动的工单保持排队，可按 WMS 实际需求改量或取消。历史已启动工单保留原启动记录，暂停新增取料。核对两处实际余量与位置，解除阻塞后自动复查 |
+| `CARTON_PRODUCT_MISMATCH` | 余箱产品与新工单不同，启动前核对换型及清场 |
+| `OUTBOUND_REJECTED` | WMS 明确拒绝出库，保留原扫码、校验引用和拒绝原因，等待核对 |
+| `INVALID_OUTBOUND_DECISION`、`CARTON_ALREADY_REGISTERED`、`OUTBOUND_DELIVERY_FAILED` | 分别核对校验结果、重复纸箱或已终止的投递。暂时性 503 沿原请求重试 |
+| `ACTION_RESULT_CONFLICT` | 供箱、开箱、取料或回推命令的回执待核对。保留原命令，不扣量、不推进后续动作 |
+| `LEGACY_SUPPLY_UNCONFIRMED` | 历史工单双侧数量已满足，但原动作未结、结果冲突或供料证据不完整。保留工作线，核对原命令和汇总记录 |
+| `MULTIPLE_ACTIVE_TASKS` | 同线存在多张已启动或待收尾工单。核对原启动、在途动作和收尾记录。系统继续结算原回执，恢复唯一执行工单前不新增供箱或取料 |
+| `LEGACY_CACHE_UNCONFIRMED` | 历史余箱的原取料命令、成功回执、数量或动作顺序无法核实。核对缓存位条码、原工单和最后一次移动，禁止用新箱替代或重复扣量 |
+| `AMBIGUOUS_OPENING_ACTION` | 同一工单有多个未结动作。保留原命令，核对在途纸箱和设备执行记录，禁止自动补箱 |
+| `LOAD_QUANTITY_EXCEEDED` | 单箱计划取料超过 2000 片。余箱在启动前拦截，可改量或取消。已启动工单保留原箱及关联请求，等待核对，不自动拆单 |
+| `SUPPLY_REPORT_UNCONFIRMED` | 已收完成通知，但原汇总尚未发出、明确被拒绝或缺少投递依据。保留明细及工作线，核对原请求 |
+| `CLOSE_RESULT_CONFLICT` | 消费收尾结果时发现原命令待核对，保持工作线占用，禁止启动下一单 |
+
+ECS 退箱合同确认前，拒绝出库后不自动开箱、退箱或补箱。当前没有通过 MOCK 强制解除拒绝或收尾冲突的入口。
+
+- 用 `PUT /mock/available?value=false` 令 ECS 拒收新投递，再设为 true，观察原命令重投。WMS 可用带令牌的 `PUT /api/v1/dev/mock-wms/mode` 切换 `{"mode":"unavailable"}` 和 `{"mode":"accept"}`，该开关影响同一进程全部 WMS MOCK 请求。
+- 延迟扫码或到位时，确认后续命令未下发。补发匹配的事件后继续；重复提交同一成功 Result 不应重复扣量。
+- 取料失败时发送 `{"result":"FAILED","error_detail":{"code":"BUFFER_BUSY","msg":"occupied"}}`。对 EXCEPTION_NOTIFY 可回传 `{"result":"SUCCESS","clearance":{"resolution":"CLEARED","operator_note":"checked"}}`。清除报警后仍需核对原任务，原命令再报 SUCCESS 返回 409。请在独立用例中验证此分支。
+
+设置独立的 TEST_DATABASE_URL 后运行 `uv run pytest -n0 -q tests/businesses/test_opening_machine_callbacks.py -k http`。测试在两个回环 HTTP 服务间传输，显式驱动可靠投递和待办推进，不依赖 Celery 定时调度。
+
+## 跨版本余箱与分页验证
+
+在独立 PostgreSQL 测试库运行以下用例。测试会在临时库中切换迁移版本，不要对现场库执行降级。
+
+```sh
+uv run pytest -n0 -q tests/businesses/test_opening_machine_callbacks.py -k 'upgrade or consecutive_orders or waiting_orders'
+```
+
+- 旧版先记录缓存到位再完成扣量时，纸箱可能保留 `OP-BUFFER01` 和 `AT_WORK`。WES 在调度前核验原取料动作、成功回执及结算数量，只恢复缓存状态。首单上盖 22 片取走 10 片，下单取完工作位下盖后应回推剩余 12 片上盖，不再向 ARM01 请求新上盖。
+- 旧纸箱缺少来源命令时，缓存事件仍须引用真实取料命令。只有原请求使用该工单号作为旧版来源且其他证据一致时才自动恢复。不要把工单号填入 ECS 到位事件代替命令号。
+- 每轮扫描按工单 ID 分页，每页默认 100 条，独立提交。前 100 条持续等待时，后续页仍应处理已有收尾和其他工作线的任务。重复唤醒不应新增第二条收尾命令。
+
+## 持续运行的 worker 与 Beat 整机回归
+
+给 `TEST_DATABASE_URL` 配置可创建临时数据库的独立 PostgreSQL 测试账号，给 `TEST_REDIS_URL` 配置独立 Redis 测试实例或当前测试道专用的 Redis 库。两者缺一会跳过测试。不要指向业务库。无需预先启动 API、worker、Beat 或 ECS MOCK。
+
+```sh
+uv run pytest -n0 -q -rs tests/tasks/test_opening_machine_worker.py
+```
+
+测试在临时 PostgreSQL 库上执行真实迁移，启动独立的 WES API、ECS MOCK、Celery solo worker 和一个 Beat 进程。WMS MOCK 仍由 WES API 单进程托管。测试只启用开箱机的原 5 秒计划，使用独立队列和随机回环端口。测试通过 HTTP 下单、控制故障和发送回调，由 API 内置 Sender 投递，worker 推进业务。测试端不调用业务推进或投递方法。
+
+- 首单让 ECS 接收命令和 WMS 纸箱校验分别返回 503，恢复后核对原请求。扫码延迟时，等 worker 成功执行一次 Beat 任务，再确认没有提前开箱。
+- 首单取上盖 5 片、下盖 3 片，核对重复回执和两处余量。第二单先提交上盖 17 片、下盖 5 片，确认两个位置占用时工单保持排队。将下盖目标改为 13 片并递增版本后，先用工作位下盖 13 片，再回推上盖 17 片。回位成功后跨一次定时推进仍须等待到位事件。核对两单完成、两箱耗尽和工作线释放。
+- 最后用新工单模拟供箱失败。清除报警后，同命令再报成功应返回 409，任务仍待核对，不扣数量、不提交汇总。
+
+每次运行的 pytest 临时目录中保留 api.log、ecs.log、worker.log 和 beat.log。测试结束后自动停止子进程，清理专用队列和临时业务库。Redis 中 API 的限流键按原 TTL 到期。

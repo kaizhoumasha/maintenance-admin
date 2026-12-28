@@ -35,6 +35,7 @@ class OpeningTask(Base):
     dispatch_sequence: Mapped[int] = mapped_column(BigInteger)
     state: Mapped[str] = mapped_column(String(16), server_default="QUEUED")
     pending: Mapped[bool] = mapped_column(server_default=text("true"))
+    wait_reason: Mapped[str | None] = mapped_column(String(64))
     source_event_receipt_id: Mapped[int | None] = mapped_column(BigInteger)
     started_operation_id: Mapped[str | None] = mapped_column(String(36))
     started_message_id: Mapped[int | None] = mapped_column(BigInteger)

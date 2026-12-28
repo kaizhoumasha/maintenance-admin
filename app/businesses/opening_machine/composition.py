@@ -1,5 +1,6 @@
 from .definition import DEFINITION as DEFINITION
 from .ecs_command import CartonLoadRequest, MoveBackward, OpenCarton, PickAndPut, TaskCompleted
+from .request.opening_machine_carton_validate_v1 import CartonValidate
 from .request.opening_machine_task_started_v1 import TaskStarted
 from .request.opening_machine_task_supply_report_v1 import TaskSupplyReport
 
@@ -27,4 +28,4 @@ PROGRESSION = "scan_pending"
 def build_service(capabilities):
     from .service import OpeningMachineService
 
-    return OpeningMachineService(capabilities, TaskStarted, TaskSupplyReport)
+    return OpeningMachineService(capabilities, TaskStarted, TaskSupplyReport, CartonValidate)

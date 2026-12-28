@@ -94,7 +94,8 @@ async def _answer(
                 status_code, code, extra, timestamp = answer
         opening_mock = getattr(request.app.state, "opening_machine_wms_mock", None)
         if opening_mock is not None and sent.get("operation", "").startswith("opening_machine."):
-            status_code, code, extra = opening_mock.receive(sent)
+            async with opening_mock.lock:
+                status_code, code, extra = opening_mock.receive(sent)
     else:
         status_code, code, extra = _FAILURES[mode]
     return JSONResponse(

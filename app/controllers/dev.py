@@ -81,6 +81,7 @@ def include_dev_routers(
     _load_dev_modules()
     from app.controllers.dev_ecs_command import ecs_command_router, mock_router
     from app.controllers.dev_ecs_event import ecs_event_router
+    from app.controllers.dev_opening_machine import router as opening_router
 
     app.include_router(ecs_command_router(command_bindings), prefix=prefix)
     app.include_router(ecs_event_router(read_business=read_business), prefix=prefix)
@@ -95,8 +96,10 @@ def include_dev_routers(
             settings.XRAY_WMS_MOCK_TARGETS, settings.XRAY_RETURN_RACKS
         )
     from app.businesses.opening_machine.mock_wms import OpeningMachineWmsMock
+    from app.services.opening_mock import LINE
 
-    app.state.opening_machine_wms_mock = OpeningMachineWmsMock("OPEN-LINE-01", "548")
+    app.state.opening_machine_wms_mock = OpeningMachineWmsMock(LINE, "548")
+    app.include_router(opening_router, prefix=prefix)
     app.include_router(mock_wms_router, prefix=prefix)
     app.include_router(callback_router, prefix=prefix)
     app.include_router(registry_router, prefix=prefix)

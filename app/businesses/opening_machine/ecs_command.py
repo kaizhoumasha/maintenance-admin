@@ -7,6 +7,8 @@ from pydantic import BaseModel, ConfigDict, Field
 from app.integrations.ecs_command import ecs_command
 from app.integrations.ecs_command.contracts import ErrorDetail
 
+MAX_LOAD_PCS = 2000
+
 
 class OpeningResult(BaseModel):
     model_config = ConfigDict(strict=True, extra="ignore")
@@ -73,7 +75,7 @@ class OpenCarton(_CartonCommandFields):
     timeout_max_ms=60000,
 )
 class CartonLoadRequest(_CartonCommandFields):
-    planned_qty: Annotated[int, Field(strict=True, ge=1, le=2000)]
+    planned_qty: Annotated[int, Field(strict=True, ge=1, le=MAX_LOAD_PCS)]
     max_get_layers: Annotated[int, Field(strict=True, ge=1, le=1000)]
     source_command_code: Annotated[str, Field(min_length=1)]
 
