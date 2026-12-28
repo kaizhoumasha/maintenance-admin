@@ -26,20 +26,19 @@ async def removed(ctx: EcsEventContext, payload: RejectedCartonRemoved) -> None:
             .where(
                 WorkLine.id == ctx.work_line_id,
                 OpeningTask.state == "STARTED",
-                OpeningTask.wait_reason == "OUTBOUND_REJECTED",
                 OpeningAction.kind == "PICK_AND_PUT",
-                OpeningAction.state == "APPLIED",
-                OpeningAction.pending.is_(True),
+                OpeningAction.state.in_(("SENT", "APPLIED")),
+                OpeningAction.carton_id.is_(None) | OpeningAction.pending.is_(True),
                 OpeningAction.command_code == payload.source_command_code,
             )
             .with_for_update()
         )
     ).one_or_none()
-    if row is None or row[0].request_data.get("validation_error") != "OUTBOUND_REJECTED":
+    if row is None or row[0].request_data.get("removed"):
         ctx.note("OPENING_REMOVAL_NOT_ELIGIBLE")
         return
     pick, task = row
-    pick.request_data = {**pick.request_data, "removed": True, "removal_receipt": ctx.receipt_id}
-    pick.pending = False
-    task.wait_reason = None
+    if pick.request_data.get("removal_receipt") is None:
+        # The worker joins this fact with the original WMS decision under lock.
+        pick.request_data = {**pick.request_data, "removal_receipt": ctx.receipt_id}
     task.pending = True

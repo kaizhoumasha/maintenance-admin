@@ -10,13 +10,14 @@
 2. 过渡位绑定 BEFORE_WORK，退箱位绑定 NG_BUFFER。STATION_A 至 STATION_F 按实际事件源绑定。A/B 缺箱、C/D 满架、E/F 废料满通过 station.event_report 通知 WMS，不据此推断补料已完成。缺箱事件需原 start_operation_id。
 3. OPENING_ECS_LINES 以工作线编码为键。仅在供应商保证 OPEN_CARTON 不送板、CARTON_LOAD_REQUEST 只送一次板且其成功 Result 代表本次转移完成后，才可按下例声明 load_contract。pcs_per_board 为确认后的每板片数，计划数保持原值，载板数向上取整。completion_device 必须是该线绑定的 COMPLETION 或 REMAINING_BUFFER 设备，须核实支持 TASK_COMPLETED。EXCEPTION_NOTIFY 为可选扩展，默认不发送。
 4. OP-BUFFER01 只允许 buffer_no=1。MOVE_BACKWARD 线上只传 source，箱号保存在本地动作。到位原始命令由原 OPEN_CARTON 保存的 source_command_code 核实，当前动作另行核验。ECS 与 WES 须同步 UTC 毫秒时钟。早于当前动作或不能唯一定位的来源进入核对，不因收到 HTTP 200 直接认定到位。
-5. 新增的扫码、过渡位和退箱设备会改变本地 MOCK 绑定。已有旧测试线需使用新的隔离库重建，准备脚本不会覆盖旧配置。
+5. 升级时，只有保留旧版供箱请求结构（顶层盖型、BIN 来源不含盖型和箱型）的在途动作才允许原工作线 ARM02 报扫码。新供箱动作必须由独立扫码站上报。准入暂停期间保留原回执，不派发新的物理动作。
+6. 新增的扫码、过渡位和退箱设备会改变本地 MOCK 绑定。已有旧测试线需使用新的隔离库重建，准备脚本不会覆盖旧配置。
 
 ### 回调接入
 
 v1.19 未定义签名串。以下是本项目提供的可选对接约定，设备方或可信网关需先验证样本。生产网络仍通过网关限制来源并使用 TLS。仓库 nginx 示例默认拒绝回调，请在独立站点配置中只放行可信来源，禁止直接暴露后端。
 
-- ECS_CALLBACK_SIGNERS 为设备编码到 app_id 和 app_secret 的 JSON 映射。密钥至少 32 个字符，由密钥管理服务注入，不放入文档或仓库。非 local 工作线准入检查所有绑定设备是否均已配置。只有列入映射的设备启用此验签，其他业务原有接入规则保持不变。
+- ECS_CALLBACK_SIGNERS 为设备编码到 app_id 和 app_secret 的 JSON 映射。密钥至少 32 个字符，由密钥管理服务注入，不放入文档或仓库。非 local 工作线准入检查所有绑定设备是否均已配置。非 local 环境中，开箱机新事件按锁定的设备绑定确认所属业务，Result 按原命令归属和设备确认，缺少签名配置时返回 403。设备换绑后仍需保留在途命令的原设备密钥。其他业务未配置签名的设备保持原有接入规则。
 - 事件和 Result 请求头分别携带 X-App-Id、X-Timestamp（本次请求 UTC 毫秒，允许正负 300 秒）和 X-Signature。每个请求头只能出现一次。签名使用 app_secret 的 UTF-8 字节作为 HMAC-SHA256 密钥，输出小写十六进制。签名输入按 app_id、时间戳、完整请求路径、原始 JSON 字节顺序拼接，各段之间放单个 LF，不另加末尾换行。路径示例为 /api/v1/callback/event。
 - 重试时可刷新请求头时间与签名，保持原始事件与 Result 正文不变。签名错误返回 403，不创建业务回执。HTTP 成功后仍需核验事件是否匹配、命令结果及任务状态。
 
@@ -86,9 +87,11 @@ curl --json "{\"device_code\":\"MOCK-SCAN1\",\"data\":{\"source_command_code\":\
 | `ECS_CONTRACT_UNCONFIRMED`、`ECS_BINDING_INCOMPLETE`、`ECS_AUTH_UNCONFIGURED` | 分别核对工作线扩展合同、设备绑定及验签配置 |
 | `LOAD_COMMAND_UNSUPPORTED` | 未能创建取料命令，禁止把开箱指令当作载板重试 |
 | `PICK_RESULT_UNCONFIRMED`、`LOAD_QUANTITY_DISCREPANCY` | 成功回执内的取箱或取料数据矛盾，暂停出库或结算 |
+| `LOAD_TRANSFER_UNCONFIRMED` | 实际命令并非独立取料，或历史动作记录了开箱回退。禁止凭开箱成功结算，核对原取料证据 |
 | `BOTH_POSITIONS_OCCUPIED` | 两处均有余箱，工作位取料后仍有余料且还需另一盖型。未启动的工单保持排队，可按 WMS 实际需求改量或取消。历史已启动工单保留原启动记录，暂停新增取料。核对两处实际余量与位置，解除阻塞后自动复查 |
 | `CARTON_PRODUCT_MISMATCH` | 余箱产品与新工单不同，启动前核对换型及清场 |
 | `OUTBOUND_REJECTED` | WMS 明确拒绝出库，保留原扫码、校验引用和拒绝原因。只在 NG_BUFFER 上报原供箱命令的 REJECTED_CARTON_REMOVED 后重算缺口。NG 指令转发路径尚待确认 |
+| `REMOVAL_UNCONFIRMED`、`REMOVAL_OUTBOUND_CONFLICT` | 已收到移除，原出库申请缺失或 WMS 已允许出库。保留原动作，核对实物和出库记录，禁止自动补箱 |
 | `INVALID_OUTBOUND_DECISION`、`CARTON_ALREADY_REGISTERED`、`OUTBOUND_DELIVERY_FAILED` | 分别核对校验结果、重复纸箱或已终止的投递。暂时性 503 沿原请求重试 |
 | `CARTON_VALIDATION_CONFLICT` | 另一供箱动作已为同箱码申请出库。核对两线扫码记录和 WMS 原请求，禁止再次申请出库。若升级前已有多个在途请求，暂停自动开箱 |
 | `ACTION_RESULT_CONFLICT` | 供箱、开箱、取料或回推命令的回执待核对。保留原命令，不重复扣量。末次取料结算后、创建汇总前出现冲突时保留已结算数量，暂停发送供料汇总 |
@@ -100,7 +103,7 @@ curl --json "{\"device_code\":\"MOCK-SCAN1\",\"data\":{\"source_command_code\":\
 | `SUPPLY_REPORT_UNCONFIRMED` | 已收完成通知，但原汇总尚未发出、明确被拒绝或缺少投递依据。保留明细及工作线，核对原请求 |
 | `CLOSE_RESULT_CONFLICT` | 消费收尾结果时发现原命令待核对，保持工作线占用，禁止启动下一单 |
 
-ECS 退箱合同确认前，拒绝出库后不自动开箱、退箱或补箱。当前没有通过 MOCK 强制解除拒绝或收尾冲突的入口。
+WMS 拒绝和原纸箱移除两项事实可乱序到达。两者齐备后解除该次条码占用，允许重新供箱并以新请求校验，保留原校验和移除记录。WES 不主动发送未确认的 NG 退箱指令。当前没有通过 MOCK 强制解除拒绝或收尾冲突的入口。
 
 - 用 `PUT /mock/available?value=false` 令 ECS 拒收新投递，再设为 true，观察原命令重投。WMS 可用带令牌的 `PUT /api/v1/dev/mock-wms/mode` 切换 `{"mode":"unavailable"}` 和 `{"mode":"accept"}`，该开关影响同一进程全部 WMS MOCK 请求。
 - 延迟扫码或到位时，确认后续命令未下发。补发匹配的事件后继续；重复提交同一成功 Result 不应重复扣量。

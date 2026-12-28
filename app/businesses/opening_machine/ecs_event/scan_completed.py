@@ -18,9 +18,6 @@ class ScanCompletedData(CallbackPayload):
 @ecs_event("SCAN_COMPLETED", device_role="CARTON_SCAN", data=ScanCompletedData)
 @ecs_event("SCAN_COMPLETED", device_role="ARM02", data=ScanCompletedData)
 async def scan_completed(ctx: EcsEventContext, payload: ScanCompletedData) -> None:
-    if ctx.binding.device_bindings.get("CARTON_SCAN") and ctx.device_role != "CARTON_SCAN":
-        ctx.note("OPENING_SCAN_SOURCE_CONFLICT")
-        return
     original_action = select(OpeningAction).where(
         OpeningAction.command_code == payload.source_command_code,
         OpeningAction.kind == "PICK_AND_PUT",
@@ -51,6 +48,21 @@ async def scan_completed(ctx: EcsEventContext, payload: ScanCompletedData) -> No
     arm01 = ctx.binding.device_bindings.get("ARM01")
     if action.state not in {"SENT", "APPLIED"} or action.device_code != arm01:
         ctx.note("OPENING_ACTION_NOT_ELIGIBLE", source_command_code=payload.source_command_code)
+        return
+    # Before the independent scanner, ARM01 requests carried the cover only
+    # at the top level. Never infer legacy ownership just from a missing binding.
+    source = action.request_data.get("source") or {}
+    legacy = (
+        source.get("location_type") == "BIN"
+        and source.get("location_id")
+        and "cover_type" not in source
+        and "bin_type" not in source
+    )
+    if ctx.device_role == "ARM02" and not legacy:
+        ctx.note("OPENING_SCAN_SOURCE_CONFLICT")
+        return
+    if action.request_data.get("removed"):
+        ctx.note("OPENING_ACTION_NOT_ELIGIBLE", action_id=action.id)
         return
     scanned = action.request_data.get("barcode", action.carton_id)
     if scanned is not None:

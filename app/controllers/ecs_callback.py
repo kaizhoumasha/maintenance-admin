@@ -7,7 +7,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, Request
 from fastapi.responses import Response
 
 from app.core.database import session_factory
-from app.core.ecs_callback_auth import authenticated_callback
+from app.core.ecs_callback_auth import authenticated_callback, authorized_owner
 from app.core.identifiers import uuid7
 from app.core.ratelimit import RateLimit
 from app.core.request_body import read_body_capped
@@ -92,11 +92,17 @@ async def receive_event_request(
                     source_ip=request.client.host if request.client else "",
                     real_callback=response_scope == "HTTP",
                 )
+
+            async def authorize_bound_event(session, envelope, binding):
+                if binding and not authorized_owner(binding.business_code, envelope.device_code):
+                    return False
+                return authorize is None or await authorize(session, envelope, binding)
+
             async with factory() as session, session.begin():
                 result = await receive_ecs_event(
                     session,
                     raw,
-                    authorize_event=authorize,
+                    authorize_event=authorize_bound_event,
                     resolve_binding=getattr(request.app.state, "ecs_event_binding_resolver", None),
                     runtime=getattr(request.app.state, "business_runtime", None),
                     on_committed=getattr(request.app.state, "business_event_committed", None),

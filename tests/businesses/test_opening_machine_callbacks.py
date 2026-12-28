@@ -2028,7 +2028,7 @@ async def _start_with_tail_boxes(
                 call_key=ref,
                 device_code="TRACE-ARM02",
                 timeout_ms=30000,
-                command=request,
+                command=request.as_open_carton() if cache_evidence == "open_only" else request,
             )
             session.add(
                 OpeningAction(
@@ -2064,13 +2064,17 @@ async def _start_with_tail_boxes(
                     state=state,
                     source_command_code=(
                         command.command_code
-                        if cover == "LOWER" and cache_evidence in {"valid", "conflict"}
+                        if cover == "LOWER"
+                        and cache_evidence in {"valid", "conflict", "quantity", "open_only"}
                         else str(uuid7())
                     ),
                 )
             )
     if upper <= 10 and cache_evidence != "missing":
-        wire = await line.finish("CARTON_LOAD_REQUEST")
+        wire = await line.finish(
+            "OPEN_CARTON" if cache_evidence == "open_only" else "CARTON_LOAD_REQUEST",
+            result_data={"actual_qty": 1} if cache_evidence == "quantity" else {},
+        )
         if cache_evidence == "conflict":
             async with store.begin() as session:
                 await _conflict(session, line, wire)
@@ -2216,7 +2220,9 @@ async def _migrate_opening(store, direction, revision):
         assert result.returncode == 0, result.stderr
 
 
-@pytest.mark.parametrize("scenario", ["arrival_first", "worker_first", "settled", "conflict"])
+@pytest.mark.parametrize(
+    "scenario", ["arrival_first", "worker_first", "settled", "conflict", "quantity", "fallback"]
+)
 async def test_upgrade_resumes_original_return_and_unreported_supply(
     opening_line, callback_store, callback_client, scenario
 ):
@@ -2232,12 +2238,15 @@ async def test_upgrade_resumes_original_return_and_unreported_supply(
     async def arrive():
         await _opening_event(callback_store, "WORK", move["command_code"], "LOWER", "LOWER")
 
-    settled = scenario in {"settled", "conflict"}
+    settled = scenario in {"settled", "conflict", "quantity", "fallback"}
     if settled:
         await arrive()
         await advance()
-        load = await line.finish("CARTON_LOAD_REQUEST")
-        await advance()
+        load = await line.finish(
+            "CARTON_LOAD_REQUEST", result_data={"actual_qty": 5 if scenario == "quantity" else 6}
+        )
+        if scenario != "quantity":
+            await advance()
     await _migrate_opening(callback_store, "downgrade", "om_task_completed_20261224")
     async with callback_store.begin() as session:
         # The old worker cleared pending either before arrival or on the final load.
@@ -2247,6 +2256,22 @@ async def test_upgrade_resumes_original_return_and_unreported_supply(
             )
             if scenario == "conflict":
                 await _conflict(session, line, load)
+            elif scenario in {"quantity", "fallback"}:
+                action = await session.scalar(
+                    select(OpeningAction).where(OpeningAction.command_code == load["command_code"])
+                )
+                if scenario == "quantity":
+                    # A legacy worker booked the full plan despite the short result.
+                    action.state = "APPLIED"
+                    action.pending = False
+                    await session.execute(
+                        text(
+                            "UPDATE opening_machine_task SET lower_processed_qty=6 "
+                            "WHERE task_id='first'"
+                        )
+                    )
+                else:
+                    action.request_data = {**action.request_data, "ecs_command_type": "OpenCarton"}
         else:
             move_action = await session.scalar(
                 select(OpeningAction).where(OpeningAction.command_code == move["command_code"])
@@ -2276,7 +2301,7 @@ async def test_upgrade_resumes_original_return_and_unreported_supply(
             )
             == 1
         )
-        if scenario == "conflict":
+        if scenario in {"conflict", "quantity", "fallback"}:
             assert tasks["first"].wait_reason == "LEGACY_SUPPLY_UNCONFIRMED"
             assert not entries and not await line.store.claim(1, line.targets)
             return
@@ -2588,7 +2613,7 @@ async def test_waiting_orders_do_not_starve_later_close(opening_line, callback_s
         assert await db.scalar(select(func.count()).select_from(OpeningAction)) == 1
 
 
-@pytest.mark.parametrize("evidence", ["missing", "unrelated", "conflict"])
+@pytest.mark.parametrize("evidence", ["missing", "unrelated", "conflict", "quantity", "open_only"])
 async def test_upgrade_blocks_unverified_cached_carton(
     opening_line, callback_store, callback_client, evidence
 ):
@@ -2796,9 +2821,23 @@ async def test_original_pick_identity_and_refusal_recovery(
     await _station_event(line, callback_store, "WORK", "CARTON_ARRIVED", work, 1)
     await _scan_concurrently(line, callback_store)
     assert not await line.store.claim(1, line.targets)
-    await _station_event(
-        line, callback_store, "WORK", "CARTON_ARRIVED", work, time.time_ns() // 1_000_000
-    )
+
+    async def arrive(source):
+        await _station_event(
+            line,
+            callback_store,
+            "WORK",
+            "CARTON_ARRIVED",
+            {**work, "source_command_code": source},
+            time.time_ns() // 1_000_000,
+        )
+
+    if callback_store.kw["bind"].dialect.name == "postgresql":
+        import asyncio
+
+        await asyncio.gather(arrive(code), arrive(opening["command_code"]), arrive(code))
+    else:
+        await arrive(code)
     await _scan_concurrently(line, callback_store)
     load = await line.finish("CARTON_LOAD_REQUEST", result_data={"actual_qty": 4})
     assert load["params"]["planned_qty"] == 5
@@ -2845,3 +2884,156 @@ async def test_station_events_report_once_with_matching_line(opening_line, callb
             workline_code=line.code, event_type=event, location=data["location"], occurred_at=1
         )
         assert not await line.store.claim(1, line.targets)
+
+
+async def _issued_pick(line, client):
+    body = line.mock.submit_task(
+        operation_id=str(uuid7()), task_id=line.code, upper_qty=5, lower_qty=3
+    )
+    assert (await client.post("/api/v1/wms/events", json=body)).status_code == 202
+    await line.service.scan_pending()
+    await line.deliver("task.started")
+    await line.service.scan_pending()
+    return await line.finish("PICK_AND_PUT")
+
+
+@pytest.mark.parametrize("early", [True, False])
+async def test_removed_refusal_allows_fresh_validation_once(
+    opening_line, callback_store, callback_client, early
+):
+    import asyncio
+
+    line = opening_line
+    pick = await _issued_pick(line, callback_client)
+    code = pick["command_code"]
+    await _opening_event(callback_store, "SCAN1", code, "U001")
+    await line.service.scan_pending()
+    first = await line.deliver("carton.validate", scenario="reject")
+    if not early:
+        await _scan_concurrently(line, callback_store)
+
+    async def removed():
+        await _station_event(
+            line,
+            callback_store,
+            "NG",
+            "REJECTED_CARTON_REMOVED",
+            dict(location="STATION_INPUT01", source_command_code=code),
+        )
+
+    if callback_store.kw["bind"].dialect.name == "postgresql":
+        await asyncio.gather(removed(), removed())
+    else:
+        await removed()
+    await _scan_concurrently(line, callback_store)
+    await removed()
+    await _scan_concurrently(line, callback_store)
+    retry = await line.finish("PICK_AND_PUT")
+    assert retry["command_code"] != code
+    await _opening_event(callback_store, "SCAN1", retry["command_code"], "U001")
+    await _scan_concurrently(line, callback_store)
+    second = await line.deliver("carton.validate")
+    assert first["operation_id"] != second["operation_id"]
+    await _scan_concurrently(line, callback_store)
+    assert (await line.finish("OPEN_CARTON"))["params"]["source_command_code"] == retry[
+        "command_code"
+    ]
+    assert not await line.store.claim(1, line.targets)
+
+
+async def test_upgrade_accepts_original_arm02_scan_once(
+    opening_line, callback_store, callback_client
+):
+    line = opening_line
+    pick = await _issued_pick(line, callback_client)
+    await _migrate_opening(callback_store, "downgrade", "om_task_completed_20261224")
+    async with callback_store.begin() as db:
+        action = await db.scalar(select(OpeningAction))
+        data = action.request_data
+        action.request_data = {
+            **data,
+            "source": {
+                k: v for k, v in data["source"].items() if k not in {"bin_type", "cover_type"}
+            },
+        }
+    await _migrate_opening(callback_store, "upgrade", "head")
+    contract = line.service.contracts.pop(line.code)
+    await _opening_event(callback_store, "ARM02", pick["command_code"], "U001")
+    await _scan_concurrently(line, callback_store)
+    assert not await line.store.claim(1, line.targets)
+    line.service.contracts[line.code] = contract
+    await _opening_event(callback_store, "ARM02", pick["command_code"], "U001")
+    await _scan_concurrently(line, callback_store)
+    assert (await line.deliver("carton.validate"))["data"]["barcode"] == "U001"
+    assert not await line.store.claim(1, line.targets)
+
+
+async def test_unsigned_opening_station_and_original_result_denied(
+    opening_line, callback_store, callback_client, monkeypatch
+):
+    from app.businesses.runtime import BusinessRuntime
+    from app.core.config import get_settings
+    from app.main import app
+    from app.models import WorkLine
+    from app.services.device_bindings import resolve_binding
+
+    line = opening_line
+    pick = await _issued_pick(line, callback_client)
+    monkeypatch.setattr(app.state, "ecs_commands", line.ecs, raising=False)
+    monkeypatch.setattr(
+        app.state,
+        "business_runtime",
+        BusinessRuntime({}, {"opening_machine": line.service}),
+        raising=False,
+    )
+    monkeypatch.setattr(app.state, "ecs_event_binding_resolver", resolve_binding, raising=False)
+    monkeypatch.setattr(get_settings(), "ENVIRONMENT", "production")
+    monkeypatch.setattr(get_settings(), "ECS_CALLBACK_SIGNERS", {})
+    event = dict(
+        device_code="TRACE-C",
+        event_type="PALLETS_FULL",
+        timestamp=1,
+        data=dict(location="STATION_C"),
+    )
+    assert (await callback_client.post("/api/v1/callback/event", json=event)).status_code == 403
+    assert not await line.store.claim(1, line.targets)
+    async with callback_store.begin() as session:
+        work = await session.scalar(select(WorkLine).where(WorkLine.line_code == line.code))
+        work.device_bindings = {**work.device_bindings, "ARM01": "REPLACEMENT"}
+    body = dict(
+        command_code=pick["command_code"],
+        device_code=pick["device_code"],
+        result="SUCCESS",
+        finish_time=1,
+        data={},
+    )
+    assert (await callback_client.post("/api/v1/callback/result", json=body)).status_code == 403
+    other = dict(device_code="UNRELATED", event_type="OTHER", timestamp=1, data={})
+    assert (await callback_client.post("/api/v1/callback/event", json=other)).status_code == 200
+
+
+@pytest.mark.parametrize("scanned", [True, False])
+async def test_removal_without_rejection_never_releases_pick(
+    opening_line, callback_store, callback_client, scanned
+):
+    line = opening_line
+    code = (await _issued_pick(line, callback_client))["command_code"]
+    if scanned:
+        await _opening_event(callback_store, "SCAN1", code, "U001")
+        await line.service.scan_pending()
+    await _station_event(
+        line,
+        callback_store,
+        "NG",
+        "REJECTED_CARTON_REMOVED",
+        dict(location="STATION_INPUT01", source_command_code=code),
+    )
+    if scanned:
+        await line.deliver("carton.validate")
+    await _scan_concurrently(line, callback_store)
+    async with callback_store() as db:
+        task = await db.scalar(select(OpeningTask))
+        assert task.pending and task.wait_reason == (
+            "REMOVAL_OUTBOUND_CONFLICT" if scanned else "REMOVAL_UNCONFIRMED"
+        )
+    assert not await line.store.claim(1, line.targets)

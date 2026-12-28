@@ -9,6 +9,16 @@ from app.core.config import get_settings
 from app.strict_json import json_object
 
 
+def authorized_owner(owner: str | None, device: str) -> bool:
+    """Called after ingress signature verification with the locked business identity."""
+    settings = get_settings()
+    return (
+        settings.ENVIRONMENT == "local"
+        or owner != "opening_machine"
+        or device in settings.ECS_CALLBACK_SIGNERS
+    )
+
+
 def authenticated_callback(request: Request, raw: bytes) -> bool:
     signers = get_settings().ECS_CALLBACK_SIGNERS
     if not signers:

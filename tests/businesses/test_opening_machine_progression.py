@@ -222,9 +222,10 @@ async def test_scan_completed_preserves_raw_barcode_until_wms_assigns_carton_id(
     notes = []
     ctx = SimpleNamespace(
         session=session,
-        device_code="OP-ARM02",
+        device_code="OP-STATION_SCAN1",
+        device_role="CARTON_SCAN",
         binding=SimpleNamespace(
-            device_bindings={"ARM01": "OP-ARM01"},
+            device_bindings={"ARM01": "OP-ARM01", "CARTON_SCAN": "OP-STATION_SCAN1"},
             position_bindings={"CARTON_SCAN": "STATION_SCAN1"},
         ),
         work_line_id=1,
@@ -406,7 +407,9 @@ async def test_scan_pending_moves_cached_carton_after_work_position_is_empty():
             return await super().execute(query)
 
     session = CacheSession(task, line, None, cached)
-    result = SimpleNamespace(needs_reconciliation=False, result={"result": "SUCCESS"})
+    result = SimpleNamespace(
+        task_type="CARTON_LOAD_REQUEST", needs_reconciliation=False, result={"result": "SUCCESS"}
+    )
     created = {}
 
     async def create(session, **kwargs):
@@ -652,6 +655,7 @@ async def test_carton_load_result_respects_remaining_demand(target, settled):
 
     async def get_command(*args, **kwargs):
         return SimpleNamespace(
+            task_type="CARTON_LOAD_REQUEST",
             command_code=action.command_code,
             applied_result_id="load-result-2",
             result={"result": "SUCCESS"},
@@ -727,6 +731,7 @@ async def test_replayed_carton_load_result_does_not_decrement_again():
 
     async def get_command(*args, **kwargs):
         return SimpleNamespace(
+            task_type="CARTON_LOAD_REQUEST",
             command_code=action.command_code,
             applied_result_id="load-result-idempotent",
             result={"result": "SUCCESS"},

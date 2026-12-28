@@ -17,7 +17,7 @@
 - WES 只与 ECS（开箱机）交互。ECS（开箱机）负责把载板需求转交 ECS（BUFFER）。
 - ARM01 提供对应盖型纸箱，SCAN1 提供箱码事件，ARM02 执行开箱。
 - 纸箱到达业务位置时，ECS 上报 `CARTON_ARRIVED`，WES 使用条码和箱号绑定纸箱。
-- 新箱扫码复用现有已注册的 `SCAN_COMPLETED` ECS 事件合同。现场 `OP-STATION_SCAN1` 绑定独立的 `CARTON_SCAN` 角色，配置后不接受 ARM02 代报。历史绑定共用原处理器。
+- 新箱扫码复用现有已注册的 `SCAN_COMPLETED` ECS 事件合同。现场 `OP-STATION_SCAN1` 绑定独立的 `CARTON_SCAN` 角色，新供箱不接受 ARM02 代报。仅有旧版供箱请求证据的在途动作兼容同线 ARM02 的原扫码回调。
 - 尾单允许保留纸箱余料。第一种盖型的余料进入 `OP-BUFFER01`，另一种盖型的余料保留在 `OP-WORK01`。
 
 ## 2. 参与方与边界
@@ -214,6 +214,7 @@ sequenceDiagram
                 WMS-->>WES: carton.validate Result<br/>decision=REJECT、reason_code
                 Note over WES,ECSM: NG 转发接口待确认，当前保留拒绝记录
                 ECSM-->>WES: REJECTED_CARTON_REMOVED（原 ARM01 命令号）
+                Note over WES: 移除事件可先到。原校验明确拒绝且移除已确认后才允许重新供箱和校验。
                 WES->>WES: 保留任务缺口并进入异常处理
             end
         end
@@ -380,7 +381,7 @@ target_location=OP-WORK01
 4. `CARTON_LOAD_REQUEST` 当前已在 WES 侧声明为正式命令，设备方仍需确认是否直接复用
    `OPEN_CARTON.max_get_layers` 的寄存器握手。
 5. 旧 ECS 不支持独立取料命令时暂停自动调度，禁止再次发送 OPEN_CARTON。设备方仍需确认独立业务 Result。
-6. 人工不记录数量时，当前实现采用 `CARTON_LOAD_REQUEST Result=SUCCESS` 作为计划结算依据。
+6. 人工不记录数量时，当前实现采用 `CARTON_LOAD_REQUEST Result=SUCCESS` 作为计划结算依据。历史取料、余箱及汇总恢复同样核对原命令类型和回传数量。旧版回退的开箱成功不能证明取料完成。
    若现场要求以 Buffer ECS 的独立完成事实结算，需要增加对应 Result 或事件。
 7. `OP-WORK01` 和 `OP-BUFFER01` 同时有余箱时，哪一种盖型进入 `OP-BUFFER01`。当前规则采用“第一种盖型进入缓存，另一种盖型留在工作位”。
 8. `OP-BUFFER01` 已占用时，尾单是否暂停缓存动作并等待下一工单消费。
