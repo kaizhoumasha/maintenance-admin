@@ -1,5 +1,6 @@
 import logging
 from math import ceil
+from time import time_ns
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -11,6 +12,7 @@ from app.diagnostics import log_exception
 from app.integrations.ecs_command import CommandOwner, TriggerResult, UnsupportedEcsCommand
 from app.models import WorkLine
 
+from .contract import LineContract
 from .definition import POSITION_ROLES
 from .ecs_command import (
     MAX_LOAD_PCS,
@@ -19,6 +21,7 @@ from .ecs_command import (
     OpenCarton,
     OpeningLocation,
     PickAndPut,
+    PickSource,
     TaskCompleted,
 )
 from .models import OpeningAction, OpeningCarton, OpeningSupplyEntry, OpeningTask
@@ -29,11 +32,55 @@ logger = logging.getLogger(__name__)
 class OpeningMachineService:
     """Advance an opening task from durable WMS and ECS outcomes."""
 
-    def __init__(self, capabilities, task_started, task_supply_report=None, carton_validate=None):
+    def __init__(
+        self,
+        capabilities,
+        task_started,
+        task_supply_report=None,
+        carton_validate=None,
+        carton_opened=None,
+        *,
+        contracts: dict[str, LineContract] | None = None,
+        signed_devices: frozenset[str] | None = None,
+    ):
+        self.signed_devices = signed_devices
+        self.contracts = contracts or {}
         self.capabilities = capabilities
         self.task_started = task_started
         self.task_supply_report = task_supply_report
         self.carton_validate = carton_validate
+        self.carton_opened = carton_opened
+
+    def _ready(self, task, line):
+        contract = self.contracts.get(task.workline_code)
+        devices = line.device_bindings if line else {}
+        if not contract:
+            task.wait_reason = "ECS_CONTRACT_UNCONFIRMED"
+            return False
+        if (
+            (task.state == "QUEUED" and not devices.get("NG_BUFFER"))
+            or not all(
+                devices.get(role)
+                for role in ("ARM01", "ARM02", "WORK", "CARTON_SCAN", "REMAINING_BUFFER")
+            )
+            or contract.completion_device
+            not in (
+                devices.get("REMAINING_BUFFER"),
+                devices.get("COMPLETION"),
+            )
+        ):
+            task.wait_reason = "ECS_BINDING_INCOMPLETE"
+            return False
+        if self.signed_devices is not None and not self.signed_devices.issuperset(devices.values()):
+            task.wait_reason = "ECS_AUTH_UNCONFIGURED"
+            return False
+        if getattr(task, "wait_reason", None) in {
+            "ECS_CONTRACT_UNCONFIRMED",
+            "ECS_BINDING_INCOMPLETE",
+            "ECS_AUTH_UNCONFIGURED",
+        }:
+            task.wait_reason = None
+        return True
 
     @staticmethod
     def _positions(line):
@@ -167,7 +214,12 @@ class OpeningMachineService:
         # Older workers cleared pending on the last load, before creating the report.
         unreported = (
             (OpeningTask.state == "STARTED")
-            & OpeningTask.wait_reason.is_(None)
+            & (
+                OpeningTask.wait_reason.is_(None)
+                | OpeningTask.wait_reason.in_(
+                    ("ECS_CONTRACT_UNCONFIRMED", "ECS_BINDING_INCOMPLETE", "ECS_AUTH_UNCONFIGURED")
+                )
+            )
             & OpeningTask.supply_report_operation_id.is_(None)
             & OpeningTask.supply_report_message_id.is_(None)
             & (
@@ -182,6 +234,23 @@ class OpeningMachineService:
         return unreported | (
             OpeningTask.pending.is_(True) & ((OpeningTask.state != "QUEUED") | ~blocked)
         )
+
+    @staticmethod
+    def _load_error(action, command):
+        """A legacy OPEN_CARTON success cannot prove material transfer."""
+        if (
+            command.task_type != "CARTON_LOAD_REQUEST"
+            or action.request_data.get("ecs_command_type", "CartonLoadRequest")
+            != "CartonLoadRequest"
+        ):
+            return "LOAD_TRANSFER_UNCONFIRMED"
+        details = command.result.get("data") or {}
+        if "actual_qty" in details and (
+            type(details["actual_qty"]) is not int
+            or details["actual_qty"] != action.request_data.get("planned_qty")
+        ):
+            return "LOAD_QUANTITY_DISCREPANCY"
+        return None
 
     async def _confirmed_supply(self, session, task):
         """Lock the original results through report creation, including previously settled loads."""
@@ -212,6 +281,8 @@ class OpeningMachineService:
             ):
                 return False
             if action.kind == "CARTON_LOAD_REQUEST":
+                if self._load_error(action, command):
+                    return False
                 cover = action.request_data.get("cover_type")
                 qty = action.request_data.get("planned_qty")
                 if cover not in totals or type(qty) is not int or not 0 < qty <= MAX_LOAD_PCS:
@@ -264,44 +335,96 @@ class OpeningMachineService:
             and qty == self._remaining_qty(task, cover) < carton.available_pcs
         )
 
-    async def _restore_settled_cache(self, session, task, carton):
-        # An old worker overwrote CACHED after the buffer event had already
-        # recorded the load command and location. Never apply that load twice.
-        if not carton.source_command_code or self.capabilities.ecs is None:
-            return False
-        row = (
-            await session.execute(
-                select(OpeningAction, OpeningTask)
-                .join(OpeningTask, OpeningTask.task_id == OpeningAction.task_id)
+    async def _confirmed_tail(self, session, task, carton, *, cached=False):
+        # A newer successful load cannot clear a conflict in an earlier deduction.
+        loads = (
+            await session.scalars(
+                select(OpeningAction)
                 .where(
-                    OpeningTask.workline_code == task.workline_code,
-                    OpeningTask.state.in_(("STARTED", "COMPLETED")),
-                    OpeningAction.command_code == carton.source_command_code,
                     OpeningAction.carton_id == carton.carton_id,
                     OpeningAction.kind == "CARTON_LOAD_REQUEST",
-                    OpeningAction.state == "APPLIED",
-                    OpeningAction.pending.is_(False),
+                )
+                .order_by(OpeningAction.id.desc())
+                .with_for_update()
+            )
+        ).all()
+        if not loads:
+            return not cached  # Only initial work-position stock can lack a load.
+        latest = loads[0]
+        if len(loads) > 1 and loads[1].id[:13] == latest.id[:13]:
+            return False  # UUIDv7 suffixes cannot order same-millisecond loads.
+        deducted = {}
+        for load in loads:
+            data = load.request_data
+            qty = data.get("planned_qty")
+            if (
+                not load.command_code
+                or load.state != "APPLIED"
+                or load.pending
+                or data.get("task_id") != load.task_id
+                or data.get("carton_id") != carton.carton_id
+                or data.get("cover_type") != carton.cover_type
+                or data.get("product_code") != carton.product_code
+                or type(qty) is not int
+                or not 0 < qty <= MAX_LOAD_PCS
+            ):
+                return False
+            owner = await session.scalar(
+                select(OpeningTask)
+                .where(
+                    OpeningTask.task_id == load.task_id,
+                    OpeningTask.state.in_(("STARTED", "COMPLETED")),
+                    OpeningTask.workline_code == task.workline_code,
+                    OpeningTask.product_code == carton.product_code,
                 )
                 .with_for_update()
             )
-        ).one_or_none()
-        if not row:
-            return False
-        action, owner = row
-        command = await self.capabilities.ecs.get_command(
-            session,
-            owner=CommandOwner("opening_machine"),
-            command_code=action.command_code,
-            for_update=True,
-        )
-        if (
-            not command
-            or command.needs_reconciliation
-            or (command.result or {}).get("result") != "SUCCESS"
-            or not await self._confirmed_tail_cache(session, owner, action, carton)
+            deducted[load.task_id] = deducted.get(load.task_id, 0) + qty
+            if not owner or self._processed_qty(owner, carton.cover_type) < deducted[load.task_id]:
+                return False
+            command = await self.capabilities.ecs.get_command(
+                session,
+                owner=CommandOwner("opening_machine"),
+                command_code=load.command_code,
+                for_update=True,
+            )
+            if (
+                not command
+                or command.needs_reconciliation
+                or (command.result or {}).get("result") != "SUCCESS"
+                or self._load_error(load, command)
+            ):
+                return False
+            if (
+                cached
+                and load is latest
+                and (
+                    carton.source_command_code != latest.command_code
+                    or not await self._confirmed_tail_cache(session, owner, latest, carton)
+                )
+            ):
+                return False
+        if cached:
+            # Old workers could overwrite CACHED after the arrival event.
+            carton.state = "CACHED"
+            return True
+        if carton.source_command_code not in (
+            None,
+            latest.command_code,
+            latest.request_data.get("source_command_code"),
         ):
-            return False
-        carton.state = "CACHED"
+            # The current order can already have returned this box from BUFFER01.
+            if not await session.scalar(
+                select(OpeningAction.id).where(
+                    OpeningAction.task_id == task.task_id,
+                    OpeningAction.carton_id == carton.carton_id,
+                    OpeningAction.command_code == carton.source_command_code,
+                    OpeningAction.kind == "MOVE_BACKWARD",
+                    OpeningAction.state == "APPLIED",
+                    OpeningAction.pending.is_(False),
+                )
+            ):
+                return False
         return True
 
     async def _station(self, session, task, opened=None):
@@ -326,12 +449,20 @@ class OpeningMachineService:
         if any(box and box.product_code != task.product_code for box in (work, cached)):
             return work, cached, "CARTON_PRODUCT_MISMATCH"
         if any(
-            box and min(box.available_pcs, self._remaining_qty(task, box.cover_type)) > MAX_LOAD_PCS
+            box
+            and min(box.available_pcs, self._remaining_qty(task, box.cover_type))
+            > min(MAX_LOAD_PCS, self.contracts[task.workline_code].pcs_per_board * 1000)
             for box in (work, cached)
         ):
             return work, cached, "LOAD_QUANTITY_EXCEEDED"
+        if (
+            work
+            and work.task_id != task.task_id
+            and not await self._confirmed_tail(session, task, work)
+        ):
+            return work, cached, "LEGACY_SUPPLY_UNCONFIRMED"
         # Older receivers could mark a box CACHED without checking its source.
-        if cached and not await self._restore_settled_cache(session, task, cached):
+        if cached and not await self._confirmed_tail(session, task, cached, cached=True):
             return work, cached, "LEGACY_CACHE_UNCONFIRMED"
         # Only a non-final tail needs somewhere to park.
         if work and cached and self._remaining_qty(task, work.cover_type) < work.available_pcs:
@@ -406,6 +537,8 @@ class OpeningMachineService:
             for task in tasks:
                 if task.state == "QUEUED":
                     continue
+                if getattr(task, "wait_reason", None) == "REMOVAL_OUTBOUND_CONFLICT":
+                    continue
                 supply_operation_id = getattr(task, "supply_report_operation_id", None)
                 supply_message_id = getattr(task, "supply_report_message_id", None)
                 if supply_operation_id and supply_message_id:
@@ -452,6 +585,10 @@ class OpeningMachineService:
                         session, task, lines_by_code.get(task.workline_code)
                     )
                     continue
+                line = lines_by_code.get(task.workline_code)
+                # Admission gates new work, not the consumption of frozen receipts.
+                ready = self._ready(task, line)
+                contract = self.contracts.get(task.workline_code)
                 # Consume existing receipts even when no new physical work is safe.
                 blocked = task.workline_code in contested
                 if blocked and not getattr(task, "wait_reason", None):
@@ -463,18 +600,12 @@ class OpeningMachineService:
                 opened = None
                 ecs = getattr(self.capabilities, "ecs", None)
                 if ecs is not None and hasattr(ecs, "get_command"):
-                    # Old picks and returns cleared pending before the matching event.
+                    # Older workers cleared pending before arrival or load registration.
                     # Never resume them after the carton has advanced to the next action.
-                    successor = aliased(OpeningAction)
                     unresolved = (
-                        OpeningAction.kind.in_(("PICK_AND_PUT", "MOVE_BACKWARD"))
-                        & ~select(successor.id)
-                        .where(
-                            successor.task_id == OpeningAction.task_id,
-                            successor.kind.in_(("OPEN_CARTON", "CARTON_LOAD_REQUEST")),
-                            successor.carton_id == OpeningAction.carton_id,
-                        )
-                        .exists()
+                        OpeningAction.kind.in_(("PICK_AND_PUT", "MOVE_BACKWARD", "OPEN_CARTON"))
+                        & OpeningAction.request_data["removed"].as_boolean().is_not(True)
+                        & ~OpeningAction.has_carton_successor()
                     )
                     active = await session.scalars(
                         select(OpeningAction)
@@ -507,6 +638,7 @@ class OpeningMachineService:
                         continue
                 if action is not None:
                     if action.state == "FAILED":
+                        task.wait_reason = f"{action.kind}_FAILED"
                         continue
                     action_kind = action.kind
                     if action_kind == "CARTON_LOAD_REQUEST" and action.state == "APPLIED":
@@ -534,6 +666,10 @@ class OpeningMachineService:
                         continue
                     action.state = "APPLIED" if result_status == "SUCCESS" else "FAILED"
                     if action.state == "FAILED":
+                        task.wait_reason = f"{action_kind}_FAILED"
+                        task.pending = True
+                        if not ready or not contract.exception_notify:
+                            continue
                         try:
                             async with session.begin_nested():
                                 await self._notify_failed_action(session, task, action, command)
@@ -549,8 +685,26 @@ class OpeningMachineService:
                         task.pending = True
                         continue
                     if action_kind == "PICK_AND_PUT":
+                        details = command.result.get("data") or {}
+                        if (
+                            "actual_qty" in details
+                            and (
+                                type(details["actual_qty"]) is not int or details["actual_qty"] != 1
+                            )
+                        ) or details.get("pick_and_put_result", "PUT_FINISHED") != "PUT_FINISHED":
+                            task.wait_reason = "PICK_RESULT_UNCONFIRMED"
+                            action.pending = True
+                            continue
                         action.pending = True
-                        if not blocked and action.carton_id is not None:
+                        validation = action.request_data.get("validation")
+                        if "removal_receipt" in action.request_data and not validation:
+                            task.wait_reason = "REMOVAL_UNCONFIRMED"
+                            continue
+                        if (
+                            not blocked
+                            and (ready or validation)
+                            and (action.carton_id is not None or action.request_data.get("barcode"))
+                        ):
                             await self._advance_pick(
                                 session,
                                 task,
@@ -560,19 +714,25 @@ class OpeningMachineService:
                             )
                         continue
                     if action_kind == "OPEN_CARTON":
-                        if not action.request_data.get("work_arrived"):
-                            continue
                         opened = await session.scalar(
                             select(OpeningCarton)
                             .where(
                                 OpeningCarton.carton_id == action.carton_id,
                                 OpeningCarton.task_id == task.task_id,
                                 OpeningCarton.source_command_code == action.command_code,
-                                OpeningCarton.state == "RESERVED",
+                                OpeningCarton.state.in_(("RESERVED", "AT_WORK")),
                             )
                             .with_for_update()
                         )
-                        if opened is None:
+                        if (
+                            opened is None
+                            or command.task_type != "OPEN_CARTON"
+                            or not command.applied_result_id
+                        ):
+                            task.wait_reason = "ACTION_RESULT_CONFLICT"
+                            continue
+                        await self._record_outbound(session, action, opened, command)
+                        if not action.request_data.get("work_arrived"):
                             continue
                         trigger_result = TriggerResult(
                             command.command_code, command.applied_result_id
@@ -617,6 +777,11 @@ class OpeningMachineService:
                             .with_for_update()
                         )
                         planned_qty = (action.request_data or {}).get("planned_qty")
+                        error_reason = self._load_error(action, command)
+                        if error_reason:
+                            task.wait_reason = error_reason
+                            task.pending = True
+                            continue
                         if carton is None or type(planned_qty) is not int:
                             task.pending = True
                             continue
@@ -677,6 +842,8 @@ class OpeningMachineService:
                 if task.state != "STARTED":
                     task.pending = False
                     continue
+                if not ready:
+                    continue
                 line = lines_by_code.get(task.workline_code)
                 positions = self._positions(line)
                 device_code = (line.device_bindings or {}).get("ARM01") if line else None
@@ -715,6 +882,7 @@ class OpeningMachineService:
                     "CARTON_PRODUCT_MISMATCH",
                     "LOAD_QUANTITY_EXCEEDED",
                     "LEGACY_CACHE_UNCONFIRMED",
+                    "LEGACY_SUPPLY_UNCONFIRMED",
                 }:
                     task.wait_reason = None
                 if work_carton is not None:
@@ -727,13 +895,13 @@ class OpeningMachineService:
                     else:
                         task.lower_carton_id = work_carton.carton_id
                     planned_qty = min(work_carton.available_pcs, remaining[cover_type])
+                    if ceil(planned_qty / contract.pcs_per_board) > 1000:
+                        task.wait_reason = "LOAD_QUANTITY_EXCEEDED"
+                        continue
                     arm02_code = (line.device_bindings or {}).get("ARM02")
                     if not arm02_code:
                         task.pending = True
                         continue
-                    if opened is not None:
-                        opened.state = "AT_WORK"
-                        action.pending = False
                     source_command_code = (
                         getattr(work_carton, "source_command_code", None) or task.task_id
                     )
@@ -743,7 +911,7 @@ class OpeningMachineService:
                         product_code=work_carton.product_code,
                         cover_type=cover_type,
                         planned_qty=planned_qty,
-                        max_get_layers=ceil(planned_qty / 2),
+                        max_get_layers=ceil(planned_qty / contract.pcs_per_board),
                         source_command_code=source_command_code,
                     )
                     next_sequence = await session.scalar(
@@ -753,7 +921,6 @@ class OpeningMachineService:
                         )
                     )
                     call_key = f"{task.started_operation_id}:CARTON_LOAD_REQUEST:{next_sequence}"
-                    ecs_command_model = request
                     try:
                         command = await self.capabilities.ecs.create(
                             session,
@@ -766,17 +933,15 @@ class OpeningMachineService:
                             command=request,
                         )
                     except UnsupportedEcsCommand:
-                        ecs_command_model = request.as_open_carton()
-                        command = await self.capabilities.ecs.create(
-                            session,
-                            owner=CommandOwner("opening_machine"),
-                            call_key=call_key,
-                            device_code=arm02_code,
-                            timeout_ms=30000,
-                            source_event_receipt_id=task.source_event_receipt_id,
-                            trigger_result=trigger_result,
-                            command=ecs_command_model,
-                        )
+                        # Re-sending OPEN_CARTON could operate the cutter a second time.
+                        task.wait_reason = "LOAD_COMMAND_UNSUPPORTED"
+                        task.pending = True
+                        continue
+                    if opened is not None:
+                        opened.state = "AT_WORK"
+                        action.pending = False
+                    if getattr(task, "wait_reason", None) == "LOAD_COMMAND_UNSUPPORTED":
+                        task.wait_reason = None
                     session.add(
                         OpeningAction(
                             id=str(uuid7()),
@@ -790,7 +955,8 @@ class OpeningMachineService:
                             device_code=arm02_code,
                             request_data={
                                 **request.model_dump(),
-                                "ecs_command_type": type(ecs_command_model).__name__,
+                                "issued_at_ms": time_ns() // 1_000_000,
+                                "ecs_command_type": type(request).__name__,
                             },
                             pending=False,
                         )
@@ -805,7 +971,6 @@ class OpeningMachineService:
                         continue
                     call_key = f"{task.started_operation_id}:MOVE_BACKWARD:{cover_type}"
                     request = MoveBackward(
-                        carton_id=cached_carton.carton_id,
                         source=OpeningLocation(
                             location_id="OP-BUFFER01", location_type="WORK_PLATFORM"
                         ),
@@ -830,11 +995,19 @@ class OpeningMachineService:
                             action_ref=call_key,
                             command_code=command.command_code,
                             device_code=buffer_device_code,
-                            request_data=request.model_dump(),
+                            request_data={
+                                "target_location": "OP-WORK01",
+                                **request.model_dump(),
+                                "issued_at_ms": time_ns() // 1_000_000,
+                            },
                             pending=False,
                         )
                     )
                     task.pending = True
+                    continue
+                # In-flight orders can still settle original receipts after a binding change.
+                if not line.device_bindings.get("NG_BUFFER"):
+                    task.wait_reason = "ECS_BINDING_INCOMPLETE"
                     continue
                 # Iteration order breaks equal deficits in favor of UPPER.
                 cover_type = max(remaining, key=remaining.get)
@@ -848,9 +1021,13 @@ class OpeningMachineService:
                     "UPPER_SOURCE" if cover_type == "UPPER" else "LOWER_SOURCE"
                 ]
                 request = PickAndPut(
-                    cover_type=cover_type,
                     start_operation_id=task.started_operation_id,
-                    source=OpeningLocation(location_id=source_location, location_type="BIN"),
+                    source=PickSource(
+                        location_id=source_location,
+                        location_type="BIN",
+                        bin_type=task.product_code,
+                        cover_type=cover_type,
+                    ),
                     target=OpeningLocation(
                         location_id=positions["CARTON_INLET"], location_type="BIN"
                     ),
@@ -876,7 +1053,7 @@ class OpeningMachineService:
                         action_ref=call_key,
                         command_code=command.command_code,
                         device_code=device_code,
-                        request_data=request.model_dump(),
+                        request_data={**request.model_dump(), "cover_type": cover_type},
                         pending=False,
                     )
                 )
@@ -884,6 +1061,8 @@ class OpeningMachineService:
                 continue
             queued = [task for task in tasks if task.state == "QUEUED"]
             for task in queued:
+                if not self._ready(task, lines_by_code.get(task.workline_code)):
+                    continue
                 _, _, task.wait_reason = await self._station(session, task)
                 if task.wait_reason:
                     continue
@@ -920,12 +1099,20 @@ class OpeningMachineService:
     async def _advance_pick(self, session, task, line, pick, command):
         """Join a successful pick and scan with one durable WMS decision."""
         cover = pick.request_data["cover_type"]
+        removal = pick.request_data.get("removal_receipt") is not None
         if "validation_error" in pick.request_data:
             task.wait_reason = pick.request_data["validation_error"]
+            if removal and task.wait_reason == "OUTBOUND_REJECTED":
+                pick.request_data = {**pick.request_data, "removed": True}
+                pick.pending = False
+                task.wait_reason = None
+                task.pending = True
             return
+        # Historical picks stored the provisional raw scan in carton_id.
+        barcode = pick.request_data.get("barcode", pick.carton_id)
         validation = pick.request_data.get("validation")
         known_carton = select(OpeningCarton.id).where(
-            (OpeningCarton.carton_id == pick.carton_id) | (OpeningCarton.barcode == pick.carton_id)
+            (OpeningCarton.carton_id == barcode) | (OpeningCarton.barcode == barcode)
         )
         if validation is None and session.get_bind().dialect.name == "postgresql":
             # Different lines lock different worklines. Never wait for a second
@@ -933,7 +1120,7 @@ class OpeningMachineService:
             if not await session.scalar(
                 select(
                     func.pg_try_advisory_xact_lock(
-                        func.hashtext(f"opening_machine:outbound:{pick.carton_id}")
+                        func.hashtext(f"opening_machine:outbound:{barcode}")
                     )
                 )
             ):
@@ -946,8 +1133,19 @@ class OpeningMachineService:
         if await session.scalar(
             select(OpeningAction.id).where(
                 OpeningAction.kind == "PICK_AND_PUT",
-                OpeningAction.carton_id == pick.carton_id,
+                (
+                    (OpeningAction.carton_id == barcode)
+                    | (OpeningAction.request_data["barcode"].as_string() == barcode)
+                ),
                 OpeningAction.id != pick.id,
+                # Release only a proven rejection joined to its physical removal.
+                (
+                    OpeningAction.request_data["removed"].as_boolean().is_not(True)
+                    | OpeningAction.request_data["removal_receipt"].as_string().is_(None)
+                    | OpeningAction.request_data["validation_error"]
+                    .as_string()
+                    .is_distinct_from("OUTBOUND_REJECTED")
+                ),
                 OpeningAction.request_data["validation"]["operation_id"].as_string().is_not(None),
             )
         ):
@@ -959,8 +1157,8 @@ class OpeningMachineService:
                 session,
                 self.carton_validate(
                     task_id=task.task_id,
-                    carton_id=pick.carton_id,
-                    barcode=pick.carton_id,
+                    carton_id=barcode,
+                    barcode=barcode,
                     expected_cover_type=cover,
                 ),
                 operation_id=operation_id,
@@ -983,12 +1181,15 @@ class OpeningMachineService:
             return
         data = result.response_data or {}
         available = data.get("available_pcs")
+        carton_id = data.get("carton_id")
         if (
             data.get("decision") != "ALLOW"
-            or data.get("carton_id") != pick.carton_id
+            or not isinstance(carton_id, str)
+            or not carton_id.strip()
+            or len(carton_id) > 128
             or data.get("product_code") != task.product_code
             or data.get("cover_type") != cover
-            or data.get("barcode", pick.carton_id) != pick.carton_id
+            or data.get("barcode", barcode) != barcode
             or type(available) is not int
             or not 0 < available <= 2**63 - 1
         ):
@@ -1001,19 +1202,46 @@ class OpeningMachineService:
                 data.get("reason_code"),
             )
             return
+        if removal:
+            self._hold_validation(task, pick, "REMOVAL_OUTBOUND_CONFLICT")
+            return
+        if not self._ready(task, line):
+            return
+        # A scanner reads the raw label. Only the WMS decision assigns the canonical ID.
+        if carton_id != barcode:
+            if session.get_bind().dialect.name == "postgresql" and not await session.scalar(
+                select(
+                    func.pg_try_advisory_xact_lock(
+                        func.hashtext(f"opening_machine:outbound:{carton_id}")
+                    )
+                )
+            ):
+                return
+            if await session.scalar(
+                select(OpeningCarton.id).where(
+                    (OpeningCarton.carton_id == carton_id) | (OpeningCarton.barcode == carton_id)
+                )
+            ):
+                self._hold_validation(task, pick, "CARTON_ALREADY_REGISTERED")
+                return
         arm02 = (line.device_bindings or {}).get("ARM02") if line else None
         planned = min(available, self._remaining_qty(task, cover))
-        if planned > MAX_LOAD_PCS:
+        if (
+            planned > MAX_LOAD_PCS
+            or ceil(planned / self.contracts[task.workline_code].pcs_per_board) > 1000
+        ):
             self._hold_validation(task, pick, "LOAD_QUANTITY_EXCEEDED")
             return
         if not arm02 or planned <= 0:
             return
+        pick.request_data = {**pick.request_data, "barcode": barcode}
+        pick.carton_id = carton_id
         request = OpenCarton(
             task_id=task.task_id,
             carton_id=pick.carton_id,
             product_code=task.product_code,
             cover_type=cover,
-            max_get_layers=ceil(planned / 2),
+            max_get_layers=ceil(planned / self.contracts[task.workline_code].pcs_per_board),
             source_command_code=pick.command_code,
         )
         key = f"OPEN_CARTON:{pick.command_code}"
@@ -1032,7 +1260,7 @@ class OpeningMachineService:
                 id=str(uuid7()),
                 task_id=task.task_id,
                 carton_id=pick.carton_id,
-                barcode=pick.carton_id,
+                barcode=barcode,
                 product_code=task.product_code,
                 cover_type=cover,
                 available_pcs=available,
@@ -1052,12 +1280,40 @@ class OpeningMachineService:
                 action_ref=key,
                 command_code=opening.command_code,
                 device_code=arm02,
-                request_data=request.model_dump(),
+                request_data={
+                    **request.model_dump(),
+                    "issued_at_ms": time_ns() // 1_000_000,
+                    "report_carton_opened": self.contracts[task.workline_code].report_carton_opened,
+                },
                 pending=True,
             )
         )
         pick.pending = False
         setattr(task, f"{cover.lower()}_carton_id", pick.carton_id)
+
+    async def _record_outbound(self, session, action, carton, command):
+        # The original successful opening settles the whole box once, even if
+        # arrival or load registration is still pending. Freeze the reporting
+        # choice at command creation so upgrades cannot replay old shipments.
+        if "outbound" in action.request_data:
+            return
+        fact = {"result_id": command.applied_result_id, "outbound_qty": carton.available_pcs}
+        if action.request_data.get("report_carton_opened"):
+            operation_id = str(uuid7())
+            reference = await self.capabilities.wms.send(
+                session,
+                self.carton_opened(
+                    task_id=action.task_id,
+                    product_code=carton.product_code,
+                    carton_id=carton.carton_id,
+                    cover_type=carton.cover_type,
+                    command_code=command.command_code,
+                    outbound_qty=carton.available_pcs,
+                ),
+                operation_id=operation_id,
+            )
+            fact.update(operation_id=operation_id, message_id=reference.message_id)
+        action.request_data = {**action.request_data, "outbound": fact}
 
     async def _advance_completed_task(self, session, task, line) -> None:
         """Forward one accepted WMS completion and release the line after ECS success."""
@@ -1068,7 +1324,9 @@ class OpeningMachineService:
         )
         ecs = getattr(self.capabilities, "ecs", None)
         if action is None:
-            device_code = (line.device_bindings or {}).get("REMAINING_BUFFER") if line else None
+            if ecs is None or not self._ready(task, line):
+                return
+            device_code = self.contracts[task.workline_code].completion_device
             operation_id = task.completed_operation_id
             if ecs is None or not device_code or not operation_id:
                 task.pending = True
@@ -1133,6 +1391,7 @@ class OpeningMachineService:
             task.pending = False
         elif result_status == "FAILED":
             action.state = "FAILED"
+            task.wait_reason = "TASK_COMPLETED_FAILED"
             task.pending = True
         else:
             task.pending = True

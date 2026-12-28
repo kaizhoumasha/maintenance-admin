@@ -1,4 +1,5 @@
 from app.businesses.opening_machine.mock_wms import (
+    CARTON_OPENED,
     CARTON_SUPPLY_REPORT,
     CARTON_VALIDATE,
     DISCREPANCY,
@@ -112,7 +113,7 @@ def test_mock_wms_submits_the_spec_operation_with_upper_and_lower_targets():
     assert submitted["data"]["lower_qty"] == 6
 
 
-def test_mock_wms_carton_validation_returns_requested_outbound_quantity():
+def test_outbound_requires_opening_and_counts_the_full_carton_once():
     mock = OpeningMachineWmsMock("OPEN-LINE-01", "548")
     mock.issue_task(operation_id="issued-planned", task_id="OPEN-PLANNED-001", requested_sets=5)
     mock.receive(
@@ -142,7 +143,28 @@ def test_mock_wms_carton_validation_returns_requested_outbound_quantity():
         }
     )
     assert (status, code) == (200, "DECIDED")
-    assert data["outbound_qty"] == 7
+    assert data["available_pcs"] == 22
+    assert "outbound_qty" not in data
+    assert not mock.task_status("OPEN-PLANNED-001")["outbound_cartons"]
+    fact = dict(
+        task_id="OPEN-PLANNED-001",
+        product_code="548",
+        carton_id="U-PLANNED",
+        command_code="OPEN-1",
+        cover_type="UPPER",
+        outbound_qty=22,
+    )
+    message = dict(operation_id="opened", operation=CARTON_OPENED, data=fact)
+    assert (
+        mock.receive(dict(message, operation_id="partial", data=dict(fact, outbound_qty=7)))[0]
+        == 409
+    )
+    assert mock.receive(message) == (200, "RECORDED", {})
+    assert mock.receive(message) == (200, "DUPLICATE", {})
+    assert mock.receive(dict(message, operation_id="other"))[0] == 409
+    assert mock.task_status("OPEN-PLANNED-001")["outbound_cartons"] == {
+        "U-PLANNED": dict(fact, operation_id="opened")
+    }
 
 
 def test_mock_wms_spec_lifecycle_submit_start_supply_complete():

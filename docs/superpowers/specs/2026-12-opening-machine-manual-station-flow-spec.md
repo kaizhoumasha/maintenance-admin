@@ -1,6 +1,6 @@
 # 开箱机人工工位与缓存纸箱业务流程 SPEC
 
-**状态**：草案，待 WMS、开箱机 ECS、Buffer ECS 和现场工艺共同确认
+**状态**：WMS 已确认开箱成功即出库，无需人工放料确认。出库通知报文及设备扩展仍需联调确认。
 **范围**：ARM03、ARM04 移除后的人工取料流程、缓存纸箱调度、ARM01/ARM02 交互及载板需求传递
 **依据**：现场重新规划的业务流程，以及《开箱机 ECS API 接口调用说明书》v1.19 以及现有开箱机业务设计
 
@@ -17,14 +17,14 @@
 - WES 只与 ECS（开箱机）交互。ECS（开箱机）负责把载板需求转交 ECS（BUFFER）。
 - ARM01 提供对应盖型纸箱，SCAN1 提供箱码事件，ARM02 执行开箱。
 - 纸箱到达业务位置时，ECS 上报 `CARTON_ARRIVED`，WES 使用条码和箱号绑定纸箱。
-- 新箱扫码复用现有已注册的 `SCAN_COMPLETED` ECS 事件合同。该事件由开箱机业务按 `ARM02` 角色接收，现场的 `OP-STATION_SCAN1` 是设备绑定编码，不在本 SPEC 中新增第二个扫码处理器。
+- 新箱扫码复用现有已注册的 `SCAN_COMPLETED` ECS 事件合同。现场 `OP-STATION_SCAN1` 绑定独立的 `CARTON_SCAN` 角色，新供箱不接受 ARM02 代报。仅有旧版供箱请求证据的在途动作兼容同线 ARM02 的原扫码回调。
 - 尾单允许保留纸箱余料。第一种盖型的余料进入 `OP-BUFFER01`，另一种盖型的余料保留在 `OP-WORK01`。
 
 ## 2. 参与方与边界
 
 | 参与方 | 负责事项 |
 | --- | --- |
-| WMS | 下发工单总数量，确认纸箱出库，接收工单供料汇总和完成通知 |
+| WMS | 下发工单总数量，校验箱码，按开箱成功记整箱出库，接收工单供料汇总并发送完成通知 |
 | WES | 任务调度、缓存优先级、纸箱数量计算、设备命令、事件处理、箱和工单状态 |
 | ECS（开箱机） | 执行 ARM01 供箱、ARM02 开箱、扫码事件转发、纸箱位置事件转发，并向 Buffer ECS 转交载板需求 |
 | ECS（BUFFER） | 接收开箱机 ECS 转交的载板需求，完成 Buffer 侧载板和人工工位流程 |
@@ -50,7 +50,7 @@ WES 不直接调用 ECS（BUFFER），也不依赖人工逐片记录完成数量
 当前实现将 `CARTON_LOAD_REQUEST` 作为 WES 到开箱机 ECS 的正式命令。命令字段为
 `task_id`、`carton_id`、`product_code`、`cover_type`、`planned_qty`、`max_get_layers`
 和 `source_command_code`。开箱机 ECS 负责把盖型、数量和载板数量转换为 Buffer ECS 的内部请求。
-在设备方确认新的换算规则前，`max_get_layers` 按每层 2 片计算，即
+现场须先确认独立取料命令、每板片数和成功回执口径。仅在本地 MOCK 约定每板 2 片时使用
 `ceil(planned_qty / 2)`。
 
 ## 4. 业务规则
@@ -106,8 +106,8 @@ WES 使用 `carton_id` 和 `barcode` 校验到达的纸箱，校验通过后才�
 ```text
 PICK_AND_PUT
 → SCAN_COMPLETED
-→ WMS 出库确认
-→ OPEN_CARTON
+→ WMS 箱码校验 ALLOW
+→ OPEN_CARTON 原命令 SUCCESS，整箱出库
 → CARTON_ARRIVED(location=OP-WORK01)
 ```
 
@@ -117,7 +117,7 @@ PICK_AND_PUT
 
 1. WMS 向 WES 提交包含上下盖总数量的开箱任务。
 2. WES 创建任务并保存 `upper_qty`、`lower_qty`。
-3. WES 查询 `OP-WORK01` 和 `OP-BUFFER01` 的纸箱状态。
+3. WES 核对退箱确认设备 `NG_BUFFER` 绑定，再查询 `OP-WORK01` 和 `OP-BUFFER01` 的纸箱状态。
 4. WES 选择工作位纸箱，或者请求缓存纸箱通过 `MOVE_BACKWARD` 返回工作位。
 5. 两个位置都没有可用纸箱时，WES 根据盖型剩余需求选择补箱对象。
 
@@ -136,15 +136,29 @@ PICK_AND_PUT
 1. WES 向 `OP-ARM01` 下发 `PICK_AND_PUT`。
 2. ECS 返回命令 ACK，后续返回原命令 Result。
 3. `OP-STATION_SCAN1` 上报 `SCAN_COMPLETED`。
-4. WES 向 WMS 请求箱码校验和出库确认。
-5. WMS 确认后，WES 保存 `carton_id`、`barcode`、`cover_type` 和 `planned_qty`。
+4. WES 通过 `carton.validate` 请求箱码校验。ALLOW 只授权开箱。
+5. WES 保存 WMS 核准的箱号、条码、盖型和整箱可用量 `available_pcs`。
 6. WES 向 `OP-ARM02` 下发 `OPEN_CARTON`。
-7. ECS 返回 `OPEN_CARTON` Result。
+7. WES 核验原 `OPEN_CARTON` 的成功 Result 后立即记整箱出库。ACK、失败、未知或待核对结果不能触发出库。
 8. ECS 上报 `CARTON_ARRIVED(location=OP-WORK01)`。
 9. WES 校验到达条码和盖型。
 10. WES 向 ECS（开箱机）发送本纸箱载板需求。
 11. ECS（开箱机）转交 ECS（BUFFER）。
-12. WES 更新当前盖型和纸箱数量。
+12. WES 在原取料命令成功后更新当前盖型和纸箱余量，无需人工放料确认。
+
+#### 单箱出库与工单供料
+
+出库依据为原开箱命令和已应用的成功 Result。WES 在开箱动作上保存原结果标识和整箱数量，
+不等待到箱、载板、取料、人工确认或工单汇总。例：上盖箱 22 片，本单计划取 5 片，
+开箱即出库 22 片，取料成功后本单累计 5 片，工作位或缓存位余 17 片。
+后续工单使用这 17 片时不再出库。取料失败或迟到冲突须核对实物，不自动撤销出库。
+
+联调采用可选的 `opening_machine.carton.opened@v1`（WES → WMS，facts），发送
+`task_id`、`product_code`、`carton_id`、`cover_type`、原开箱 `command_code` 和整箱
+`outbound_qty`。启用时与出库记录同事务登记发送，重试沿用同一 `operation_id`。
+RECORDED 或 DUPLICATE 表示接收成功。传输延迟不改变出库时点，也不阻塞取料。
+工作线参数 `report_carton_opened` 默认关闭，创建开箱命令时固定。现场启用前须与 WMS
+确认接口和唯一记账渠道，避免重复记账。旧命令未声明该选项时不自动补发。
 
 ### 5.4 工单完成
 
@@ -175,7 +189,7 @@ sequenceDiagram
         WES->>WES: 选择工作位纸箱<br/>location=OP-WORK01
     else OP-WORK01 为空且 OP-BUFFER01 有纸箱
         WES->>ECSM: POST /api/v1/device/command<br/>MOVE_BACKWARD<br/>source=OP-BUFFER01
-        ECSM-->>WES: HTTP ACK 200<br/>command_code
+        ECSM-->>WES: HTTP 200 ACK
         ECSM-->>WES: POST /api/v1/callback/result<br/>result=SUCCESS
         ECSM-->>WES: POST /api/v1/callback/event<br/>CARTON_ARRIVED<br/>location=OP-WORK01、carton_id、barcode
         WES-->>ECSM: 事件 ACK 200
@@ -191,28 +205,39 @@ sequenceDiagram
             ECSM-->>WES: CARTON_LOAD_REQUEST ACK
             ECSM->>ECSB: 转交载板需求<br/>cover_type、planned_qty、max_get_layers
             ECSB-->>ECSM: 载板需求 ACK
-            ECSM-->>WES: CARTON_LOAD_REQUEST Result<br/>request_id、result
+            ECSM-->>WES: CARTON_LOAD_REQUEST Result<br/>command_code、result
             WES->>WES: 成功后扣减 available_pcs 并更新 processed_qty
         else 需要新纸箱
-            WES->>ECSM: PICK_AND_PUT<br/>device_code=OP-ARM01<br/>source.cover_type、target=OP-STATION_INPUT01
-            ECSM-->>WES: HTTP ACK 200<br/>command_code
+            WES->>ECSM: PICK_AND_PUT<br/>device_code=OP-ARM01<br/>source.bin_type、source.cover_type、target=STATION_INPUT01
+            ECSM-->>WES: HTTP 200 ACK
             ECSM-->>WES: PICK_AND_PUT Result<br/>result、error_detail（沿现有空结果合同）
             ECSM-->>WES: SCAN_COMPLETED<br/>device_code=OP-STATION_SCAN1<br/>barcode、source_command_code
             WES-->>ECSM: 事件 ACK 200
 
-            WES->>WMS: carton.validate<br/>task_id、barcode、cover_type、planned_qty
+            WES->>WMS: carton.validate<br/>task_id、barcode、carton_id（候选）、expected_cover_type
 
-            alt WMS 允许出库
-                WMS-->>WES: carton.validate Result<br/>decision=OK、carton_id、outbound_qty
+            alt WMS 允许开箱
+                WMS-->>WES: carton.validate Result<br/>decision=ALLOW、carton_id、available_pcs、product_code、cover_type
                 WES->>ECSM: OPEN_CARTON<br/>device_code=OP-ARM02<br/>carton_id、cover_type、max_get_layers、source_command_code
-                ECSM-->>WES: HTTP ACK 200<br/>command_code
+                ECSM-->>WES: HTTP 200 ACK
                 ECSM-->>WES: OPEN_CARTON Result<br/>result、finish_time、error_detail
-                ECSM-->>WES: CARTON_ARRIVED<br/>location=OP-WORK01、carton_id、barcode、cover_type
-                WES-->>ECSM: 事件 ACK 200
-                WES->>WES: 校验到达纸箱并更新状态
-            else WMS 拒绝出库
-                WMS-->>WES: carton.validate Result<br/>decision=NG、reason
-                WES->>ECSM: 箱码 NG 转发<br/>source_command_code、decision=NG
+                alt 原开箱命令成功且无冲突
+                    WES->>WES: 记录整箱出库，不等待人工放料
+                    opt 已启用开箱出库通知
+                        WES-)WMS: carton.opened 原开箱命令号、箱号、整箱数量
+                    end
+                    ECSM-->>WES: CARTON_ARRIVED<br/>location=OP-WORK01、carton_id、barcode、cover_type
+                    WES-->>ECSM: 事件 ACK 200
+                    WES->>WES: 校验到达纸箱并更新状态
+                else 失败、未知或冲突
+                    WES->>WES: 等待原结果或核对，不记出库
+                end
+            else WMS 拒绝开箱
+                WMS-->>WES: carton.validate Result<br/>decision=REJECT、reason_code
+                Note over WES,ECSM: NG 转发接口待确认，当前保留拒绝记录
+                ECSM-->>WES: REJECTED_CARTON_REMOVED（原 ARM01 命令号）
+                Note over WES: 移除事件可先到。原校验明确拒绝且移除已确认后才允许重新供箱和校验。
+                Note over WES: 若原箱已登记开箱或取料，迟到移除触发人工核对，保留原命令并暂停后续调度。
                 WES->>WES: 保留任务缺口并进入异常处理
             end
         end
@@ -231,14 +256,19 @@ sequenceDiagram
         WES->>WES: 重新计算上下盖剩余数量
     end
 
-    WES->>WMS: task.supply_report<br/>upper_actual_qty、lower_actual_qty、carton_records、remaining_cartons
-    WMS-->>WES: task.supply_report Result<br/>accepted、report_id
-    WMS->>WES: task.completed<br/>task_id、task_version
-    WES-->>WMS: task.completed ACK 200
-    WES->>WES: 任务状态=COMPLETED
+    WES->>WMS: task.supply_report<br/>execution_target_sets、upper、lower
+    WMS-->>WES: task.supply_report Result<br/>RECORDED 或 DUPLICATE
+    WMS->>WES: task.completed<br/>task_id、product_code、supply_report_operation_id
+    WES-->>WMS: task.completed 首次接收 202
+    WES->>WES: 任务状态=COMPLETED，保留工作线
+    WES->>ECSM: TASK_COMPLETED
+    ECSM-->>WES: 原命令成功 Result
+    WES->>WES: 释放工作线
 ```
 
 ## 7. 数据状态
+
+以下为业务阶段示意。实际工单状态为 QUEUED、STARTING、STARTED、COMPLETED、CANCELLED。等待和在途阶段由 wait_reason、pending 和原动作表示。纸箱实际状态为 RESERVED、AT_WORK、CACHED、CONSUMED 及历史 AVAILABLE。当前协议配置、验签及剩余设备确认项见[联调说明](../../testing/opening-machine-mock.md)。
 
 ### 7.1 任务状态
 
@@ -305,7 +335,7 @@ AT_WORK
 | `processed_qty` | WES | 当前纸箱已纳入结算的数量 |
 | `remaining_qty` | WES | 当前盖型工单尚未完成的数量 |
 | `max_get_layers` | WES → ECS | Buffer 需要准备的载板数量 |
-| `actual_qty` | — | 本流程不使用该字段，ARM01 的 `PICK_AND_PUT` 结果沿现有空结果合同处理 |
+| `actual_qty` | — | 不作为计划扣量依据。若回传，取箱须为 1，取料须与 planned_qty 一致，否则等待核对 |
 
 数量关系：
 
@@ -360,7 +390,7 @@ target_location=OP-WORK01
 
 ### 8.3 重复和迟到消息
 
-- 重复 `SCAN_COMPLETED` 不得重复请求 WMS 出库确认。
+- 重复 `SCAN_COMPLETED` 不得重复请求箱码校验。重复开箱成功回执不得重复记出库。
 - 重复 `OPEN_CARTON Result` 不得重复创建人工纸箱任务。
 - 重复 `CARTON_ARRIVED` 不得重复改变 `remaining_qty`。
 - 迟到的缓存到位事件必须按 `carton_id` 和 `barcode` 匹配原缓存记录。
@@ -373,8 +403,8 @@ target_location=OP-WORK01
 3. `max_get_layers` 的单位是否为载板数量，以及 `planned_qty` 到 `max_get_layers` 的换算规则。
 4. `CARTON_LOAD_REQUEST` 当前已在 WES 侧声明为正式命令，设备方仍需确认是否直接复用
    `OPEN_CARTON.max_get_layers` 的寄存器握手。
-5. 对于不支持 `CARTON_LOAD_REQUEST` 的旧 ECS，WES 可沿现有兼容逻辑回退为 `OPEN_CARTON`。设备方仍需确认新命令是否需要独立业务 Result。
-6. 人工不记录数量时，当前实现采用 `CARTON_LOAD_REQUEST Result=SUCCESS` 作为计划结算依据。
+5. 旧 ECS 不支持独立取料命令时暂停自动调度，禁止再次发送 OPEN_CARTON。设备方仍需确认独立业务 Result。
+6. 人工不记录数量时，当前实现采用 `CARTON_LOAD_REQUEST Result=SUCCESS` 作为计划结算依据。历史取料、余箱及汇总恢复同样核对原命令类型和回传数量。旧版回退的开箱成功不能证明取料完成。跨单复用工作位或缓存位余箱时，按箱号逐笔核验构成余额的取料结算。即使工作位来源为空或仍指向原输入也须核验。任何一笔出现冲突均暂停复用。无取料历史的初始箱可按原流程使用。
    若现场要求以 Buffer ECS 的独立完成事实结算，需要增加对应 Result 或事件。
 7. `OP-WORK01` 和 `OP-BUFFER01` 同时有余箱时，哪一种盖型进入 `OP-BUFFER01`。当前规则采用“第一种盖型进入缓存，另一种盖型留在工作位”。
 8. `OP-BUFFER01` 已占用时，尾单是否暂停缓存动作并等待下一工单消费。

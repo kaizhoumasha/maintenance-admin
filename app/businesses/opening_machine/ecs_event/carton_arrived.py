@@ -11,12 +11,25 @@ from app.models import WorkLine
 from ..models import OpeningAction, OpeningCarton, OpeningTask
 
 
-class CartonArrivedData(CallbackPayload):
-    location: Literal["OP-WORK01", "OP-BUFFER01"]
+class ArrivalIdentity(CallbackPayload):
     carton_id: Annotated[str, Field(min_length=1)]
     cover_type: Literal["UPPER", "LOWER"]
     barcode: Annotated[str, Field(min_length=1)]
     source_command_code: Annotated[str, Field(min_length=1)]
+
+
+class TransitArrival(ArrivalIdentity):
+    location: Literal["OP-BUFFER_BEFORE_WORK"]
+
+
+@ecs_event("CARTON_ARRIVED", device_role="BEFORE_WORK", data=TransitArrival)
+async def transit_arrived(ctx: EcsEventContext, payload: TransitArrival) -> None:
+    # This roller position is internal to ECS. The receiver persists the receipt.
+    return
+
+
+class CartonArrivedData(ArrivalIdentity):
+    location: Literal["OP-WORK01", "OP-BUFFER01"]
     buffer_no: Annotated[int, Field(strict=True, ge=1, le=1)] | None = None
 
 
@@ -111,7 +124,7 @@ async def carton_arrived(ctx: EcsEventContext, payload: CartonArrivedData) -> No
         return
 
     # The action belongs to the consuming order. The carton retains its original order.
-    action = await ctx.session.scalar(
+    eligible = (
         select(OpeningAction)
         .join(OpeningTask, OpeningTask.task_id == OpeningAction.task_id)
         .where(
@@ -119,13 +132,36 @@ async def carton_arrived(ctx: EcsEventContext, payload: CartonArrivedData) -> No
             OpeningTask.state == "STARTED",
             OpeningAction.kind == kind,
             OpeningAction.carton_id == carton.carton_id,
-            OpeningAction.command_code == payload.source_command_code,
             OpeningAction.state.in_(("SENT", "APPLIED")),
         )
         .with_for_update()
     )
+    # Existing installations echo the individual action code. v1.19 keeps the
+    # ARM01 identity across moves, including those on a later work order.
+    action = await ctx.session.scalar(
+        eligible.where(OpeningAction.command_code == payload.source_command_code)
+    )
+    if action is None:
+        origin = await ctx.session.scalar(
+            select(OpeningAction.id).where(
+                OpeningAction.kind == "OPEN_CARTON",
+                OpeningAction.task_id == carton.task_id,
+                OpeningAction.carton_id == carton.carton_id,
+                OpeningAction.request_data["source_command_code"].as_string()
+                == payload.source_command_code,
+            )
+        )
+        if origin is not None:
+            # Never apply a delayed arrival from a previous visit. The ECS
+            # timestamp is frozen on retries. Ambiguous visits require review.
+            matches = (await ctx.session.scalars(eligible.limit(2))).all()
+            if len(matches) == 1:
+                candidate = matches[0]
+                issued = candidate.request_data.get("issued_at_ms")
+                if type(issued) is int and ctx.timestamp >= issued:
+                    action = candidate
     if action is None or (
-        kind == "OPEN_CARTON" and payload.source_command_code != carton.source_command_code
+        kind == "OPEN_CARTON" and action.command_code != carton.source_command_code
     ):
         ctx.note("OPENING_ACTION_NOT_ELIGIBLE", carton_id=carton.carton_id)
         return

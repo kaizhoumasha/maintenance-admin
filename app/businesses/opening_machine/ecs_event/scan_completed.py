@@ -15,6 +15,7 @@ class ScanCompletedData(CallbackPayload):
     source_command_code: str = Field(min_length=1)
 
 
+@ecs_event("SCAN_COMPLETED", device_role="CARTON_SCAN", data=ScanCompletedData)
 @ecs_event("SCAN_COMPLETED", device_role="ARM02", data=ScanCompletedData)
 async def scan_completed(ctx: EcsEventContext, payload: ScanCompletedData) -> None:
     original_action = select(OpeningAction).where(
@@ -48,8 +49,24 @@ async def scan_completed(ctx: EcsEventContext, payload: ScanCompletedData) -> No
     if action.state not in {"SENT", "APPLIED"} or action.device_code != arm01:
         ctx.note("OPENING_ACTION_NOT_ELIGIBLE", source_command_code=payload.source_command_code)
         return
-    if action.carton_id is not None:
-        if action.carton_id != payload.barcode:
+    # Before the independent scanner, ARM01 requests carried the cover only
+    # at the top level. Never infer legacy ownership just from a missing binding.
+    source = action.request_data.get("source") or {}
+    legacy = (
+        source.get("location_type") == "BIN"
+        and source.get("location_id")
+        and "cover_type" not in source
+        and "bin_type" not in source
+    )
+    if ctx.device_role == "ARM02" and not legacy:
+        ctx.note("OPENING_SCAN_SOURCE_CONFLICT")
+        return
+    if action.request_data.get("removed"):
+        ctx.note("OPENING_ACTION_NOT_ELIGIBLE", action_id=action.id)
+        return
+    scanned = action.request_data.get("barcode", action.carton_id)
+    if scanned is not None:
+        if scanned != payload.barcode:
             ctx.note("OPENING_CARTON_CONFLICT", carton_id=action.carton_id)
         return
     cover_type = (action.request_data or {}).get("cover_type")
@@ -59,10 +76,10 @@ async def scan_completed(ctx: EcsEventContext, payload: ScanCompletedData) -> No
     if payload.location != ctx.binding.position_bindings.get("CARTON_SCAN"):
         ctx.note("OPENING_SCAN_LOCATION_CONFLICT", action_id=action.id)
         return
-    if len(payload.barcode) > 128:
-        ctx.note("OPENING_CARTON_ID_TOO_LONG", action_id=action.id)
+    if len(payload.barcode) > 512:
+        ctx.note("OPENING_BARCODE_TOO_LONG", action_id=action.id)
         return
     # The current WMS contract uses the scan as the proposed carton identity.
     # Bind the task only once WMS confirms outbound stock.
-    action.carton_id = payload.barcode
+    action.request_data = {**action.request_data, "barcode": payload.barcode}
     task.pending = True

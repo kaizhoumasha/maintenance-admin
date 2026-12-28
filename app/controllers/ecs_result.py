@@ -5,6 +5,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, Request
 from fastapi.responses import Response
 
 from app.core.database import session_factory
+from app.core.ecs_callback_auth import authenticated_callback, authorized_owner
 from app.core.identifiers import uuid7
 from app.core.ratelimit import RateLimit
 from app.core.request_body import read_body_capped
@@ -53,6 +54,7 @@ router = APIRouter(tags=["ECS callbacks"], dependencies=[Depends(RateLimit(None)
     },
     responses={
         400: {"description": "INVALID_ENVELOPE"},
+        403: {"description": "FORBIDDEN_SOURCE"},
         404: {"description": "COMMAND_NOT_FOUND"},
         409: {"description": "RESULT_BEFORE_DISPATCH or IDEMPOTENCY_CONFLICT"},
         413: {"description": "PAYLOAD_TOO_LARGE"},
@@ -72,6 +74,8 @@ async def result_callback(request: Request, background_tasks: BackgroundTasks):
         body_available = True
         if len(raw) > 262144:
             result = reply(413, "PAYLOAD_TOO_LARGE")
+        elif not authenticated_callback(request, raw):
+            result = reply(403, "FORBIDDEN_SOURCE")
         else:
             service = getattr(request.app.state, "ecs_commands", None)
             if service is None:
@@ -81,6 +85,7 @@ async def result_callback(request: Request, background_tasks: BackgroundTasks):
                     session,
                     raw,
                     service,
+                    authorize_owner=authorized_owner,
                     on_result=getattr(request.app.state, "ecs_result_committed", None),
                     attempt_id=str(exchange_id),
                 )

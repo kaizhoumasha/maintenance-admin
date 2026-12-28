@@ -74,6 +74,17 @@ def observe_tick(task, state, **kwargs):
             PATH=os.environ["PATH"],
             PYTHONPATH=str(Path.cwd()),
             ENVIRONMENT="local",
+            OPENING_ECS_LINES=json.dumps(
+                {
+                    "OPEN-MOCK-01": dict(
+                        completion_device="MOCK-CLOSE",
+                        pcs_per_board=2,
+                        load_contract="OPEN_ONLY_THEN_LOAD_RESULT_AFTER_TRANSFER",
+                        exception_notify=True,
+                        report_carton_opened=True,
+                    )
+                }
+            ),
             DATABASE_URL=url,
             REDIS_URL=os.environ["TEST_REDIS_URL"],
             JWT_SECRET_KEY=get_settings().JWT_SECRET_KEY,
@@ -181,11 +192,15 @@ async def test_opening_worker_recovers_deliveries_and_consumes_two_orders(openin
         command = (await until(commands, lambda items: len(items) > index))[index]
         index += 1
         assert command["task_type"] == kind
+        if kind == "TASK_COMPLETED":
+            assert command["device_code"] == "MOCK-CLOSE"
         return command["command_code"], command["params"]
 
     async def success(code):
         response = await peer.post(f"/mock/commands/{code}/result", json={"result": "SUCCESS"})
         assert response.status_code == 200, response.text
+
+    origins = {}
 
     async def event(code, device, location, barcode, **fields):
         response = await peer.post(
@@ -193,7 +208,10 @@ async def test_opening_worker_recovers_deliveries_and_consumes_two_orders(openin
             json={
                 "device_code": device,
                 "data": dict(
-                    source_command_code=code, location=location, barcode=barcode, **fields
+                    source_command_code=origins[barcode],
+                    location=location,
+                    barcode=barcode,
+                    **fields,
                 ),
             },
         )
@@ -233,6 +251,9 @@ async def test_opening_worker_recovers_deliveries_and_consumes_two_orders(openin
         await success(code)
         await until(task, lambda row: row.state == "COMPLETED" and not row.pending)
 
+    async def first_status():
+        return (await api.get(tasks + "/first")).raise_for_status().json()
+
     (await peer.put("/mock/available?value=false")).raise_for_status()
     await submit("first", 1, 5, 3)
     original = await until(outage)
@@ -240,13 +261,15 @@ async def test_opening_worker_recovers_deliveries_and_consumes_two_orders(openin
     (await peer.put("/mock/available?value=true")).raise_for_status()
     for cover, qty in (("UPPER", 5), ("LOWER", 3)):
         pick, params = await next_command("PICK_AND_PUT")
-        assert params["cover_type"] == cover
+        assert params["source"]["cover_type"] == cover
+        assert params["source"]["bin_type"] == "548"
+        origins[cover] = pick
         await success(pick)
         if cover == "UPPER":
             assert original.operation_id == pick
             await waiting_for_event()
             (await api.put(mode, json={"mode": "unavailable"})).raise_for_status()
-        await event(pick, "MOCK-ARM02", "OP-STATION_SCAN1", cover)
+        await event(pick, "MOCK-SCAN1", "OP-STATION_SCAN1", cover)
         if cover == "UPPER":
             validation = await until(outage)
             assert validation.operation == "opening_machine.carton.validate@v1"
@@ -254,7 +277,19 @@ async def test_opening_worker_recovers_deliveries_and_consumes_two_orders(openin
             (await api.put(mode, json={"mode": "accept"})).raise_for_status()
         opened, params = await next_command("OPEN_CARTON")
         assert params["carton_id"] == cover
+        assert cover not in (await first_status())["outbound_cartons"]
         await success(opened)
+        await success(opened)
+        status = await until(
+            first_status, lambda row, cover=cover: cover in row["outbound_cartons"]
+        )
+        outbound = status["outbound_cartons"][cover]
+        assert outbound["command_code"] == opened
+        assert outbound["outbound_qty"] == (22 if cover == "UPPER" else 16)
+        assert len(await commands()) == index
+        await event(
+            opened, "MOCK-ROLL", "OP-BUFFER_BEFORE_WORK", cover, carton_id=cover, cover_type=cover
+        )
         await event(opened, "MOCK-WORK", "OP-WORK01", cover, carton_id=cover, cover_type=cover)
         load, params = await next_command("CARTON_LOAD_REQUEST")
         assert params["planned_qty"] == qty
@@ -297,7 +332,7 @@ async def test_opening_worker_recovers_deliveries_and_consumes_two_orders(openin
     assert (params["carton_id"], params["planned_qty"]) == ("LOWER", 13)
     await success(work)
     move, params = await next_command("MOVE_BACKWARD")
-    assert params["carton_id"] == "UPPER"
+    assert params == {"source": {"location_id": "OP-BUFFER01", "location_type": "WORK_PLATFORM"}}
     await success(move)
     await waiting_for_event()
     await event(move, "MOCK-WORK", "OP-WORK01", "UPPER", carton_id="UPPER", cover_type="UPPER")
@@ -305,6 +340,7 @@ async def test_opening_worker_recovers_deliveries_and_consumes_two_orders(openin
     assert (params["carton_id"], params["planned_qty"]) == ("UPPER", 17)
     await success(load)
     await complete("second", 17, 13)
+    assert not (await second_status())["outbound_cartons"]
     assert len(await commands()) == index
     async with factory() as session:
         boxes = (await session.scalars(select(OpeningCarton))).all()

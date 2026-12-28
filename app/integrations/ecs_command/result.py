@@ -56,7 +56,13 @@ def _block_for_reconciliation(command: EcsCommand, reason: str) -> None:
 
 
 async def receive_ecs_result(
-    session: AsyncSession, raw: bytes, service, *, on_result=None, attempt_id: str | None = None
+    session: AsyncSession,
+    raw: bytes,
+    service,
+    *,
+    on_result=None,
+    authorize_owner=None,
+    attempt_id: str | None = None,
 ) -> EcsResponse:
     attempt_id = attempt_id or str(uuid7())
     if len(raw) > 262144:
@@ -85,6 +91,11 @@ async def receive_ecs_result(
             reply(404, "COMMAND_NOT_FOUND"),
             diagnostic_reason="DEVICE_MISMATCH" if command is not None else "COMMAND_NOT_FOUND",
         )
+    # Historical results follow the original command even after a device is rebound.
+    if authorize_owner is not None and not authorize_owner(
+        command.owner_domain, command.device_code
+    ):
+        return reply(403, "FORBIDDEN_SOURCE")
     evidence = await session.get(EcsResultEvidence, (command.command_code, digest))
     if evidence:
         if evidence.effective_payload != core:

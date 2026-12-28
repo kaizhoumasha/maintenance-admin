@@ -18,7 +18,10 @@ from app.businesses.opening_machine.ecs_command import (
     PickAndPut,
     TaskCompleted,
 )
-from app.businesses.opening_machine.ecs_event.carton_arrived import CartonArrivedData
+from app.businesses.opening_machine.ecs_event.carton_arrived import (
+    CartonArrivedData,
+    TransitArrival,
+)
 from app.businesses.opening_machine.ecs_event.scan_completed import ScanCompletedData
 from app.core.clock import unix_ms
 from app.integrations.ecs_command.contracts import CommandEnvelope, ErrorDetail
@@ -36,7 +39,7 @@ class Outcome(BaseModel):
 class Arrival(BaseModel):
     model_config = ConfigDict(extra="forbid")
     device_code: str
-    data: CartonArrivedData | ScanCompletedData
+    data: CartonArrivedData | TransitArrival | ScanCompletedData
 
 
 def create_app(wes_port: int = 8000):
@@ -85,7 +88,7 @@ def create_app(wes_port: int = 8000):
         declaration = command_declaration(model)
         if body.device_code not in DEVICES.values() or not (
             declaration.any_device_role
-            or any(DEVICES[b.device_role] == body.device_code for b in declaration.bindings)
+            or any(DEVICES.get(b.device_role) == body.device_code for b in declaration.bindings)
         ):
             return JSONResponse({"code": 404, "message": "DEVICE_NOT_FOUND"}, 404)
         annex = declaration.annex
@@ -142,7 +145,10 @@ def create_app(wes_port: int = 8000):
     @app.post("/mock/commands/{code}/event")
     async def event(code: str, body: Arrival):
         original = command(code)
-        if body.data.source_command_code != code:
+        if body.data.source_command_code != code and (
+            original.task_type == "PICK_AND_PUT"
+            or command(body.data.source_command_code).task_type != "PICK_AND_PUT"
+        ):
             raise HTTPException(409, "Mismatched event source")
         kind = "SCAN_COMPLETED" if isinstance(body.data, ScanCompletedData) else "CARTON_ARRIVED"
         if (original.task_type == "PICK_AND_PUT") != (

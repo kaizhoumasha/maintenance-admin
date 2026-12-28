@@ -15,6 +15,7 @@ TASK_CANCELLED = "opening_machine.task.cancelled@v1"
 TASK_STARTED = "opening_machine.task.started@v1"
 STATION_EVENT = "opening_machine.station.event_report@v1"
 REPLENISHMENT = "opening_machine.pallet.replenishment@v1"
+CARTON_OPENED = "opening_machine.carton.opened@v1"
 CARTON_VALIDATE = "opening_machine.carton.validate@v1"
 DISCREPANCY = "opening_machine.carton.quantity_discrepancy_report@v1"
 CARTON_SUPPLY_REPORT = "opening_machine.carton.supply_report@v1"
@@ -37,6 +38,7 @@ class _Task:
     cancelled: bool = False
     execution_target_sets: int | None = None
     supply_report_operation_id: str | None = None
+    outbound_cartons: dict[str, dict] = field(default_factory=dict)
 
 
 def _piece_counts(totals: dict[str, Any]) -> bool:
@@ -65,6 +67,7 @@ class OpeningMachineWmsMock:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     _outgoing: dict[tuple, dict] = field(default_factory=dict)
 
+    _validated: dict[tuple[str, str], tuple[str, int]] = field(default_factory=dict)
     _pending: dict[str, tuple[tuple, dict]] = field(default_factory=dict)
 
     def task_status(self, task_id: str) -> dict:
@@ -317,6 +320,9 @@ class OpeningMachineWmsMock:
                 )
             ):
                 return 200, "DECIDED", {"decision": "REJECT", "reason_code": "INVALID_DATA"}
+            cover = data["expected_cover_type"]
+            available = 22 if cover == "UPPER" else 16
+            self._validated[task.task_id, data["carton_id"]] = (cover, available)
             return (
                 200,
                 "DECIDED",
@@ -326,12 +332,32 @@ class OpeningMachineWmsMock:
                     "product_code": self.product_code,
                     "cover_type": data["expected_cover_type"],
                     "material_code": f"{data['expected_cover_type']}-{self.product_code}",
-                    "available_pcs": 22 if data["expected_cover_type"] == "UPPER" else 16,
-                    "outbound_qty": data.get(
-                        "planned_qty", 22 if data["expected_cover_type"] == "UPPER" else 16
-                    ),
+                    "available_pcs": available,
                 },
             )
+        if operation == CARTON_OPENED:
+            from .request.opening_machine_carton_opened_v1 import CartonOpened
+
+            try:
+                fact = CartonOpened.model_validate(data)
+            except ValueError:
+                return 422, "REJECTED", {"reason_code": "INVALID_DATA"}
+            task = self._tasks.get(fact.task_id)
+            if (
+                not task
+                or not task.started
+                or task.cancelled
+                or fact.product_code != self.product_code
+                or self._validated.get((fact.task_id, fact.carton_id))
+                != (fact.cover_type, fact.outbound_qty)
+                or any(fact.carton_id in other.outbound_cartons for other in self._tasks.values())
+            ):
+                return 409, "CONFLICT", {"reason_code": "REFERENCE_CONFLICT"}
+            task.outbound_cartons[fact.carton_id] = {
+                **fact.model_dump(),
+                "operation_id": operation_id,
+            }
+            return 200, "RECORDED", {}
         if operation == REPLENISHMENT:
             return 200, "DECIDED", {"decision": "WAIT", "retry_after_ms": 5000}
         if operation in {CARTON_SUPPLY_REPORT, SUPPLY_REPORT}:

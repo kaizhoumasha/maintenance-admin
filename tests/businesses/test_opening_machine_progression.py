@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from app.businesses.opening_machine.contract import LineContract
 from app.businesses.opening_machine.ecs_event.scan_completed import (
     ScanCompletedData,
     scan_completed,
@@ -14,10 +15,35 @@ from app.businesses.opening_machine.service import OpeningMachineService
 from app.integrations.ecs_command import UnsupportedEcsCommand
 
 
+def _service(*args):
+    return OpeningMachineService(
+        *args,
+        contracts={
+            "OPEN-LINE-01": LineContract(
+                completion_device="OP-BUFFER01",
+                pcs_per_board=2,
+                load_contract="OPEN_ONLY_THEN_LOAD_RESULT_AFTER_TRANSFER",
+                exception_notify=True,
+            )
+        },
+    )
+
+
 class _Session:
     def __init__(self, task, *, line=None, action=None):
         self.task = task
-        self.line = line
+        self.line = line or SimpleNamespace(
+            line_code="OPEN-LINE-01", device_bindings={}, position_bindings={}
+        )
+        self.line.device_bindings = {
+            "ARM01": "OP-ARM01",
+            "ARM02": "OP-ARM02",
+            "CARTON_SCAN": "OP-STATION_SCAN1",
+            "NG_BUFFER": "OP-NG",
+            "WORK": "OP-WORK01",
+            "REMAINING_BUFFER": "OP-BUFFER01",
+            **self.line.device_bindings,
+        }
         self.action = action
         self.added = []
         self._scalar_calls = 0
@@ -81,7 +107,7 @@ async def test_scan_pending_selects_queued_task_and_sends_started_intent():
         send=send,
         clock=lambda: datetime(2026, 11, 28, tzinfo=UTC),
     )
-    service = OpeningMachineService(
+    service = _service(
         SimpleNamespace(session_factory=lambda: _Session(task), wms=wms), TaskStarted
     )
 
@@ -149,7 +175,7 @@ async def test_scan_pending_reads_positions_into_pick_and_put_intent(follow_up):
         sent.update(kwargs)
         return SimpleNamespace(command_code="cmd-1")
 
-    service = OpeningMachineService(
+    service = _service(
         SimpleNamespace(
             session_factory=lambda: session,
             ecs=SimpleNamespace(
@@ -177,7 +203,7 @@ async def test_scan_pending_reads_positions_into_pick_and_put_intent(follow_up):
 
 
 @pytest.mark.asyncio
-async def test_scan_completed_fills_carton_id_after_pick_and_put():
+async def test_scan_completed_preserves_raw_barcode_until_wms_assigns_carton_id():
     action = SimpleNamespace(
         id="action-1",
         task_id="OPEN-002",
@@ -197,9 +223,10 @@ async def test_scan_completed_fills_carton_id_after_pick_and_put():
     notes = []
     ctx = SimpleNamespace(
         session=session,
-        device_code="OP-ARM02",
+        device_code="OP-STATION_SCAN1",
+        device_role="CARTON_SCAN",
         binding=SimpleNamespace(
-            device_bindings={"ARM01": "OP-ARM01"},
+            device_bindings={"ARM01": "OP-ARM01", "CARTON_SCAN": "OP-STATION_SCAN1"},
             position_bindings={"CARTON_SCAN": "STATION_SCAN1"},
         ),
         work_line_id=1,
@@ -210,7 +237,8 @@ async def test_scan_completed_fills_carton_id_after_pick_and_put():
         ScanCompletedData(location="STATION_SCAN1", barcode="U001", source_command_code="cmd-1"),
     )
 
-    assert action.carton_id == "U001"
+    assert action.carton_id is None
+    assert action.request_data["barcode"] == "U001"
     assert task.upper_carton_id is None
     assert notes == []
 
@@ -274,7 +302,7 @@ async def test_scan_pending_waits_for_pick_result_before_next_cover():
     )
     session = _Session(task, action=action)
     command = SimpleNamespace(result=None)
-    service = OpeningMachineService(
+    service = _service(
         SimpleNamespace(
             session_factory=lambda: session,
             ecs=SimpleNamespace(
@@ -362,6 +390,8 @@ async def test_scan_pending_moves_cached_carton_after_work_position_is_empty():
     owner.upper_processed_qty = 2
     load = SimpleNamespace(
         id="load-1",
+        task_id=owner.task_id,
+        state="APPLIED",
         command_code=cached.source_command_code,
         pending=False,
         request_data=dict(
@@ -374,20 +404,24 @@ async def test_scan_pending_moves_cached_carton_after_work_position_is_empty():
     )
 
     class CacheSession(_CartonProgressSession):
-        async def execute(self, query):
-            if query.column_descriptions[0]["name"] == "OpeningAction":
-                return SimpleNamespace(one_or_none=lambda: (load, owner))
-            return await super().execute(query)
+        async def scalar(self, query):
+            if query.column_descriptions[0]["name"] == "OpeningTask":
+                return owner
+            if query.column_descriptions[0]["name"] == "OpeningAction" and self._scalar_calls:
+                return load
+            return await super().scalar(query)
 
     session = CacheSession(task, line, None, cached)
-    result = SimpleNamespace(needs_reconciliation=False, result={"result": "SUCCESS"})
+    result = SimpleNamespace(
+        task_type="CARTON_LOAD_REQUEST", needs_reconciliation=False, result={"result": "SUCCESS"}
+    )
     created = {}
 
     async def create(session, **kwargs):
         created.update(kwargs)
         return SimpleNamespace(command_code="move-cmd-1")
 
-    service = OpeningMachineService(
+    service = _service(
         SimpleNamespace(
             session_factory=lambda: session,
             ecs=SimpleNamespace(create=create, get_command=AsyncMock(return_value=result)),
@@ -398,11 +432,12 @@ async def test_scan_pending_moves_cached_carton_after_work_position_is_empty():
 
     assert await service.scan_pending() == 1
     assert created["device_code"] == "OP-BUFFER01"
-    assert created["command"].carton_id == "CACHED-001"
+    assert "carton_id" not in created["command"].model_dump()
     assert created["command"].source.location_id == "OP-BUFFER01"
     action = next(
         value for value in session.added if getattr(value, "kind", None) == "MOVE_BACKWARD"
     )
+    assert action.carton_id == "CACHED-001"
     assert action.sequence_no == 0
     assert task.pending is True
 
@@ -422,14 +457,14 @@ async def test_scan_pending_does_not_request_arm01_when_work_carton_is_available
         location="OP-WORK01",
         state="AT_WORK",
     )
-    session = _CartonProgressSession(task, line, first_carton=work_carton)
+    session = _CartonProgressSession(task, line, first_carton=work_carton, next_sequence=1)
     created = []
 
     async def create(session, **kwargs):
         created.append(kwargs)
         return SimpleNamespace(command_code="unexpected")
 
-    service = OpeningMachineService(
+    service = _service(
         SimpleNamespace(
             session_factory=lambda: session,
             ecs=SimpleNamespace(create=create),
@@ -439,7 +474,9 @@ async def test_scan_pending_does_not_request_arm01_when_work_carton_is_available
     )
 
     assert await service.scan_pending() == 1
-    assert created == []
+    (request,) = created
+    assert request["device_code"] == "OP-ARM02"
+    assert request["command"].carton_id == "WORK-001"
     assert task.upper_carton_id == "WORK-001"
 
 
@@ -463,14 +500,14 @@ async def test_scan_pending_sends_carton_load_request_with_exact_plan():
         state="AT_WORK",
     )
 
-    session = _CartonProgressSession(task, line, first_carton=work_carton)
+    session = _CartonProgressSession(task, line, first_carton=work_carton, next_sequence=1)
     created = {}
 
     async def create(session, **kwargs):
         created.update(kwargs)
         return SimpleNamespace(command_code="load-cmd-1")
 
-    service = OpeningMachineService(
+    service = _service(
         SimpleNamespace(
             session_factory=lambda: session,
             ecs=SimpleNamespace(create=create),
@@ -517,7 +554,7 @@ async def test_carton_load_request_uses_next_sequence_for_repeated_loads():
     async def create(session, **kwargs):
         return SimpleNamespace(command_code="load-sequence")
 
-    service = OpeningMachineService(
+    service = _service(
         SimpleNamespace(
             session_factory=lambda: session,
             ecs=SimpleNamespace(create=create),
@@ -534,7 +571,7 @@ async def test_carton_load_request_uses_next_sequence_for_repeated_loads():
 
 
 @pytest.mark.asyncio
-async def test_carton_load_request_falls_back_to_open_carton_for_legacy_ecs():
+async def test_unsupported_load_cannot_reopen_an_already_open_carton():
     task = _progress_task("OPEN-LOAD-LEGACY")
     task.upper_qty = 5
     line = _progress_line(task)
@@ -559,7 +596,7 @@ async def test_carton_load_request_falls_back_to_open_carton_for_legacy_ecs():
             raise UnsupportedEcsCommand("legacy route only accepts OPEN_CARTON")
         return SimpleNamespace(command_code="legacy-open-carton")
 
-    service = OpeningMachineService(
+    service = _service(
         SimpleNamespace(
             session_factory=lambda: session,
             ecs=SimpleNamespace(create=create),
@@ -569,23 +606,9 @@ async def test_carton_load_request_falls_back_to_open_carton_for_legacy_ecs():
     )
 
     assert await service.scan_pending() == 1
-    assert [type(command).__name__ for command in commands] == [
-        "CartonLoadRequest",
-        "OpenCarton",
-    ]
-    assert commands[1].model_dump() == {
-        "task_id": "OPEN-LOAD-LEGACY",
-        "carton_id": "WORK-LEGACY",
-        "product_code": "548",
-        "cover_type": "UPPER",
-        "max_get_layers": 3,
-        "source_command_code": "OPEN-LOAD-LEGACY",
-    }
-    action = next(
-        value for value in session.added if getattr(value, "kind", None) == "CARTON_LOAD_REQUEST"
-    )
-    assert action.request_data["planned_qty"] == 5
-    assert action.request_data["ecs_command_type"] == "OpenCarton"
+    assert [type(command).__name__ for command in commands] == ["CartonLoadRequest"]
+    assert task.wait_reason == "LOAD_COMMAND_UNSUPPORTED"
+    assert task.pending and not session.added
 
 
 @pytest.mark.asyncio
@@ -637,12 +660,13 @@ async def test_carton_load_result_respects_remaining_demand(target, settled):
 
     async def get_command(*args, **kwargs):
         return SimpleNamespace(
+            task_type="CARTON_LOAD_REQUEST",
             command_code=action.command_code,
             applied_result_id="load-result-2",
             result={"result": "SUCCESS"},
         )
 
-    service = OpeningMachineService(
+    service = _service(
         SimpleNamespace(
             session_factory=lambda: session,
             ecs=SimpleNamespace(get_command=get_command),
@@ -712,6 +736,7 @@ async def test_replayed_carton_load_result_does_not_decrement_again():
 
     async def get_command(*args, **kwargs):
         return SimpleNamespace(
+            task_type="CARTON_LOAD_REQUEST",
             command_code=action.command_code,
             applied_result_id="load-result-idempotent",
             result={"result": "SUCCESS"},
@@ -720,7 +745,7 @@ async def test_replayed_carton_load_result_does_not_decrement_again():
     async def create(session, **kwargs):
         return SimpleNamespace(command_code="next-load")
 
-    service = OpeningMachineService(
+    service = _service(
         SimpleNamespace(
             session_factory=session_factory,
             ecs=SimpleNamespace(get_command=get_command, create=create),
@@ -772,7 +797,7 @@ async def test_move_backward_result_waits_for_carton_arrived():
             result={"result": "SUCCESS"},
         )
 
-    service = OpeningMachineService(
+    service = _service(
         SimpleNamespace(
             session_factory=lambda: session,
             ecs=SimpleNamespace(create=create, get_command=get_command),
@@ -813,7 +838,7 @@ async def test_failed_pick_notifies_without_stopping_the_task():
         created.update(kwargs)
         return SimpleNamespace(command_code="notify-1")
 
-    service = OpeningMachineService(
+    service = _service(
         SimpleNamespace(
             session_factory=lambda: _Session(task, action=action),
             ecs=SimpleNamespace(
@@ -858,7 +883,7 @@ async def test_failed_pick_continues_when_notification_cannot_be_sent():
     async def create(session, **kwargs):
         raise RuntimeError("notification unavailable")
 
-    service = OpeningMachineService(
+    service = _service(
         SimpleNamespace(
             session_factory=lambda: _Session(task, action=action),
             ecs=SimpleNamespace(
@@ -893,6 +918,7 @@ async def test_scan_pending_waits_for_scan_after_successful_pick_result_without_
         state="APPLIED",
         command_code="cmd-1",
         sequence_no=1,
+        request_data={"cover_type": "UPPER"},
         carton_id=None,
     )
 
@@ -902,7 +928,7 @@ async def test_scan_pending_waits_for_scan_after_successful_pick_result_without_
         nonlocal created
         created = True
 
-    service = OpeningMachineService(
+    service = _service(
         SimpleNamespace(
             session_factory=lambda: _Session(task, action=action),
             ecs=SimpleNamespace(
