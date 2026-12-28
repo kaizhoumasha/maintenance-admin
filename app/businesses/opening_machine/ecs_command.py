@@ -21,6 +21,11 @@ class OpeningLocation(BaseModel):
     location_type: Annotated[str, Field(min_length=1)]
 
 
+class PickSource(OpeningLocation):
+    bin_type: Annotated[str, Field(min_length=1)]
+    cover_type: Annotated[str, Field(pattern="^(UPPER|LOWER)$")]
+
+
 @ecs_command(
     "PICK_AND_PUT",
     device_roles=("ARM01",),
@@ -34,9 +39,8 @@ class OpeningLocation(BaseModel):
 class PickAndPut(BaseModel):
     model_config = ConfigDict(strict=True, extra="ignore")
 
-    cover_type: Annotated[str, Field(pattern="^(UPPER|LOWER)$")]
     start_operation_id: Annotated[str, Field(min_length=1)]
-    source: OpeningLocation
+    source: PickSource
     target: OpeningLocation
 
 
@@ -97,13 +101,12 @@ class CartonLoadRequest(_CartonCommandFields):
 class MoveBackward(BaseModel):
     model_config = ConfigDict(strict=True, extra="ignore")
 
-    carton_id: Annotated[str, Field(min_length=1)]
     source: OpeningLocation
 
 
 @ecs_command(
     "TASK_COMPLETED",
-    device_roles=("REMAINING_BUFFER",),
+    device_roles=("REMAINING_BUFFER", "COMPLETION"),
     annex_id="opening_machine.task_completed",
     annex_version="1",
     result=OpeningResult,

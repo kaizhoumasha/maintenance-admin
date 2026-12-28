@@ -1,8 +1,14 @@
 from functools import lru_cache
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class CallbackSigner(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    app_id: str = Field(pattern=r"^[a-zA-Z0-9._-]+$")
+    app_secret: SecretStr = Field(min_length=32)
 
 
 class Settings(BaseSettings):
@@ -27,6 +33,8 @@ class Settings(BaseSettings):
     # Transport 任务创建后超过该时长仍无确定终态就输出卡住告警(暂定 2 小时,按现场 SOP 调整)
     TRANSPORT_STUCK_ALERT_MINUTES: int = Field(default=120, gt=0)
 
+    ECS_CALLBACK_SIGNERS: dict[str, CallbackSigner] = Field(default_factory=dict, repr=False)
+    OPENING_ECS_LINES: dict[str, dict] = Field(default_factory=dict)
     XRAY_TRANSIT_TARGETS: dict[str, dict[str, dict]] = Field(default_factory=dict)
     XRAY_RETURN_RACKS: dict[str, dict] = Field(default_factory=dict)
     XRAY_OUTLET_NG_LOCATIONS: dict[str, str] = Field(default_factory=dict)

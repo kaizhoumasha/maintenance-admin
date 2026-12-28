@@ -6,6 +6,10 @@ from .request.opening_machine_task_supply_report_v1 import TaskSupplyReport
 
 ENTRY_MODULES = (
     "app.businesses.opening_machine.ecs_event.scan_completed",
+    "app.businesses.opening_machine.ecs_event.pallets_empty",
+    "app.businesses.opening_machine.ecs_event.pallets_full",
+    "app.businesses.opening_machine.ecs_event.waste_full",
+    "app.businesses.opening_machine.ecs_event.rejected_carton_removed",
     "app.businesses.opening_machine.ecs_event.carton_arrived",
     "app.businesses.opening_machine.callback.opening_machine_task_issued_v1",
     "app.businesses.opening_machine.callback.opening_machine_task_submit_v1",
@@ -26,6 +30,22 @@ PROGRESSION = "scan_pending"
 
 
 def build_service(capabilities):
+    from app.core import get_settings
+
+    from .contract import LineContract
     from .service import OpeningMachineService
 
-    return OpeningMachineService(capabilities, TaskStarted, TaskSupplyReport, CartonValidate)
+    settings = get_settings()
+    return OpeningMachineService(
+        capabilities,
+        TaskStarted,
+        TaskSupplyReport,
+        CartonValidate,
+        contracts={
+            key: LineContract.model_validate(data)
+            for key, data in settings.OPENING_ECS_LINES.items()
+        },
+        signed_devices=None
+        if settings.ENVIRONMENT == "local"
+        else frozenset(settings.ECS_CALLBACK_SIGNERS),
+    )

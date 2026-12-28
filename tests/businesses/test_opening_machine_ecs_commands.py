@@ -12,17 +12,17 @@ from app.integrations.ecs_command import compile_commands
 
 
 def test_opening_machine_ecs_commands_validate_contract_fields():
-    assert PickAndPut(
-        cover_type="UPPER",
-        start_operation_id="op-1",
-        source=OpeningLocation(location_id="STATION_A", location_type="BIN"),
-        target=OpeningLocation(location_id="STATION_INPUT01", location_type="BIN"),
-    ).model_dump() == {
-        "cover_type": "UPPER",
+    pick = {
         "start_operation_id": "op-1",
-        "source": {"location_id": "STATION_A", "location_type": "BIN"},
+        "source": {
+            "location_id": "STATION_A",
+            "location_type": "BIN",
+            "bin_type": "548",
+            "cover_type": "UPPER",
+        },
         "target": {"location_id": "STATION_INPUT01", "location_type": "BIN"},
     }
+    assert PickAndPut.model_validate(pick).model_dump(mode="json") == pick
     assert OpenCarton(
         task_id="OPEN-001",
         carton_id="U001",
@@ -32,10 +32,8 @@ def test_opening_machine_ecs_commands_validate_contract_fields():
         source_command_code="cmd-1",
     )
     assert MoveBackward(
-        carton_id="U001",
         source=OpeningLocation(location_id="OP-BUFFER01", location_type="WORK_PLATFORM"),
     ).model_dump() == {
-        "carton_id": "U001",
         "source": {"location_id": "OP-BUFFER01", "location_type": "WORK_PLATFORM"},
     }
     assert CartonLoadRequest(
@@ -112,8 +110,7 @@ def test_open_carton_legacy_fallback_is_accepted_by_the_registered_ecs_contract(
         (
             MoveBackward,
             {
-                "carton_id": "",
-                "source": {"location_id": "OP-BUFFER01", "location_type": "WORK_PLATFORM"},
+                "source": {"location_id": "", "location_type": "WORK_PLATFORM"},
             },
         ),
         (
