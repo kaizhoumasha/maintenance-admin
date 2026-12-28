@@ -2,7 +2,21 @@
 
 本稿按 2026-11-13 工程评审 D1–D52 更新，单一产品 MVP 按开箱机工作线现场约定的产品投用，支持该产品连续下单。WES 负责工单、选源、设备授权和结算。WMS、ECS、PLC、Buffer 和 AGV 提供决定或执行事实。 [概要设计](opening-machine-overview-design.md) · [历史配对算法推演](opening-machine-pairing-algorithm-design.md)
 
-本文沿用现有 WES 通用接口。开箱机专属 operation、命令名、事件扩展字段和示例均为接口评审稿，正式报文按第 10 节对齐。供应商已有字段与待补齐的字段分别标注。当前 WES 通用接口可承载该流程，开箱机业务注册待开发。
+本文沿用现有 WES 通用接口。后续章节保留了历史 ARM03/ARM04 评审内容和供应商 PDF 对照，现场人工工位联调应以“当前人工工位合同冻结”一节及对应 SPEC、MOCK 测试为准。供应商仍需确认真实 URL、设备编码、信封字段和 Result 载荷。
+
+## 当前人工工位合同冻结
+
+本节是 ARM03、ARM04 移除后的现场联调合同，优先于本文后续保留的历史机械臂章节。当前流程由人工完成开箱后的取料，WES 不接收逐片、逐层或载板编号记录。
+
+- 供应商纸箱到位事件统一使用 `CARTON_ARRIVED`。开箱机没有 `BIN_ARRIVED` 事件，`BIN` 只表示仓库料箱或来源位置。
+- `OPEN_CARTON` 由 ARM02 执行。成功 Result 立即形成整箱出库事实，Result 可以是空对象。WMS 不等待人工取料确认。
+- `CARTON_LOAD_REQUEST` 由 ARM02 执行，用于人工取料计划结算。请求必须携带 `task_id`、`carton_id`、`product_code`、`cover_type`、`planned_qty`、`max_get_layers` 和 `source_command_code`。Result 如果带 `data.actual_qty`，必须等于 `planned_qty`。
+- `CARTON_ARRIVED` 工作位使用 `location=OP-WORK01`，缓存位使用 `location=OP-BUFFER01` 和 `buffer_no=1`。`OP-BUFFER_BEFORE_WORK` 只由 ECS/滚筒线内部使用，WES 不把它作为业务缓存位。
+- 当前缓存恢复合同使用 `MOVE_BACKWARD` 表示 `OP-BUFFER01 → OP-WORK01`。请求只携带 `source={location_id: "OP-BUFFER01", location_type: "WORK_PLATFORM"}`。移动 Result 不能单独证明纸箱已经到达工作位，WES 仍等待匹配的 `CARTON_ARRIVED`。
+- `TASK_COMPLETED` 由配置的 `COMPLETION` 或 `REMAINING_BUFFER` 设备接收。成功 Result 即确认 ECS 收尾成功并释放工作线，Result 可以是空对象。WES 不使用 `ready_for_next_task` 作为更正协议。
+- 所有命令和事件保留原始 `command_code`、`source_command_code` 和回调身份。重复回调只能重放原结果，不得重复出库、扣减或释放工作线。
+
+现场必须确认真实 URL、设备编码、信封字段、Result 字段和签名方式。本文冻结的是 WES/MOCK 可执行合同，不能替代供应商对现场 ECS v1.19 的最终确认。
 
 ## 目录
 

@@ -7,12 +7,14 @@ from dataclasses import asdict, replace
 from types import SimpleNamespace
 
 import pytest
+import pytest_asyncio
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from httpx import ASGITransport, AsyncClient
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import delete, select
 from sqlalchemy.exc import DBAPIError
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.businesses.runtime import BusinessRuntime, Capabilities
 from app.core.identifiers import uuid7
@@ -73,6 +75,15 @@ class Decide(RequestPayload):
 class Record(RequestPayload):
     execution_id: str
     position: str
+
+
+@pytest_asyncio.fixture
+async def business_pg_sessions(pg_url):
+    """Run temporary business-flow tables in a database owned by this module."""
+    from tests.migration_helpers import isolated_schema_database
+
+    async with isolated_schema_database(pg_url) as (_, engine):
+        yield async_sessionmaker(engine, expire_on_commit=False)
 
 
 class MockCycleService(FlowService):
@@ -410,8 +421,8 @@ async def mock_cycle_fixture(factory, monkeypatch):
 
 
 @pytest.fixture
-async def mock_cycle(pg_sessions, monkeypatch):
-    async with mock_cycle_fixture(pg_sessions, monkeypatch) as flow:
+async def mock_cycle(business_pg_sessions, monkeypatch):
+    async with mock_cycle_fixture(business_pg_sessions, monkeypatch) as flow:
         await flow.configure()
         yield flow
 

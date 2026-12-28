@@ -113,9 +113,24 @@ def pg_url():
     return url
 
 
+@pytest_asyncio.fixture(scope="session", loop_scope="session")
+async def pg_worker_url(worker_id):
+    """Give each xdist worker an isolated migrated PostgreSQL database."""
+    from tests.migration_helpers import cloned_revision_database
+
+    pg_url = os.environ.get("TEST_DATABASE_URL")
+    if not pg_url:
+        pytest.skip("设置 TEST_DATABASE_URL 指向独立测试库后运行 PostgreSQL 测试")
+    from tests.migration_helpers import upgrade_postgres_to_head
+
+    upgrade_postgres_to_head(pg_url)
+    async with cloned_revision_database(pg_url, "head", downgrade_base=False) as url:
+        yield url
+
+
 @pytest.fixture
-async def pg_sessions(pg_url):
-    engine = create_async_engine(pg_url)
+async def pg_sessions(pg_worker_url):
+    engine = create_async_engine(pg_worker_url)
     try:
         yield async_sessionmaker(engine, expire_on_commit=False)
     finally:
@@ -194,14 +209,19 @@ async def postgres_tables():
 @pytest.fixture(params=["sqlite", "postgres"])
 async def callback_db(request, tmp_path, monkeypatch, sqlite_tables):
     if request.param == "postgres":
-        pg_url = request.getfixturevalue("pg_url")
-        engine = create_async_engine(pg_url)
-        async with engine.begin() as connection:
-            from app.models import CallbackReceipt, ReliableMessage, TransportTask
+        pg_url = os.environ.get("TEST_DATABASE_URL")
+        if not pg_url:
+            pytest.skip("设置 TEST_DATABASE_URL 指向独立测试库后运行 PostgreSQL 测试")
+        from tests.migration_helpers import upgrade_postgres_to_head
 
-            await connection.execute(delete(CallbackReceipt))
-            await connection.execute(delete(ReliableMessage))
-            await connection.execute(delete(TransportTask))
+        upgrade_postgres_to_head(pg_url)
+        from tests.migration_helpers import isolated_schema_database
+
+        async with isolated_schema_database(pg_url) as (_, engine):
+            factory = async_sessionmaker(engine, expire_on_commit=False)
+            monkeypatch.setattr(app.state, "callback_session_factory", factory, raising=False)
+            yield factory
+            return
     else:
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'callback.db'}")
         await sqlite_tables(engine)
@@ -262,13 +282,14 @@ async def real_redis():
 def wait_for_lock(pg_sessions):
     """并发测试用:轮询 pg_stat_activity,等到有会话在等锁(给 pid 则只看它)或 pending 已结束。"""
 
-    async def wait(pending, pid=None):
+    async def wait(pending, pid=None, *, factory=None):
         where = "pid = :pid" if pid else "datname = current_database()"
         query = text(
             "SELECT EXISTS (SELECT 1 FROM pg_stat_activity "
             f"WHERE wait_event_type = 'Lock' AND {where})"
         )
-        async with pg_sessions() as observer, asyncio.timeout(5):
+        observer_factory = factory or pg_sessions
+        async with observer_factory() as observer, asyncio.timeout(5):
             while not pending.done():
                 if await observer.scalar(query, {"pid": pid} if pid else {}):
                     return

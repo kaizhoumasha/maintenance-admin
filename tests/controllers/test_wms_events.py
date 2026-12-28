@@ -271,7 +271,7 @@ async def test_waiting_identity_can_take_over_after_winner_rolls_back(
         await receive(winner, json.dumps(envelope).encode())
         pending = asyncio.create_task(callback_client.post(PATH, json=envelope))
         try:
-            await wait_for_lock(pending)
+            await wait_for_lock(pending, factory=callback_store)
             assert not pending.done()
         finally:
             await winner.rollback()

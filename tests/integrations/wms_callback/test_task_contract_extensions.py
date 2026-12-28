@@ -343,7 +343,7 @@ async def test_recheck_serializes_original_receipt(extension, wait_for_lock):
     await asyncio.wait_for(ext.state.entered.wait(), 5)
     second = asyncio.create_task(ext.send(ext.body))
     try:
-        await wait_for_lock(second)
+        await wait_for_lock(second, factory=ext.factory)
         assert not second.done()
     finally:
         ext.state.release.set()
@@ -382,7 +382,7 @@ async def test_recheck_success_never_regresses_after_preloaded_failure(
 
         second = asyncio.create_task(late())
         try:
-            await wait_for_lock(second)
+            await wait_for_lock(second, factory=ext.factory)
             assert not second.done()
         finally:
             ext.state.release.set()
@@ -410,7 +410,7 @@ async def test_recheck_lock_timeout_preserves_original_receipt(
             .with_for_update()
         )
         pending = asyncio.create_task(callback_client.post("/api/v1/wms/events", json=ext.body))
-        await wait_for_lock(pending)
+        await wait_for_lock(pending, factory=ext.factory)
         response = await pending
         assert response.status_code == 503
         assert response.json()["code"] == "UNAVAILABLE"

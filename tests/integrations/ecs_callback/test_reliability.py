@@ -62,7 +62,7 @@ async def race(factory, wait_for_lock, handler_after_release, effects, *, second
     try:
         await asyncio.wait_for(inserted.wait(), 3)
         task_b = asyncio.create_task(receive(factory, second_extra))
-        await wait_for_lock(task_b)  # 观察到 B 确实卡在 A 未提交的唯一索引项上
+        await wait_for_lock(task_b, factory=factory)  # 观察到 B 确实卡在 A 未提交的唯一索引项上
         assert not task_b.done()
         release.set()
         async with asyncio.timeout(10):

@@ -1693,12 +1693,37 @@ async def test_opening_http_delivery_waits_and_recovers_without_reissuing(
             await send("opening_machine.carton.validate@v1")
         await advance()
         opened = await send("OPEN_CARTON")
+        assert opened["params"] == {
+            "task_id": task_id,
+            "carton_id": barcode,
+            "product_code": "548",
+            "cover_type": cover,
+            "max_get_layers": (qty + 1) // 2,
+            "source_command_code": pick["command_code"],
+        }
         assert (await result(opened)).status_code == 200
         await waiting()
         identity = dict(barcode=barcode, carton_id=barcode, cover_type=cover)
-        await event(opened, "MOCK-WORK", location="OP-WORK01", **identity)
+        if callback_db.kw["bind"].dialect.name == "postgresql":
+            import asyncio
+
+            await asyncio.gather(
+                event(opened, "MOCK-WORK", location="OP-WORK01", **identity),
+                event(opened, "MOCK-WORK", location="OP-WORK01", **identity),
+            )
+        else:
+            await event(opened, "MOCK-WORK", location="OP-WORK01", **identity)
         await advance()
         load = await send("CARTON_LOAD_REQUEST")
+        assert load["params"] == {
+            "task_id": task_id,
+            "carton_id": barcode,
+            "product_code": "548",
+            "cover_type": cover,
+            "planned_qty": qty,
+            "max_get_layers": (qty + 1) // 2,
+            "source_command_code": opened["command_code"],
+        }
         assert load["params"]["planned_qty"] == qty
         await waiting()
         if failure:
@@ -1731,7 +1756,7 @@ async def test_opening_http_delivery_waits_and_recovers_without_reissuing(
             await event(load, "MOCK-BUFFER", location="OP-BUFFER01", buffer_no=1, **identity)
         await advance()
 
-    async def complete(task_path):
+    async def complete(task_path, expected_task_id):
         import asyncio
 
         report = await send("opening_machine.task.supply_report@v1")
@@ -1743,13 +1768,18 @@ async def test_opening_http_delivery_waits_and_recovers_without_reissuing(
         await advance()
         close = await send("TASK_COMPLETED")
         await waiting()
-        assert (await result(close, data={"ready_for_next_task": False})).status_code == 200
+        assert close["params"]["task_id"] == expected_task_id
+        assert close["params"]["product_code"] == "548"
+        assert isinstance(close["params"].get("notice_operation_id"), str)
         if callback_db.kw["bind"].dialect.name == "postgresql":
+            close_results = await asyncio.gather(result(close), result(close))
+            assert [response.status_code for response in close_results] == [200, 200]
             assert sorted(await asyncio.gather(advance(), advance())) == [0, 1]
         else:
+            assert (await result(close)).status_code == 200
             await advance()
 
-    await complete(task_path)
+    await complete(task_path, task_id)
     async with callback_db() as session:
         task = await session.scalar(select(OpeningTask))
         assert (task.state, task.pending, task.upper_processed_qty, task.lower_processed_qty) == (
@@ -1794,6 +1824,9 @@ async def test_opening_http_delivery_waits_and_recovers_without_reissuing(
     await advance()
     await advance()
     move = await send("MOVE_BACKWARD")
+    assert move["params"] == {
+        "source": {"location_id": "OP-BUFFER01", "location_type": "WORK_PLATFORM"}
+    }
     assert (await result(move)).status_code == 200
     await waiting()
     await event(
@@ -1810,7 +1843,7 @@ async def test_opening_http_delivery_waits_and_recovers_without_reissuing(
     assert (await result(cache)).status_code == 200
     await advance()
     await advance()
-    await complete(TASKS + "/" + second)
+    await complete(TASKS + "/" + second, second)
     async with callback_db() as session:
         tasks = (await session.scalars(select(OpeningTask))).all()
         assert len(tasks) == 2 and all(not t.pending and t.state == "COMPLETED" for t in tasks)

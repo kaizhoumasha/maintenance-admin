@@ -37,7 +37,7 @@ from tests.helpers import message_history_view
 @pytest.mark.parametrize("status,code", [(202, "RECEIVED"), (200, "DUPLICATE")])
 @pytest.mark.parametrize("path", ["current", "late", "duplicate_evidence", "rollback"])
 async def test_late_ack_survives_settle_and_cleanup(
-    pg_transport_rig, pg_url, monkeypatch, status, code, path, rack_failure_callback
+    pg_transport_rig, monkeypatch, status, code, path, rack_failure_callback
 ):
     import app.main as main
     from app.reliable_runtime import reliable_lifespan
@@ -113,7 +113,7 @@ async def test_late_ack_survives_settle_and_cleanup(
         async with reliable_lifespan(
             ReliableConfig(rig.outbox.targets),
             ADAPTERS,
-            database_url=pg_url,
+            database_url=rig.engine.url.render_as_string(hide_password=False),
             client_factory=lambda _: Peer(),
             **kwargs,
         ) as outbox:

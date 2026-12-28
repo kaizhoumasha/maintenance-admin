@@ -324,7 +324,7 @@ async def test_retention_does_not_recreate_an_attempt_expired_during_projection(
         cleanup = asyncio.create_task(
             cleanup_exchanges(rig.factory, 90, now=rig.clock() + timedelta(days=91))
         )
-        await wait_for_lock(cleanup)
+        await wait_for_lock(cleanup, factory=rig.factory)
     finally:
         finish.set()
         await asyncio.gather(*([projection, cleanup] if cleanup else [projection]))

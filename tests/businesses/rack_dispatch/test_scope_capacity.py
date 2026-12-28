@@ -464,7 +464,7 @@ async def test_scope_close_and_next_entry_share_workline_lock(pg_url, wait_for_l
             waiting = asyncio.create_task(admit())
             try:
                 await started.wait()
-                await wait_for_lock(waiting, waiter_pid)
+                await wait_for_lock(waiting, waiter_pid, factory=factory)
                 assert not waiting.done()
                 if commit:
                     await closing.commit()
