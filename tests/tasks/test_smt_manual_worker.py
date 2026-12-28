@@ -29,9 +29,9 @@ async def eventually(read, predicate, *, deadline_seconds=20):
 
 
 @pytest.fixture
-async def manual_worker(formal_manual, real_redis, tmp_path, monkeypatch):
+async def manual_worker(formal_manual, pg_worker_url, real_redis, tmp_path, monkeypatch):
     flow = formal_manual
-    database_url, redis_url = os.environ["TEST_DATABASE_URL"], os.environ["TEST_REDIS_URL"]
+    database_url, redis_url = pg_worker_url, os.environ["TEST_REDIS_URL"]
     assert database_url.startswith("postgresql+asyncpg://")
     assert str(flow.factory.kw["bind"].url).split("@")[-1] == database_url.split("@")[-1]
     assert urlsplit(flow.origin).hostname == "127.0.0.1"
