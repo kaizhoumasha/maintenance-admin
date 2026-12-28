@@ -4,6 +4,16 @@
 **范围**：ARM03、ARM04 移除后的人工取料流程、缓存纸箱调度、ARM01/ARM02 交互及载板需求传递
 **依据**：现场重新规划的业务流程，以及《开箱机 ECS API 接口调用说明书》v1.19 以及现有开箱机业务设计
 
+## P0 ECS 合同冻结（现场联调前）
+
+以下是当前 WES 实现和本地 ECS MOCK 的唯一主合同。现场联调必须按这些字段和业务事实返回，ACK 或 HTTP 200 不能替代 Result 或事件。
+
+- `OPEN_CARTON` 由 `ARM02` 执行。`SUCCESS` 立即确认整箱出库，WMS 不再等待人工逐片放料确认。Result 可为空对象，失败必须携带 `error_detail`。
+- `CARTON_LOAD_REQUEST` 由 `ARM02` 执行，参数包含 `task_id`、`carton_id`、`product_code`、`cover_type`、`planned_qty`、`max_get_layers` 和 `source_command_code`。成功 Result 可带 `data.actual_qty`，存在时必须等于 `planned_qty`，缺失时按已冻结的兼容规则由 WES 按原命令和配置判断，不得重复开箱。
+- 主到箱事件为 `CARTON_ARRIVED`，工作位使用 `location=OP-WORK01`，缓存位使用 `location=OP-BUFFER01` 且 `buffer_no=1`。`BIN` 表示仓库料箱，不是供应商纸箱事件。
+- `TASK_COMPLETED` 由配置的 `COMPLETION` 或 `REMAINING_BUFFER` 设备接收。成功 Result 可带 `data.ready_for_next_task`，缺失时按旧空 Result 兼容为可接下一单，显式 `false` 时任务保持待核对并占用工作线。只有成功且可接下一单才释放工作线。
+- 上述命令和事件均保留原 `command_code`、`source_command_code` 及回调幂等身份。重复回调只能重放原结果，不能重复出库、扣减或释放工作线。
+
 ## 1. 背景与目标
 
 现场移除 ARM03、ARM04，由人工完成开箱后的物料转移。WMS 仍按上盖、下盖分别下发工单总数量。WES 负责工单数量、纸箱身份、纸箱剩余数量、缓存位置和设备交互。人工不在 WES 中录入逐层数量、载板编号或人工完成记录。

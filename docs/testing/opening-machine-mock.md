@@ -4,6 +4,8 @@
 
 ## 现场接入边界
 
+MOCK 固化四项 P0 合同。`OPEN_CARTON` 成功即整箱出库，`CARTON_LOAD_REQUEST` 的 `data.actual_qty`（如返回）必须等于 `planned_qty`，纸箱到位事件只有 `CARTON_ARRIVED`。`TASK_COMPLETED` 成功 Result 省略 `ready_for_next_task` 时按旧合同视为可接下一单，显式 `false` 时保持等待，不释放工作线。
+
 本地 MOCK 演练独立取料命令扩展，现场 v1.19 仅声明开箱时传载板数量。**设备方确认前不得把 MOCK 配置复制到实机。** 在途物理命令先停止新增并与设备核对，旧 outbox 的既有投递不会因下述准入检查而自动撤销。无新增数据库迁移。API、发送进程和业务 worker 使用同一部署配置，变更配置需重启对应进程。
 
 1. 配置工作线的 ARM01、ARM02、CARTON_SCAN、WORK、REMAINING_BUFFER，分别绑定供箱臂、开箱臂、独立扫码站、工作位、余箱位。按合同分别使用设备编码 OP-STATION_SCAN1 和位置编码 STATION_INPUT01。A/B 来源位置为 STATION_A/B。当前 bin_type 取 product_code，待现场核对。

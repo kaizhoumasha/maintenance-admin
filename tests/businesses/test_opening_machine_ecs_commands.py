@@ -7,8 +7,10 @@ from app.businesses.opening_machine.ecs_command import (
     OpenCarton,
     OpeningLocation,
     PickAndPut,
+    TaskCompletedResult,
 )
 from app.integrations.ecs_command import compile_commands
+from scripts.opening_ecs_mock import Outcome
 
 
 def test_opening_machine_ecs_commands_validate_contract_fields():
@@ -81,6 +83,33 @@ def test_open_carton_legacy_fallback_is_accepted_by_the_registered_ecs_contract(
     }
     assert OpenCarton.model_validate(legacy_payload.model_dump()) == legacy_payload
     assert ("opening_machine.open_carton", "1") in {(key[0], key[1]) for key in annexes}
+
+
+def test_p0_result_contracts_keep_load_quantity_and_completion_readiness_explicit():
+    assert CartonLoadRequest.model_fields["planned_qty"].is_required()
+    assert CartonLoadRequest.model_validate(
+        {
+            "task_id": "T-1",
+            "carton_id": "C-1",
+            "product_code": "548",
+            "cover_type": "UPPER",
+            "planned_qty": 10,
+            "max_get_layers": 2,
+            "source_command_code": "open-1",
+        }
+    )
+
+
+def test_opening_ecs_mock_result_can_carry_frozen_contract_data():
+    outcome = Outcome.model_validate(
+        {"result": "SUCCESS", "data": {"actual_qty": 5, "ready_for_next_task": False}}
+    )
+    assert outcome.data == {"actual_qty": 5, "ready_for_next_task": False}
+    assert TaskCompletedResult.model_validate({}).ready_for_next_task is True
+    assert (
+        TaskCompletedResult.model_validate({"ready_for_next_task": False}).ready_for_next_task
+        is False
+    )
 
 
 @pytest.mark.parametrize(

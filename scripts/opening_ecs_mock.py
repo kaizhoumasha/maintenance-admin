@@ -8,7 +8,7 @@ from typing import Literal
 import httpx
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from app.businesses._shared.exception_notify import ExceptionNotify, ExceptionNotifyResult
 from app.businesses.opening_machine.ecs_command import (
@@ -33,6 +33,7 @@ class Outcome(BaseModel):
     model_config = ConfigDict(extra="forbid")
     result: Literal["SUCCESS", "FAILED"]
     error_detail: ErrorDetail | None = None
+    data: dict = Field(default_factory=dict)
     clearance: ExceptionNotifyResult | None = None
 
 
@@ -134,8 +135,8 @@ def create_app(wes_port: int = 8000):
         wire = dict(
             command_code=code,
             device_code=original.device_code,
-            **body.model_dump(exclude_none=True, exclude={"clearance"}),
-            data=body.clearance.model_dump() if body.clearance else {},
+            **body.model_dump(exclude_none=True, exclude={"clearance", "data"}),
+            data=body.clearance.model_dump() if body.clearance else body.data,
         )
         # Identical retries retain their original finish time, including after a lost ACK.
         key = (code, "result", body.model_dump_json())

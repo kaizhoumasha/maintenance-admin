@@ -14,6 +14,20 @@ class OpeningResult(BaseModel):
     model_config = ConfigDict(strict=True, extra="ignore")
 
 
+class CartonLoadResult(OpeningResult):
+    actual_qty: Annotated[int, Field(strict=True, ge=0)] | None = None
+
+
+class TaskCompletedResult(OpeningResult):
+    """Completion acknowledgement from ECS/Buffer.
+
+    The default preserves the pre-contract empty SUCCESS result while the
+    frozen contract allows a real peer to state the handoff fact explicitly.
+    """
+
+    ready_for_next_task: bool = True
+
+
 class OpeningLocation(BaseModel):
     model_config = ConfigDict(strict=True, extra="ignore")
 
@@ -73,7 +87,7 @@ class OpenCarton(_CartonCommandFields):
     device_roles=("ARM02",),
     annex_id="opening_machine.carton_load_request",
     annex_version="1",
-    result=OpeningResult,
+    result=CartonLoadResult,
     error=ErrorDetail,
     timeout_min_ms=1,
     timeout_max_ms=60000,
@@ -109,7 +123,7 @@ class MoveBackward(BaseModel):
     device_roles=("REMAINING_BUFFER", "COMPLETION"),
     annex_id="opening_machine.task_completed",
     annex_version="1",
-    result=OpeningResult,
+    result=TaskCompletedResult,
     error=ErrorDetail,
     timeout_min_ms=1,
     timeout_max_ms=60000,

@@ -871,6 +871,7 @@ async def test_completed_dispatches_one_ecs_close_and_releases_workline(
     created = []
     command_codes = []
     result_status = None
+    result_data = {}
 
     async def create(session, **kwargs):
         created.append(kwargs)
@@ -882,7 +883,7 @@ async def test_completed_dispatches_one_ecs_close_and_releases_workline(
             return SimpleNamespace(command_code="close-command-001", result=None)
         return SimpleNamespace(
             command_code="close-command-001",
-            result={"result": result_status},
+            result={"result": result_status, "data": result_data},
             applied_result_id="close-result-001",
             error_detail=(
                 {"code": "BUFFER_NOT_READY", "message": "buffer is still occupied"}
@@ -960,6 +961,19 @@ async def test_completed_dispatches_one_ecs_close_and_releases_workline(
         assert action.state == "FAILED"
     assert len(created) == 1
     result_status = "SUCCESS"
+    result_data = {"ready_for_next_task": False}
+    assert await service.scan_pending() == 1
+    async with callback_store() as session:
+        task = await session.scalar(select(OpeningTask).where(OpeningTask.task_id == task_id))
+        action = await session.scalar(
+            select(OpeningAction).where(
+                OpeningAction.task_id == task_id, OpeningAction.kind == "TASK_COMPLETED"
+            )
+        )
+        assert task.pending is True
+        assert task.wait_reason == "CLOSE_NOT_READY"
+        assert action.state == "FAILED"
+    result_data = {"ready_for_next_task": True}
     if callback_db.kw["bind"].dialect.name == "postgresql":
         recovery = await asyncio.gather(service.scan_pending(), service.scan_pending())
         assert sorted(recovery) == [0, 1]
@@ -974,7 +988,7 @@ async def test_completed_dispatches_one_ecs_close_and_releases_workline(
         )
         assert task.pending is False
         assert action.state == "APPLIED"
-    expected_reads = 6 if callback_db.kw["bind"].dialect.name == "postgresql" else 4
+    expected_reads = 7 if callback_db.kw["bind"].dialect.name == "postgresql" else 5
     assert command_codes == ["close-command-001"] * expected_reads
     result_status = "FAILED"  # A late stale callback cannot reopen a completed task.
     assert await service.scan_pending() == 0
@@ -1642,10 +1656,12 @@ async def test_opening_http_delivery_waits_and_recovers_without_reissuing(
         )
         return wire
 
-    async def result(command, *, failed=False):
+    async def result(command, *, failed=False, data=None):
         body = {"result": "SUCCESS"}
         if failed:
             body = {"result": "FAILED", "error_detail": {"code": "BUFFER_BUSY", "msg": "occupied"}}
+        if data is not None:
+            body["data"] = data
         return await peer.post(f"/mock/commands/{command['command_code']}/result", json=body)
 
     async def event(command, device, **data):
@@ -1721,8 +1737,8 @@ async def test_opening_http_delivery_waits_and_recovers_without_reissuing(
                 assert (await session.scalar(select(OpeningCarton))).available_pcs == 22
             assert (await operator.post(task_path + "/complete")).status_code == 409
             return
-        assert (await result(load)).status_code == 200
-        assert (await result(load)).status_code == 200
+        assert (await result(load, data={"actual_qty": qty})).status_code == 200
+        assert (await result(load, data={"actual_qty": qty})).status_code == 200
         await advance()
         if cover == "UPPER":
             await waiting()
@@ -1739,7 +1755,7 @@ async def test_opening_http_delivery_waits_and_recovers_without_reissuing(
         await advance()
         close = await send("TASK_COMPLETED")
         await waiting()
-        assert (await result(close)).status_code == 200
+        assert (await result(close, data={"ready_for_next_task": True})).status_code == 200
         await advance()
 
     await complete(task_path)
