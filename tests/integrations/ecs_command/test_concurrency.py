@@ -200,7 +200,7 @@ async def test_missing_send_assembly_pauses_without_losing_maintenance_port(ecs)
         served_snapshot_protocols=set(),
         records=history_records,
     )
-    await store.maintain_snapshots(100, ecs.targets, time.monotonic() + 0.3)
+    await store.maintain_snapshots(100, ecs.targets, time.monotonic() + 1.0)
     async with ecs.factory() as session:
         message = await session.scalar(select(ReliableMessage))
         command = await session.scalar(select(EcsCommand))

@@ -675,7 +675,7 @@ async def test_concurrent_wakes_share_one_validation_and_command(
     try:
         await asyncio.wait_for(entered.wait(), 5)
         second = asyncio.create_task(flow.service.advance(row["id"]))
-        await wait_for_lock(second)
+        await wait_for_lock(second, factory=flow.factory)
         assert not second.done()
     finally:
         release.set()

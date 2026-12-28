@@ -141,7 +141,7 @@ async def test_queue_update_and_claim_follow_commit_order(manual_flow, wait_for_
             )
             pending = asyncio.create_task(flow.deliver(raw))
         try:
-            await wait_for_lock(pending)
+            await wait_for_lock(pending, factory=flow.factory)
             assert not pending.done()
             await owner.commit()
             result = await pending

@@ -181,7 +181,7 @@ async def test_contending_advances_preserve_one_original_action(pg_url, wait_for
             await first.connection(execution_options={"isolation_level": "SERIALIZABLE"})
             a = await operate(first, True)
             pending = asyncio.create_task(contender())
-            await wait_for_lock(pending, await pids.get())
+            await wait_for_lock(pending, await pids.get(), factory=factory)
             assert not pending.done()
             if case == "rollback":
                 await first.rollback()

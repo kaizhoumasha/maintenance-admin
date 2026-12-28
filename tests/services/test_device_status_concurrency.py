@@ -87,7 +87,7 @@ async def test_preview_cannot_expire_while_confirmation_waits_for_database_lock(
         async with factory() as blocker:
             await lock_device_codes(blocker, [code])
             pending = asyncio.create_task(confirm())
-            await wait_for_lock(pending)
+            await wait_for_lock(pending, factory=factory)
             expired = True
             await blocker.rollback()
         with pytest.raises(AppError) as error:
@@ -146,7 +146,7 @@ async def test_concurrent_cross_origin_registration_and_deleted_token_replay(
         async with factory() as blocker:
             await lock_device_codes(blocker, [code])
             tasks = [asyncio.create_task(register(token)) for token in tokens]
-            await wait_for_lock(tasks[0])
+            await wait_for_lock(tasks[0], factory=factory)
             await blocker.rollback()
         results = await asyncio.gather(*tasks, return_exceptions=True)
         successes = [result for result in results if isinstance(result, list)]
@@ -349,7 +349,7 @@ async def test_workline_delete_and_assignment_serialize_on_same_line(asset_pg, w
     async with factory() as blocker:
         await lock_worklines(blocker, [line_id])
         tasks = [asyncio.create_task(assign()), asyncio.create_task(remove())]
-        await wait_for_lock(tasks[0])
+        await wait_for_lock(tasks[0], factory=factory)
         await blocker.rollback()
     results = await asyncio.gather(*tasks, return_exceptions=True)
     assert sum(isinstance(result, AppError) for result in results) == 1, results

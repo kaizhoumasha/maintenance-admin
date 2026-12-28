@@ -29,7 +29,7 @@ def test_terminal_cleanup_registered_without_sender_task():
     )
 
 
-async def test_cleanup_task_commits_on_real_database(pg_sessions, pg_url, monkeypatch):
+async def test_cleanup_task_commits_on_real_database(pg_sessions, monkeypatch):
     import asyncio
     from datetime import UTC, datetime, timedelta
     from types import SimpleNamespace
@@ -62,7 +62,10 @@ async def test_cleanup_task_commits_on_real_database(pg_sessions, pg_url, monkey
         monkeypatch.setattr(
             reliable_tasks,
             "get_settings",
-            lambda: SimpleNamespace(DATABASE_URL=pg_url, RELIABLE_RETENTION_DAYS=90),
+            lambda: SimpleNamespace(
+                DATABASE_URL=pg_sessions.kw["bind"].url.render_as_string(hide_password=False),
+                RELIABLE_RETENTION_DAYS=90,
+            ),
         )
         assert (
             await asyncio.to_thread(lambda: reliable_tasks.cleanup_terminal.apply(throw=True).get())

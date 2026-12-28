@@ -34,7 +34,7 @@ async def test_concurrent_reservation_only_enqueues_the_committed_winner(
         competing = request | ({"target": RackPosition("other")} if changed_input else {})
         pending = asyncio.create_task(rig.service.move_rack(second, **competing))
         try:
-            await wait_for_lock(pending, pid)
+            await wait_for_lock(pending, pid, factory=rig.factory)
             assert not pending.done(), "competitor must wait for the uncommitted reservation"
             await first.commit() if commit_first else await first.rollback()
             if commit_first and changed_input:
@@ -108,7 +108,7 @@ async def test_concurrent_transport_registration_preserves_winner_owner(
 
         pending = asyncio.create_task(compete())
         try:
-            await wait_for_lock(pending)
+            await wait_for_lock(pending, factory=rig.factory)
             await first.commit()
             async with asyncio.timeout(5):
                 if original_owner == new_owner:
@@ -181,7 +181,7 @@ async def test_callback_can_settle_while_evidence_waits_on_task(
             )
             assert await sender.tick() == 1
             (delivery,) = sender.inflight
-            await wait_for_lock(delivery)
+            await wait_for_lock(delivery, factory=rig.factory)
             assert not delivery.done()
             await asyncio.wait_for(rack_failure_callback(rig, callback, handle, "R1"), 5)
         await asyncio.wait_for(delivery, 5)

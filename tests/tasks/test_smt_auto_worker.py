@@ -28,7 +28,7 @@ from app.reliable.types import MessageStatus
 
 
 async def test_committed_auto_receiver_wakes_worker_and_beat_recovers_original_prepare(
-    pg_sessions, real_redis, tmp_path
+    pg_sessions, pg_worker_url, real_redis, tmp_path
 ):
     process_timeout_s = 40
     poll_timeout_s = 60
@@ -72,7 +72,7 @@ celery_app.conf.beat_schedule = {key: celery_app.conf.beat_schedule[key]}
 """)
     env = {
         **os.environ,
-        "DATABASE_URL": os.environ["TEST_DATABASE_URL"],
+        "DATABASE_URL": pg_worker_url,
         "REDIS_URL": os.environ["TEST_REDIS_URL"],
         "PYTHONPATH": os.pathsep.join((str(tmp_path), str(Path.cwd()))),
         "ENVIRONMENT": "production",

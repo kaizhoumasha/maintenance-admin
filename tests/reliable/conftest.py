@@ -1,3 +1,4 @@
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -16,9 +17,11 @@ from tests.migration_helpers import cloned_revision_database
 
 
 @pytest_asyncio.fixture(scope="module", loop_scope="module")
-async def pg_url(pg_url):
-    # Maintenance scans the whole store, including rows belonging to other targets.
-    async with cloned_revision_database(pg_url, "head", downgrade_base=False) as url:
+async def pg_url():
+    base_url = os.environ.get("TEST_DATABASE_URL")
+    if not base_url:
+        pytest.skip("设置 TEST_DATABASE_URL 指向独立测试库后运行 PostgreSQL 测试")
+    async with cloned_revision_database(base_url, "head", downgrade_base=False) as url:
         yield url
 
 
@@ -86,18 +89,21 @@ async def rig(tmp_path):
 
 
 @pytest.fixture
-async def pg_rig(pg_sessions):
+async def pg_rig(pg_url):
     from app.models import ReliableMessage
 
-    rig = make_rig(pg_sessions, pg_sessions.kw["bind"], "r-" + uuid7().hex)
+    engine = create_async_engine(pg_url)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    rig = make_rig(factory, engine, "r-" + uuid7().hex)
     try:
         yield rig
     finally:
-        async with pg_sessions() as session:
+        async with factory() as session:
             await session.execute(
                 delete(ReliableMessage).where(ReliableMessage.target == rig.target.name)
             )
             await session.commit()
+        await engine.dispose()
 
 
 @pytest.fixture(params=["rig", "pg_rig"])

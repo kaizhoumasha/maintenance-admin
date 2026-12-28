@@ -31,7 +31,7 @@ async def test_binding_resolution_uses_committed_role_after_waiting_for_workline
             line.device_bindings = {"SCAN4": code}
             line.version += 1
             pending = asyncio.create_task(resolve())
-            await wait_for_lock(pending)
+            await wait_for_lock(pending, factory=factory)
             assert not pending.done()
         binding = await asyncio.wait_for(pending, 5)
         assert binding.device_role == "SCAN4" and binding.work_line_version == 2
@@ -86,7 +86,7 @@ async def test_membership_change_during_resolution_rolls_back_without_a_receipt(
                 device.work_line_id = None
                 device.version += 1
             pending = asyncio.create_task(receive())
-            await wait_for_lock(pending)
+            await wait_for_lock(pending, factory=factory)
             assert not pending.done()
         with pytest.raises(AppError) as conflict:
             await asyncio.wait_for(pending, 5)

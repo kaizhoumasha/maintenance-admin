@@ -157,7 +157,7 @@ async def test_different_admin_changes_preserve_one_admin(admin_pair, wait_for_l
         try:
             await asyncio.wait_for(reached.wait(), 5)
             pending.append(asyncio.create_task(change(second, 1, actions[1])))
-            await wait_for_lock(pending[1], pid)
+            await wait_for_lock(pending[1], pid, factory=factory)
             resume.set()
             assert await asyncio.wait_for(asyncio.gather(*pending), 5) == ["ok", ErrorCode.CONFLICT]
             # 冲突已回滚,同一会话的下一笔合法事务仍可取得保护锁并完成。
@@ -228,7 +228,7 @@ async def test_delegated_profile_edit_rechecks_committed_admin_grant(
                         headers=bearer(actor),
                     )
                 )
-                await wait_for_lock(pending)
+                await wait_for_lock(pending, factory=factory)
             finally:
                 resume.set()
         assert pending.result().status_code == 403
@@ -258,7 +258,7 @@ async def test_role_delete_cannot_remove_a_concurrently_assigned_last_admin(
         try:
             await asyncio.wait_for(reached.wait(), 5)
             deleting = asyncio.create_task(rbac_service.delete_role(deleter, roles[0]))
-            await wait_for_lock(deleting, pid)
+            await wait_for_lock(deleting, pid, factory=factory)
             resume.set()
             await asyncio.wait_for(assigning, 5)
             with pytest.raises(AppError) as caught:

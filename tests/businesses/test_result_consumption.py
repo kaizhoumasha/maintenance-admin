@@ -22,8 +22,8 @@ from tests.helpers import (
 
 
 @pytest.fixture
-async def pg_flow(pg_sessions, monkeypatch):
-    async with business_flow_fixture(pg_sessions, monkeypatch) as flow:
+async def pg_flow(business_pg_sessions, monkeypatch):
+    async with business_flow_fixture(business_pg_sessions, monkeypatch) as flow:
         from tests.helpers import cleanup_flow_results
 
         await flow.configure()

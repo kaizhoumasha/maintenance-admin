@@ -2,6 +2,33 @@
 
 仅使用隔离的本地 PostgreSQL 和 Redis。WES API、Celery worker、Beat 和 ECS MOCK 在同一台机器运行。WMS MOCK 提供独立工单 API，复用 WES 的 local 进程，操作通过 ASGI 调用正式 `/api/v1/wms/events`。WES 向 WMS 投递请求、向 ECS 下发命令以及 ECS 回调 WES 都走 HTTP。两个 MOCK 的状态都在内存中，使用单个 API worker，联调中不要热重载。进程重启后请使用干净的测试库和新的工单号。
 
+## 现场 ECS 合同冻结清单
+
+本地 MOCK 按人工工位合同运行，以下字段和结果是联调前的固定断言。
+
+| 合同 | MOCK HTTP 行为 | WES 业务事实 |
+| --- | --- | --- |
+| `OPEN_CARTON` | 接收 ARM02 命令，校验 `task_id`、`carton_id`、`product_code`、`cover_type`、`max_get_layers`、`source_command_code` | 成功 Result 立即记整箱出库，Result `data` 可以为空 |
+| `CARTON_LOAD_REQUEST` | 接收 ARM02 命令，校验 `planned_qty`、`max_get_layers` 和原 `OPEN_CARTON` 命令号 | 成功 Result 扣减 `planned_qty`。存在 `data.actual_qty` 时必须等于计划数 |
+| `CARTON_ARRIVED` | 通过 `/mock/commands/{command_code}/event` 回调，工作位使用 `OP-WORK01`，缓存位使用 `OP-BUFFER01` 和 `buffer_no=1` | 按纸箱号、条码、盖型和来源命令绑定位置。重复 HTTP 回调只应用一次 |
+| `MOVE_BACKWARD` | 接收 `source.location_id=OP-BUFFER01`、`source.location_type=WORK_PLATFORM` | Result 只确认移动命令，收到匹配的 `CARTON_ARRIVED(OP-WORK01)` 后才恢复工作位 |
+| `TASK_COMPLETED` | 接收 `task_id`、`product_code`、`notice_operation_id`，允许空 Result | ECS 成功 Result 释放工作线。重复 Result 保持幂等 |
+
+开箱机不使用 `BIN_ARRIVED`。`OP-BUFFER_BEFORE_WORK` 是滚筒线内部过渡位置，MOCK 只验证通用回执，不把它变成 WES 业务缓存。
+
+### HTTP 回调和 PostgreSQL 并发验收
+
+下列测试通过真实回环 HTTP 服务驱动 WES、WMS MOCK 和 ECS MOCK。PostgreSQL 参数会并发发送相同的 `CARTON_ARRIVED` 和 `TASK_COMPLETED` 回调，验证只保留一份业务应用结果。
+
+```bash
+TEST_DATABASE_URL=postgresql+asyncpg://... \
+  uv run pytest -q -n0 \
+  tests/businesses/test_opening_machine_callbacks.py \
+  -k opening_http_delivery_waits_and_recovers_without_reissuing
+```
+
+验证重点包括命令字段完整性、开箱成功即出库、缓存移动方向、空收尾 Result、重复回调 HTTP 200 以及工作线只释放一次。
+
 ## 现场接入边界
 
 MOCK 固化四项 P0 合同。`OPEN_CARTON` 成功即整箱出库，`CARTON_LOAD_REQUEST` 的 `data.actual_qty`（如返回）必须等于 `planned_qty`，纸箱到位事件只有 `CARTON_ARRIVED`。`TASK_COMPLETED` 按现有 ECS 合同处理，成功 Result 即完成收尾并释放工作线，Result 可为空对象，未知扩展字段不会改变该事实。

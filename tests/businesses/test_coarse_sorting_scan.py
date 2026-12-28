@@ -333,7 +333,7 @@ async def test_concurrent_replays_wait_for_original_transaction(
     try:
         await asyncio.wait_for(entered.wait(), 5)
         second = asyncio.create_task(scan.post(scan.event()))
-        await wait_for_lock(second)
+        await wait_for_lock(second, factory=scan.factory)
         assert not second.done()
     finally:
         release.set()
@@ -383,7 +383,7 @@ async def test_configuration_update_waits_and_cannot_rewrite_accepted_work(
     try:
         await asyncio.wait_for(entered.wait(), 5)
         changing = asyncio.create_task(change_configuration())
-        await wait_for_lock(changing)
+        await wait_for_lock(changing, factory=scan.factory)
         assert not changing.done()
     finally:
         release.set()
