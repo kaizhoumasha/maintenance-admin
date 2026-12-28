@@ -35,6 +35,7 @@ class WmsRequestResult:
     delivery_status: str | None = None
     delivery_terminal: bool | None = None
     delivery_uncertain: bool | None = None
+    dispatch_in_progress: bool = False
     fail_reason: str | None = None
     response_state: str = "UNAVAILABLE"
     http_status: int | None = None
@@ -56,6 +57,7 @@ async def get_result(
 ) -> WmsRequestResult:
     identity = dict(message_id=message_id, operation=operation, operation_id=operation_id)
     clause, columns = response_projection(ReliableMessage.__table__)
+    columns["lease_not_started"] = ReliableMessage.lease_not_started
     if stopped_reason is not None:
         columns.update(
             attempts=ReliableMessage.attempts,
@@ -64,7 +66,6 @@ async def get_result(
             dispatch_started_at=ReliableMessage.dispatch_started_at,
             dispatch_attempt_count=ReliableMessage.dispatch_attempt_count,
             last_attempt_at=ReliableMessage.last_attempt_at,
-            lease_not_started=ReliableMessage.lease_not_started,
             scope_stopped_lease_id=ReliableMessage.scope_stopped_lease_id,
             protocol=ReliableMessage.protocol,
         )
@@ -128,6 +129,7 @@ async def get_result(
         availability="FOUND",
         target=row["target"],
         delivery_status=row["status"],
+        dispatch_in_progress=row["status"] == "SENDING" and row["lease_not_started"] is False,
         delivery_terminal=row["status"] in {"DONE", "FAILED", "EXPIRED", "ABANDONED"},
         delivery_uncertain=row["delivery_uncertain"] or awaiting_stopped_response,
         fail_reason=row["fail_reason"],

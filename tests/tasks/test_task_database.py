@@ -62,6 +62,7 @@ async def test_worker_rejects_unreconciled_database_before_consuming(tmp_path, r
         connection.execute("INSERT INTO alembic_version VALUES ('stale_revision')")
     env = dict(
         os.environ,
+        PYTHONPATH=str(Path(__file__).parents[2]),
         DATABASE_URL=f"sqlite+aiosqlite:///{database}",
         REDIS_URL=redis_url,
     )
@@ -79,7 +80,8 @@ async def test_worker_rejects_unreconciled_database_before_consuming(tmp_path, r
         queue,
         "--without-gossip",
         "--without-mingle",
-        cwd=Path(__file__).parents[2],
+        # Keep repository .env targets out of the child process's test settings.
+        cwd=tmp_path,
         env=env,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.STDOUT,

@@ -193,81 +193,80 @@ async def test_task_submit_callback_accepts_spec_operation(callback_client, call
     assert task.lower_qty == 6
 
 
-async def test_issued_event_traces_through_both_arm01_results(
-    callback_client, callback_store, monkeypatch
+@pytest.fixture
+async def opening_line(callback_store):
+    return await _build_line(callback_store)
+
+
+async def _build_line(
+    callback_store, *, ecs_url="http://ecs.test", wms_url="http://wms.test", code=None
 ):
-    import asyncio
-    import json
-    from datetime import UTC, datetime
     from types import SimpleNamespace
-    from unittest.mock import AsyncMock
 
     from app.businesses import catalog
+    from app.businesses._shared.exception_notify import ExceptionNotify
     from app.businesses.opening_machine import composition
     from app.businesses.opening_machine.definition import POSITION_ROLES
-    from app.businesses.opening_machine.ecs_command import PickAndPut
-    from app.businesses.opening_machine.models import OpeningAction
+    from app.businesses.opening_machine.mock_wms import OpeningMachineWmsMock
+    from app.http_client import DeliveryState, HttpResult
     from app.integrations import history
-    from app.integrations.ecs_callback.receiver import receive_ecs_event
     from app.integrations.ecs_command import EcsCommands, compile_commands
     from app.integrations.ecs_command.lifecycle import EcsLifecycle
     from app.integrations.ecs_command.protocol import PROTOCOL, EcsCommandAdapter
     from app.integrations.ecs_command.result import receive_ecs_result
+    from app.integrations.wms_request import ADAPTERS, WmsRequests
     from app.models import Device, DeviceRoute, WorkLine
     from app.reliable import Outbox
     from app.reliable.config import TargetConfig
+    from app.reliable.delivery import send_one
     from app.reliable.store import MessageStore
-    from app.schemas.base import PageParams
-    from app.services.device_bindings import resolve_binding
+    from app.reliable.testing import ScriptedHttpClient
     from app.services.device_routes import DeviceRoutes, authorize_new_command
-    from app.services.ecs_command_history import list_event_commands
 
-    task_id = str(uuid7())
-    workline = WorkLine(
-        line_code=task_id,
-        line_name="Opening",
-        business_code="opening_machine",
-        device_bindings={"ARM01": "TRACE-ARM01", "ARM02": "TRACE-ARM02"},
-        position_bindings={key: key for key, _ in POSITION_ROLES},
-    )
-    async with callback_store.begin() as session:
-        session.add(workline)
-        await session.flush()
-        for code in workline.device_bindings.values():
-            route_id = str(uuid7())
-            session.add(DeviceRoute(id=route_id, device_code=code, ecs_origin="http://ecs.test"))
-            await session.flush()
-            session.add(
-                Device(
-                    device_code=code,
-                    display_name=code,
-                    work_line_id=workline.id,
-                    current_route_id=route_id,
-                )
-            )
-    issued = await callback_client.post(
-        "/api/v1/wms/events",
-        json={
-            "operation_id": str(uuid7()),
-            "operation": "opening_machine.task.issued@v1",
-            "timestamp": 1,
-            "data": {
-                "task_id": task_id,
-                "workline_code": task_id,
-                "product_code": "548",
-                "requested_sets": 2,
-                "task_version": 1,
-                "dispatch_sequence": 1,
+    task_id = code or str(uuid7())
+    if code:
+        from urllib.parse import urlsplit
+
+        from app.services.opening_mock import prepare_line
+
+        async with callback_store.begin() as session:
+            await prepare_line(session, urlsplit(ecs_url).port)
+    else:
+        workline = WorkLine(
+            line_code=task_id,
+            line_name="Opening",
+            business_code="opening_machine",
+            device_bindings={
+                "ARM01": "TRACE-ARM01",
+                "ARM02": "TRACE-ARM02",
+                "WORK": "TRACE-WORK",
+                "REMAINING_BUFFER": "TRACE-BUFFER",
             },
-        },
-    )
-    assert issued.status_code == 202, issued.text
-
+            position_bindings={key: key for key, _ in POSITION_ROLES},
+        )
+        async with callback_store.begin() as session:
+            session.add(workline)
+            await session.flush()
+            for code in workline.device_bindings.values():
+                route_id = str(uuid7())
+                session.add(DeviceRoute(id=route_id, device_code=code, ecs_origin=ecs_url))
+                await session.flush()
+                session.add(
+                    Device(
+                        device_code=code,
+                        display_name=code,
+                        work_line_id=workline.id,
+                        current_route_id=route_id,
+                    )
+                )
+    mock = OpeningMachineWmsMock(task_id, "548")
     targets = {
         "opening-trace": TargetConfig("opening-trace", None, PROTOCOL, address_mode="SNAPSHOT")
     }
-    bindings, annexes = compile_commands(PickAndPut)
-    outbox = Outbox(targets, {PROTOCOL: EcsCommandAdapter()}, records=history)
+    for protocol in ADAPTERS:
+        targets[protocol] = TargetConfig(protocol, wms_url, protocol)
+    bindings, annexes = compile_commands(*composition.COMMANDS, ExceptionNotify)
+    outbox = Outbox(targets, {**ADAPTERS, PROTOCOL: EcsCommandAdapter()}, records=history)
     ecs = EcsCommands(
         outbox,
         "opening-trace",
@@ -278,46 +277,143 @@ async def test_issued_event_traces_through_both_arm01_results(
     lifecycle = {PROTOCOL: EcsLifecycle(ecs)}
     outbox.lifecycles = lifecycle
     store = MessageStore(callback_store, lifecycles=lifecycle, records=history)
-    wms = SimpleNamespace(
-        clock=lambda: datetime.now(UTC),
-        send=AsyncMock(return_value=SimpleNamespace(message_id=42)),
-        get_result=AsyncMock(
-            return_value=SimpleNamespace(response_code="RECORDED", delivery_status="DONE")
-        ),
+    wms = WmsRequests(
+        outbox, owner_domain="opening_machine", contract_consumers=catalog.contract_consumers
     )
+
+    async def deliver_wms(operation, *, scenario=None):
+        (claim,) = await store.claim(2, targets)
+        wire = json.loads(claim.message.request_raw)
+        assert wire["operation"] == f"opening_machine.{operation}@v1"
+        status, code, data = mock.receive(wire)
+        if operation == "carton.validate" and scenario:
+            assert wire["data"] == dict(
+                task_id=task_id, carton_id="U001", barcode="U001", expected_cover_type="UPPER"
+            )
+            assert data["available_pcs"] == 22
+            if scenario == "wrong_cover":
+                data = {**data, "cover_type": "LOWER"}
+            if scenario == "protocol_reject":
+                status, code, data = 422, "REJECTED", {"reason_code": "INVALID_DATA"}
+            if scenario == "reject":
+                data = {"decision": "REJECT", "reason_code": "INVALID_DATA"}
+        if scenario == "oversize":
+            data = {**data, "available_pcs": 2002}
+        response = json.dumps(
+            dict(operation_id=wire["operation_id"], code=code, timestamp=2, data=data)
+        ).encode()
+        client = ScriptedHttpClient(
+            HttpResult(DeliveryState.HTTP_RESPONSE_COMPLETE, None, status, (), response)
+        )
+        await send_one(
+            claim,
+            store=store,
+            targets=targets,
+            adapters=outbox.adapters,
+            clients={claim.message.target: client},
+            clock=wms.clock,
+            uniform=lambda low, high: high,
+        )
+
+        return wire
+
     service = composition.build_service(
         SimpleNamespace(session_factory=callback_store, ecs=ecs, wms=wms)
     )
 
-    async def finish_command(sequence):
-        async with callback_store() as session:
-            action = await session.scalar(
-                select(OpeningAction).where(
-                    OpeningAction.task_id == task_id, OpeningAction.sequence_no == sequence
-                )
-            )
-        (claim,) = await store.claim(1, targets)
+    async def finish(kind, *, failed=False):
+        (claim,) = await store.claim(2, targets)
+        wire = json.loads(claim.message.request_raw)
+        assert wire["task_type"] == kind
         assert await store.before_send(claim, targets["opening-trace"])
         async with callback_store.begin() as session:
             result = await receive_ecs_result(
                 session,
                 json.dumps(
                     dict(
-                        command_code=action.command_code,
-                        device_code=action.device_code,
-                        result="SUCCESS",
-                        finish_time=sequence,
+                        command_code=wire["command_code"],
+                        device_code=wire["device_code"],
+                        result="FAILED" if failed else "SUCCESS",
+                        error_detail={"code": "OPEN_FAILED", "msg": "blocked"} if failed else None,
+                        finish_time=1,
                         data={},
                     )
                 ).encode(),
                 ecs,
             )
         assert result.status_code == 200
-        return action.command_code
+        return wire
+
+    return SimpleNamespace(
+        code=task_id,
+        mock=mock,
+        store=store,
+        targets=targets,
+        adapters=outbox.adapters,
+        ecs=ecs,
+        service=service,
+        deliver=deliver_wms,
+        finish=finish,
+    )
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "success",
+        "reject",
+        "protocol_reject",
+        "wrong_cover",
+        "early_arrival",
+        "open_failed",
+        "legacy_ambiguous",
+        "legacy_wait",
+        "legacy_scan",
+        "oversize",
+    ],
+)
+async def test_scanned_carton_requires_outbound_open_and_arrival_before_loading(
+    opening_line, scenario, callback_client, callback_store, monkeypatch
+):
+    import asyncio
+    import json
+
+    from app.businesses import catalog
+    from app.businesses.opening_machine.models import OpeningAction, OpeningCarton
+    from app.integrations.ecs_callback.receiver import receive_ecs_event
+    from app.schemas.base import PageParams
+    from app.services.device_bindings import resolve_binding
+    from app.services.ecs_command_history import list_event_commands
+
+    task_id, mock = opening_line.code, opening_line.mock
+    store, targets = opening_line.store, opening_line.targets
+    service, ecs = opening_line.service, opening_line.ecs
+    issued = await callback_client.post(
+        "/api/v1/wms/events",
+        json=mock.submit_task(
+            operation_id=str(uuid7()),
+            task_id=task_id,
+            upper_qty=2002 if scenario == "oversize" else 5,
+            lower_qty=2,
+            timestamp=1,
+        ),
+    )
+    assert issued.status_code == 202, issued.text
+
+    async def finish_command(kind, *, failed=False):
+        wire = await opening_line.finish(kind, failed=failed)
+        if kind in {"OPEN_CARTON", "CARTON_LOAD_REQUEST"}:
+            assert wire["device_code"] == "TRACE-ARM02"
+            assert wire["params"]["carton_id"] == "U001"
+            assert wire["params"]["max_get_layers"] == 3
+        if kind == "CARTON_LOAD_REQUEST":
+            assert wire["params"]["planned_qty"] == 5
+        return wire["command_code"]
 
     await service.scan_pending()
+    await opening_line.deliver("task.started")
     await service.scan_pending()
-    first = await finish_command(1)
+    first = await finish_command("PICK_AND_PUT")
 
     async def scan_carton(timestamp, backend=None):
         async with callback_store.begin() as session:
@@ -365,23 +461,170 @@ async def test_issued_event_traces_through_both_arm01_results(
                         await observer.rollback()
                 resume.set()
 
-    if callback_store.kw["bind"].dialect.name == "postgresql":
+    postgres = callback_store.kw["bind"].dialect.name == "postgresql"
+
+    async def advance_twice():
+        if postgres:
+            await asyncio.gather(service.scan_pending(), service.scan_pending())
+        else:
+            await service.scan_pending()
+            await service.scan_pending()
+
+    if scenario.startswith("legacy"):
+        from tests.helpers import run_alembic
+
+        engine = callback_store.kw["bind"]
+        url = engine.url.render_as_string(hide_password=False)
+        if postgres:
+            await engine.dispose()
+            down = await run_alembic(url, "downgrade", "om_task_completed_20261224")
+            assert down.returncode == 0, down.stderr
+        # Old ARM01 SUCCESS consumed the Result without leaving the action pending.
+        async with callback_store.begin() as session:
+            pick = await session.scalar(select(OpeningAction))
+            pick.action_ref = f"{task_id}:PICK_AND_PUT:UPPER"
+            pick.state = "APPLIED"
+            pick.pending = False
+            if scenario == "legacy_ambiguous":
+                session.add(
+                    OpeningAction(
+                        id=str(uuid7()),
+                        task_id=task_id,
+                        kind="PICK_AND_PUT",
+                        sequence_no=2,
+                        state="APPLIED",
+                        pending=False,
+                        command_code=str(uuid7()),
+                        device_code=pick.device_code,
+                        action_ref=f"{task_id}:PICK_AND_PUT:LOWER",
+                        request_data={"cover_type": "LOWER"},
+                    )
+                )
+            if scenario == "legacy_scan":
+                pick.carton_id = "U001"
+                await session.execute(
+                    text("UPDATE opening_machine_task SET upper_carton_id='U001'")
+                )
+        if postgres:
+            await engine.dispose()
+            up = await run_alembic(url, "upgrade", "head")
+            assert up.returncode == 0, up.stderr
+        await advance_twice()
+        if scenario == "legacy_ambiguous":
+            async with callback_store() as session:
+                task = await session.scalar(select(OpeningTask))
+                assert task.pending and task.wait_reason == "AMBIGUOUS_OPENING_ACTION"
+            assert not await store.claim(1, targets)
+            return
+        if scenario == "legacy_wait":
+            assert not await store.claim(1, targets)
+            await scan_carton(2)
+    elif postgres:
         await advance_with_concurrent_scan(2)
-        # A distinct report reenters the callback while progression creates the lower pick.
+        # A distinct report reenters the callback while progression queues validation.
         await advance_with_concurrent_scan(3)
     else:
         await service.scan_pending()
         await scan_carton(2)
         await service.scan_pending()
-    second = await finish_command(2)
+    await service.scan_pending()
+    await opening_line.deliver("carton.validate", scenario=scenario)
+    await advance_twice()
+    async with callback_store() as session:
+        carton = await session.scalar(select(OpeningCarton))
+        actions = (await session.scalars(select(OpeningAction).order_by(OpeningAction.id))).all()
+        reasons = {
+            "oversize": "LOAD_QUANTITY_EXCEEDED",
+            "reject": "OUTBOUND_REJECTED",
+            "wrong_cover": "INVALID_OUTBOUND_DECISION",
+            "protocol_reject": "OUTBOUND_DELIVERY_FAILED",
+        }
+        if scenario in reasons:
+            task = await session.scalar(select(OpeningTask))
+            assert task.pending and task.state == "STARTED"
+            assert task.wait_reason == reasons[scenario]
+            assert task.upper_processed_qty == 0 and task.upper_carton_id is None
+            assert actions[0].carton_id == "U001"
+            if scenario == "reject":
+                assert actions[0].request_data["wms_reason_code"] == "INVALID_DATA"
+            assert carton is None
+            assert [a.kind for a in actions] == ["PICK_AND_PUT"]
+            assert not await store.claim(1, targets)
+            return
+        pick, opening = actions
+        assert pick.command_code == first
+        assert opening.kind == "OPEN_CARTON"
+        assert opening.request_data["source_command_code"] == first
+        assert (carton.state, carton.available_pcs) == ("RESERVED", 22)
+
+    async def arrive(source, timestamp):
+        async with callback_store.begin() as session:
+            event = await receive_ecs_event(
+                session,
+                json.dumps(
+                    dict(
+                        device_code="TRACE-WORK",
+                        event_type="CARTON_ARRIVED",
+                        timestamp=timestamp,
+                        data=dict(
+                            location="OP-WORK01",
+                            barcode="U001",
+                            carton_id="U001",
+                            cover_type="UPPER",
+                            source_command_code=source,
+                        ),
+                    )
+                ).encode(),
+                resolve_binding=resolve_binding,
+                resolve_input_target=catalog.input_target,
+            )
+            assert event.status_code == 200
+
+    await arrive(first, 4)
+    if scenario == "early_arrival":
+        await arrive(opening.command_code, 5)
+        await service.scan_pending()
+    second = await finish_command("OPEN_CARTON", failed=scenario == "open_failed")
+    if scenario == "open_failed":
+        await arrive(second, 6)
+        await service.scan_pending()
+        await service.scan_pending()
+        async with callback_store() as session:
+            assert (await session.scalar(select(OpeningCarton))).state == "RESERVED"
+            assert not await session.scalar(
+                select(OpeningAction).where(OpeningAction.kind == "CARTON_LOAD_REQUEST")
+            )
+            assert (await session.scalar(select(OpeningTask))).upper_processed_qty == 0
+        return
+    if scenario != "early_arrival":
+        await service.scan_pending()
+        assert not await store.claim(1, targets)
+        await arrive(second, 6)
+    await advance_twice()
+    async with callback_store() as session:
+        load = (
+            await session.scalars(
+                select(OpeningAction).where(OpeningAction.kind == "CARTON_LOAD_REQUEST")
+            )
+        ).one()
+        assert load.request_data["source_command_code"] == second
+        assert (load.request_data["planned_qty"], load.request_data["max_get_layers"]) == (5, 3)
+        assert (await session.scalar(select(OpeningCarton))).available_pcs == 22
+    third = await finish_command("CARTON_LOAD_REQUEST")
+    await advance_twice()
+    await arrive(second, 7)
+    await service.scan_pending()
     async with callback_store() as session:
         task = await session.scalar(select(OpeningTask).where(OpeningTask.task_id == task_id))
+        assert (task.upper_processed_qty, task.lower_processed_qty) == (5, 0)
+        assert (await session.scalar(select(OpeningCarton))).available_pcs == 17
         trace = await list_event_commands(session, task.source_event_receipt_id, PageParams())
-    upper, lower = trace.items
-    assert (upper.command_code, lower.command_code) == (first, second)
+    upper, opened, loaded = trace.items
+    assert (upper.command_code, opened.command_code, loaded.command_code) == (first, second, third)
     assert upper.trigger_result is None
-    assert lower.trigger_result == upper.applied_result
-    assert lower.applied_result is not None
+    assert opened.trigger_result == upper.applied_result
+    assert loaded.trigger_result == opened.applied_result
+    assert loaded.applied_result is not None
 
 
 async def test_submit_supply_report_and_completed_integrate_with_wms_mock(
@@ -742,6 +985,7 @@ async def test_supply_report_service_persists_entries_and_uses_real_wms_request_
     from app.models import ReliableMessage
     from app.reliable import Outbox
     from app.reliable.config import TargetConfig
+    from app.reliable.store import MessageStore
 
     task_id = "OPEN-SUPPLY-SERVICE-001"
     mock = OpeningMachineWmsMock("OPEN-LINE-01", "548")
@@ -776,7 +1020,9 @@ async def test_supply_report_service_persists_entries_and_uses_real_wms_request_
         owner_domain="opening_machine",
         contract_consumers=catalog.contract_consumers,
     )
-    service = composition.build_service(SimpleNamespace(wms=wms))
+    service = composition.build_service(
+        SimpleNamespace(wms=wms, session_factory=callback_store, ecs=None)
+    )
     assert service.task_supply_report.__name__ == "TaskSupplyReport"
     report_operation_id = str(uuid7())
     report = {
@@ -859,6 +1105,21 @@ async def test_supply_report_service_persists_entries_and_uses_real_wms_request_
     )
     completed_response = await callback_client.post("/api/v1/wms/events", json=completed)
     assert completed_response.status_code == 202, completed_response.text
+
+    # A lease alone cannot prove that the original report could have reached WMS.
+    store = MessageStore(callback_store, records=history_records)
+    (claim,) = await store.claim(1, targets)
+    await service.scan_pending()
+    async with callback_store() as session:
+        task = await session.scalar(select(OpeningTask))
+        assert task.pending and task.wait_reason == "SUPPLY_REPORT_UNCONFIRMED"
+        assert all(entry.pending for entry in await session.scalars(select(OpeningSupplyEntry)))
+    assert await store.before_send(claim, targets[claim.message.target])
+    await service.scan_pending()
+    async with callback_store() as session:
+        task = await session.scalar(select(OpeningTask))
+        assert task.pending and task.wait_reason is None
+        assert not any(entry.pending for entry in await session.scalars(select(OpeningSupplyEntry)))
 
 
 async def test_supply_report_receipt_retry_and_settlement_on_postgres(
@@ -1017,3 +1278,1367 @@ async def test_supply_report_receipt_retry_and_settlement_on_postgres(
         ).all()
         assert task.pending is False
         assert all(not entry.pending for entry in entries)
+
+
+@pytest.mark.parametrize(
+    "second_targets,legacy_buffer",
+    [((12, 10), False), ((40, 60), False), ((20, 35), False), ((12, 10), True)],
+)
+async def test_consecutive_orders_consume_work_then_cache_before_new_cartons(
+    opening_line, callback_store, callback_client, second_targets, legacy_buffer
+):
+    import asyncio
+
+    from app.businesses.opening_machine.models import OpeningCarton
+
+    line = opening_line
+    advance = line.service.scan_pending
+    first, second = str(uuid7()), str(uuid7())
+    # Receipt order must not override the dispatch sequence.
+    for seq, task_id, (upper, lower) in [(2, second, second_targets), (1, first, (10, 6))]:
+        envelope = line.mock.submit_task(
+            operation_id=str(uuid7()),
+            task_id=task_id,
+            upper_qty=upper,
+            lower_qty=lower,
+            dispatch_sequence=seq,
+        )
+        response = await callback_client.post("/api/v1/wms/events", json=envelope)
+        assert response.status_code == 202
+
+    async def start(task_id):
+        await advance()
+        started = await line.deliver("task.started")
+        assert started["data"]["task_id"] == task_id
+        await advance()
+
+    async def load(carton, cover, qty, *, cache=False):
+        wire = await line.finish("CARTON_LOAD_REQUEST")
+        params = wire["params"]
+        assert (params["carton_id"], params["cover_type"], params["planned_qty"]) == (
+            carton,
+            cover,
+            qty,
+        )
+        if cache and cover == "LOWER":
+            await _opening_event(callback_store, "BUFFER", wire["command_code"], carton, cover)
+        await advance()
+        if cache and cover == "UPPER":
+            await advance()
+            assert not await line.store.claim(1, line.targets)
+            await _opening_event(callback_store, "BUFFER", wire["command_code"], carton, cover)
+        await advance()
+
+    async def supply(carton, cover, qty, *, cache=False):
+        pick = await line.finish("PICK_AND_PUT")
+        assert pick["params"]["cover_type"] == cover
+        await _opening_event(callback_store, "ARM02", pick["command_code"], carton)
+        await advance()
+        validation = await line.deliver("carton.validate")
+        assert validation["data"]["barcode"] == carton
+        await advance()
+        opened = await line.finish("OPEN_CARTON")
+        await _opening_event(callback_store, "WORK", opened["command_code"], carton, cover)
+        await advance()
+        await load(carton, cover, qty, cache=cache)
+
+    async def complete(task_id, targets):
+        report = await line.deliver("task.supply_report")
+        assert tuple(report["data"][side]["drawn_pcs"] for side in ("upper", "lower")) == targets
+        if task_id == second:
+            await advance()
+        assert not await line.store.claim(1, line.targets)
+        notice = line.mock.complete_task(
+            operation_id=str(uuid7()),
+            task_id=task_id,
+            supply_report_operation_id=report["operation_id"],
+        )
+        assert (await callback_client.post("/api/v1/wms/events", json=notice)).status_code == 202
+        await advance()
+        await advance()
+        close = await line.finish("TASK_COMPLETED")
+        assert close["params"]["task_id"] == task_id
+        await advance()
+        async with callback_store() as session:
+            entries = (
+                await session.scalars(
+                    select(OpeningSupplyEntry).where(OpeningSupplyEntry.task_id == task_id)
+                )
+            ).all()
+            assert len(entries) == 2 and not any(e.pending for e in entries)
+
+    await start(first)
+    await supply("U1", "UPPER", 10, cache=True)
+    await supply("L1", "LOWER", 6)
+    await complete(first, (10, 6))
+    async with callback_store() as session:
+        boxes = {
+            c.carton_id: (c.location, c.available_pcs)
+            for c in await session.scalars(select(OpeningCarton))
+        }
+        assert boxes == {"U1": ("OP-BUFFER01", 12), "L1": ("OP-WORK01", 10)}
+
+    if legacy_buffer:
+        # Both events predate the upgrade. The old settlement overwrote state
+        # but left the buffer location and the original load command intact.
+        await _migrate_opening(callback_store, "downgrade", "om_task_completed_20261224")
+        async with callback_store.begin() as session:
+            box = await session.scalar(select(OpeningCarton).where(OpeningCarton.carton_id == "U1"))
+            box.state = "AT_WORK"
+        await _migrate_opening(callback_store, "upgrade", "head")
+        await _scan_concurrently(line, callback_store)
+        async with callback_store() as session:
+            box = await session.scalar(select(OpeningCarton).where(OpeningCarton.carton_id == "U1"))
+            assert (box.state, box.available_pcs) == ("CACHED", 12)
+    await start(second)
+    await load("L1", "LOWER", 10)
+    move = await line.finish("MOVE_BACKWARD")
+    assert move["params"]["carton_id"] == "U1"
+    if second_targets != (20, 35):
+        await advance()
+        await _opening_event(callback_store, "WORK", "stale", "U1", "UPPER")
+        await advance()
+        assert not await line.store.claim(1, line.targets)
+    await _opening_event(callback_store, "WORK", move["command_code"], "U1", "UPPER")
+    if callback_store.kw["bind"].dialect.name == "postgresql":
+        await asyncio.gather(advance(), advance())
+    else:
+        await advance()
+    await load("U1", "UPPER", 12)
+    if second_targets == (40, 60):
+        await supply("L2", "LOWER", 16)
+        await supply("L3", "LOWER", 16)
+        await supply("U2", "UPPER", 22)
+        await supply("L4", "LOWER", 16)
+        await supply("U3", "UPPER", 6, cache=True)
+        await supply("L5", "LOWER", 2)
+    elif second_targets == (20, 35):
+        await supply("L2", "LOWER", 16)
+        await supply("L3", "LOWER", 9, cache=True)
+        await supply("U2", "UPPER", 8)
+    await complete(second, second_targets)
+    async with callback_store() as session:
+        tasks = (await session.scalars(select(OpeningTask))).all()
+        assert len(tasks) == 2 and all(t.state == "COMPLETED" and not t.pending for t in tasks)
+        boxes = {c.carton_id: c for c in await session.scalars(select(OpeningCarton))}
+        for code in ("U1", "L1"):
+            assert (boxes[code].task_id, boxes[code].state, boxes[code].available_pcs) == (
+                first,
+                "CONSUMED",
+                0,
+            )
+        assert len(boxes) == {(12, 10): 2, (40, 60): 8, (20, 35): 5}[second_targets]
+        if second_targets == (20, 35):
+            assert (boxes["L3"].state, boxes["L3"].available_pcs) == ("CACHED", 7)
+            assert (boxes["U2"].state, boxes["U2"].available_pcs) == ("AT_WORK", 14)
+        if second_targets == (40, 60):
+            assert (boxes["U3"].state, boxes["U3"].available_pcs) == ("CACHED", 16)
+            assert (boxes["L5"].state, boxes["L5"].available_pcs) == ("AT_WORK", 14)
+
+
+@pytest.fixture
+async def opening_http(callback_db, callback_client, monkeypatch):
+    from urllib.parse import urlsplit
+
+    import httpx
+
+    from app.businesses.opening_machine.mock_wms import OpeningMachineWmsMock
+    from app.controllers import dev_mock_wms
+    from app.core import get_settings
+    from app.http_client import AsyncHttpClient
+    from app.integrations.ecs_command.clients import DynamicClients
+    from app.main import app
+    from app.models import Permission, Role, User
+    from app.services.opening_mock import LINE
+    from scripts.opening_ecs_mock import create_app
+    from tests.helpers import bearer, loopback_app, simulator_client_factory
+
+    monkeypatch.setattr(dev_mock_wms, "_mode", dev_mock_wms.MockWmsMode.accept)
+    async with callback_db.begin() as session:
+        perm = await session.scalar(
+            select(Permission).where(Permission.code == "dev:ecs:send_real")
+        )
+        if not perm:
+            perm = Permission(code="dev:ecs:send_real", name="Commissioning")
+        operator = User(
+            username="mockadmin",
+            email="mock@example.com",
+            hashed_password="disabled",
+            roles=[Role(name="opening-test", permissions=[perm])],
+        )
+        session.add(operator)
+        await session.flush()
+        user = operator.id
+    async with AsyncExitStack() as stack:
+        wes = await stack.enter_async_context(loopback_app(app))
+        origin = await stack.enter_async_context(loopback_app(create_app(urlsplit(wes).port)))
+        monkeypatch.setattr(
+            get_settings(),
+            "RELIABLE_TARGETS",
+            {
+                "targets": {
+                    name: {"base_url": wes, "protocol": name}
+                    for name in ("wms-facts", "wms-decisions")
+                }
+            },
+        )
+        line = await _build_line(callback_db, ecs_url=origin, wms_url=wes, code=LINE)
+        monkeypatch.setattr(app.state, "ecs_commands", line.ecs, raising=False)
+        monkeypatch.setattr(
+            app.state, "opening_machine_wms_mock", OpeningMachineWmsMock(line.code, "548")
+        )
+        line.provider = DynamicClients(factory=simulator_client_factory([origin]))
+        stack.push_async_callback(line.provider.aclose)
+        line.clients = {}
+        for name, target in line.targets.items():
+            if target.base_url:
+                line.clients[name] = client = AsyncHttpClient(target.http_config())
+                stack.push_async_callback(client.aclose)
+        line.peer = await stack.enter_async_context(
+            httpx.AsyncClient(base_url=origin, trust_env=False)
+        )
+        line.operator = await stack.enter_async_context(
+            httpx.AsyncClient(base_url=wes, headers=bearer(user), trust_env=False)
+        )
+        yield line
+
+
+TASKS = "/api/v1/dev/opening-machine/wms/tasks"
+
+
+async def test_opening_wms_http_controls_keep_original_task_and_revision(
+    opening_http, callback_client
+):
+    client = opening_http.operator
+    task = dict(task_id="control", upper_qty=10, lower_qty=6)
+    path = TASKS + "/control"
+    assert (await callback_client.post(TASKS, json=task)).status_code == 401
+    first = await client.post(TASKS, json=task)
+    assert first.status_code == 202, first.text
+    replay = await client.post(TASKS, json=task)
+    assert (
+        replay.status_code == 200 and replay.json()["operation_id"] == first.json()["operation_id"]
+    )
+    assert (await client.post(TASKS, json={**task, "upper_qty": 8})).status_code == 409
+    assert (await client.post(path + "/complete")).status_code == 409
+    change = dict(task_version=2, upper_qty=8, lower_qty=4)
+    assert (await client.put(path + "/quantities", json=change)).status_code == 202
+    assert (await client.put(path + "/quantities", json=change)).status_code == 200
+    assert (await client.post(path + "/cancel")).status_code == 202
+    status = (await client.get(path)).json()
+    assert status["cancelled"] and status["upper_qty"] == 8 and status["task_version"] == 2
+    assert await opening_http.service.scan_pending() == 0
+
+
+@pytest.mark.parametrize("failure", [False, True])
+async def test_opening_http_delivery_waits_and_recovers_without_reissuing(
+    opening_http, callback_db, failure
+):
+    from app.businesses.opening_machine.models import OpeningCarton
+    from app.reliable.delivery import send_one
+
+    line = opening_http
+    advance = line.service.scan_pending
+    peer = line.peer
+    operator = line.operator
+    task_id = "A" * 128
+    task_path = TASKS + "/" + task_id
+    response = await operator.post(TASKS, json=dict(task_id=task_id, upper_qty=5, lower_qty=3))
+    assert response.status_code == 202, response.text
+
+    async def send(operation):
+        (claim,) = await line.store.claim(2, line.targets)
+        wire = json.loads(claim.message.request_raw)
+        assert wire.get("task_type", wire.get("operation")) == operation
+        await send_one(
+            claim,
+            store=line.store,
+            targets=line.targets,
+            adapters=line.adapters,
+            clients=line.clients,
+            clock=line.store.clock,
+            provider=line.provider,
+            uniform=lambda lo, hi: lo,
+        )
+        return wire
+
+    async def result(command, *, failed=False):
+        body = {"result": "SUCCESS"}
+        if failed:
+            body = {"result": "FAILED", "error_detail": {"code": "BUFFER_BUSY", "msg": "occupied"}}
+        return await peer.post(f"/mock/commands/{command['command_code']}/result", json=body)
+
+    async def event(command, device, **data):
+        code = command["command_code"]
+        response = await peer.post(
+            f"/mock/commands/{code}/event",
+            json={"device_code": device, "data": dict(**data, source_command_code=code)},
+        )
+        assert response.status_code == 200, response.text
+
+    async def waiting():
+        await advance()
+        assert not await line.store.claim(1, line.targets)
+
+    await advance()
+    await send("opening_machine.task.started@v1")
+    await advance()
+    assert (await peer.put("/mock/available?value=false")).status_code == 200
+    original = await send("PICK_AND_PUT")
+    assert (await peer.get("/mock/commands")).json() == []
+    await advance()
+    assert (await peer.put("/mock/available?value=true")).status_code == 200
+    for cover, qty in (("UPPER", 5), ("LOWER", 3)):
+        barcode = "BOX-" + cover
+        pick = await send("PICK_AND_PUT")
+        if cover == "UPPER":
+            assert pick == original
+        assert pick["params"]["cover_type"] == cover
+        assert (await peer.get("/mock/commands")).json()[-1] == pick
+        await waiting()
+        assert (await result(pick)).status_code == 200
+        await waiting()
+        await event(pick, "MOCK-ARM02", location="OP-STATION_SCAN1", barcode=barcode)
+        await advance()
+        if cover == "UPPER":
+            mode = "/api/v1/dev/mock-wms/mode"
+            assert (await operator.put(mode, json={"mode": "unavailable"})).status_code == 200
+            validation = await send("opening_machine.carton.validate@v1")
+            await advance()
+            assert (await operator.put(mode, json={"mode": "accept"})).status_code == 200
+            assert await send("opening_machine.carton.validate@v1") == validation
+        else:
+            await send("opening_machine.carton.validate@v1")
+        await advance()
+        opened = await send("OPEN_CARTON")
+        assert (await result(opened)).status_code == 200
+        await waiting()
+        identity = dict(barcode=barcode, carton_id=barcode, cover_type=cover)
+        await event(opened, "MOCK-WORK", location="OP-WORK01", **identity)
+        await advance()
+        load = await send("CARTON_LOAD_REQUEST")
+        assert load["params"]["planned_qty"] == qty
+        await waiting()
+        if failure:
+            assert (await result(load, failed=True)).status_code == 200
+            await advance()
+            alarm = await send("EXCEPTION_NOTIFY")
+            assert alarm["params"]["source_command_code"] == load["command_code"]
+            cleared = await peer.post(
+                f"/mock/commands/{alarm['command_code']}/result",
+                json={
+                    "result": "SUCCESS",
+                    "clearance": {"resolution": "CLEARED", "operator_note": "checked"},
+                },
+            )
+            assert cleared.status_code == 200, cleared.text
+            await waiting()
+            assert (await result(load)).status_code == 409
+            await waiting()
+            async with callback_db() as session:
+                task = await session.scalar(select(OpeningTask))
+                assert task.pending and task.upper_processed_qty == 0
+                assert (await session.scalar(select(OpeningCarton))).available_pcs == 22
+            assert (await operator.post(task_path + "/complete")).status_code == 409
+            return
+        assert (await result(load)).status_code == 200
+        assert (await result(load)).status_code == 200
+        await advance()
+        if cover == "UPPER":
+            await waiting()
+            await event(load, "MOCK-BUFFER", location="OP-BUFFER01", buffer_no=1, **identity)
+        await advance()
+
+    async def complete(task_path):
+        report = await send("opening_machine.task.supply_report@v1")
+        await advance()
+        status = (await operator.get(task_path)).json()
+        assert status["supply_report_operation_id"] == report["operation_id"]
+        assert (await operator.post(task_path + "/complete")).status_code == 202
+        assert (await operator.post(task_path + "/complete")).status_code == 200
+        await advance()
+        close = await send("TASK_COMPLETED")
+        await waiting()
+        assert (await result(close)).status_code == 200
+        await advance()
+
+    await complete(task_path)
+    async with callback_db() as session:
+        task = await session.scalar(select(OpeningTask))
+        assert (task.state, task.pending, task.upper_processed_qty, task.lower_processed_qty) == (
+            "COMPLETED",
+            False,
+            5,
+            3,
+        )
+        boxes = {
+            box.cover_type: (box.state, box.available_pcs)
+            for box in await session.scalars(select(OpeningCarton))
+        }
+        assert boxes == {"UPPER": ("CACHED", 17), "LOWER": ("AT_WORK", 13)}
+
+    second = "HTTP-002"
+    response = await operator.post(
+        TASKS, json=dict(task_id=second, upper_qty=17, lower_qty=5, dispatch_sequence=2)
+    )
+    assert response.status_code == 202
+    await waiting()
+    await waiting()
+    second_path = TASKS + "/" + second
+    assert (await operator.get(second_path)).json()["wes_wait_reason"] == "BOTH_POSITIONS_OCCUPIED"
+    async with callback_db() as session:
+        queued = await session.scalar(select(OpeningTask).where(OpeningTask.task_id == second))
+        assert queued.state == "QUEUED" and queued.pending and queued.started_operation_id is None
+        assert queued.upper_processed_qty == queued.lower_processed_qty == 0
+        assert {
+            c.cover_type: c.available_pcs for c in await session.scalars(select(OpeningCarton))
+        } == {"UPPER": 17, "LOWER": 13}
+    changed = await operator.put(
+        second_path + "/quantities", json=dict(task_version=2, upper_qty=17, lower_qty=13)
+    )
+    assert changed.status_code == 202
+    await advance()
+    assert (await operator.get(second_path)).json()["wes_wait_reason"] is None
+    await send("opening_machine.task.started@v1")
+    await advance()
+    work = await send("CARTON_LOAD_REQUEST")
+    assert (work["params"]["carton_id"], work["params"]["planned_qty"]) == ("BOX-LOWER", 13)
+    assert (await result(work)).status_code == 200
+    await advance()
+    await advance()
+    move = await send("MOVE_BACKWARD")
+    assert (await result(move)).status_code == 200
+    await waiting()
+    await event(
+        move,
+        "MOCK-WORK",
+        location="OP-WORK01",
+        carton_id="BOX-UPPER",
+        barcode="BOX-UPPER",
+        cover_type="UPPER",
+    )
+    await advance()
+    cache = await send("CARTON_LOAD_REQUEST")
+    assert (cache["params"]["carton_id"], cache["params"]["planned_qty"]) == ("BOX-UPPER", 17)
+    assert (await result(cache)).status_code == 200
+    await advance()
+    await advance()
+    await complete(TASKS + "/" + second)
+    async with callback_db() as session:
+        tasks = (await session.scalars(select(OpeningTask))).all()
+        assert len(tasks) == 2 and all(not t.pending and t.state == "COMPLETED" for t in tasks)
+        boxes = (await session.scalars(select(OpeningCarton))).all()
+        assert len(boxes) == 2 and all(
+            c.state == "CONSUMED" and c.available_pcs == 0 for c in boxes
+        )
+
+
+async def test_opening_http_refuses_nonlocal_device_route(opening_http, callback_db):
+    from app.models import Device, DeviceRoute
+
+    async with callback_db.begin() as session:
+        device = await session.scalar(select(Device).where(Device.device_code == "MOCK-ARM01"))
+        route = DeviceRoute(
+            id=str(uuid7()), device_code=device.device_code, ecs_origin="http://ecs.invalid"
+        )
+        session.add(route)
+        await session.flush()
+        device.current_route_id = route.id
+    response = await opening_http.operator.post(
+        TASKS, json=dict(task_id="blocked", upper_qty=5, lower_qty=3)
+    )
+    assert response.status_code == 409
+    async with callback_db() as session:
+        assert await session.scalar(select(OpeningTask)) is None
+
+
+async def _conflict_during_consumption(line, callback_store, monkeypatch, conflict):
+    import asyncio
+
+    from app.integrations.ecs_command.result import receive_ecs_result
+
+    advance = line.service.scan_pending
+    # Once the worker has read SUCCESS, a competing callback cannot commit
+    # until that same transaction has finished consuming the result.
+    original = line.ecs.get_command
+    ready = asyncio.Event()
+    resume = asyncio.Event()
+
+    async def pause(*args, **kwargs):
+        result = await original(*args, **kwargs)
+        ready.set()
+        await resume.wait()
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(line.ecs, "get_command", pause)
+        async with asyncio.timeout(10), asyncio.TaskGroup() as group:
+            group.create_task(advance())
+            await ready.wait()
+            async with callback_store.begin() as session:
+                pid = await session.scalar(text("SELECT pg_backend_pid()"))
+                delivery = group.create_task(
+                    receive_ecs_result(session, json.dumps(conflict).encode(), line.ecs)
+                )
+                async with callback_store() as observer:
+                    while not await observer.scalar(
+                        text("SELECT pg_blocking_pids(:pid)"), {"pid": pid}
+                    ):
+                        assert not delivery.done()
+                        await observer.rollback()
+                resume.set()
+                assert (await delivery).status_code == 409
+
+
+@pytest.mark.parametrize("order", ["success_first", "failure_first", "during_release"])
+async def test_conflicting_close_is_serialized_with_line_release(
+    opening_line, callback_store, callback_client, order, monkeypatch
+):
+    import asyncio
+
+    from app.integrations.ecs_command.result import receive_ecs_result
+
+    line = opening_line
+    first = "X" * 77
+    async with callback_store.begin() as session:
+        session.add(
+            OpeningTask(
+                id=str(uuid7()),
+                task_id=first,
+                workline_code=line.code,
+                product_code="548",
+                task_version=1,
+                requested_sets=1,
+                dispatch_sequence=1,
+                state="COMPLETED",
+                completed_operation_id=str(uuid7()),
+                pending=True,
+            )
+        )
+    next_task = line.mock.submit_task(
+        operation_id=str(uuid7()), task_id="next", upper_qty=1, lower_qty=1, dispatch_sequence=2
+    )
+    assert (await callback_client.post("/api/v1/wms/events", json=next_task)).status_code == 202
+    advance = line.service.scan_pending
+    await advance()
+    failed_first = order == "failure_first"
+    close = await line.finish("TASK_COMPLETED", failed=failed_first)
+    conflict = dict(
+        command_code=close["command_code"],
+        device_code=close["device_code"],
+        finish_time=2,
+        data={},
+        result="SUCCESS" if failed_first else "FAILED",
+        error_detail=None if failed_first else {"code": "BUFFER_BUSY", "msg": "occupied"},
+    )
+    if order == "during_release" and callback_store.kw["bind"].dialect.name == "postgresql":
+        await _conflict_during_consumption(line, callback_store, monkeypatch, conflict)
+        async with callback_store() as session:
+            assert not (
+                await session.scalar(select(OpeningTask).where(OpeningTask.task_id == first))
+            ).pending
+        return
+    async with callback_store.begin() as session:
+        reply = await receive_ecs_result(session, json.dumps(conflict).encode(), line.ecs)
+        assert reply.status_code == 409
+    if callback_store.kw["bind"].dialect.name == "postgresql":
+        await asyncio.gather(advance(), advance())
+    await advance()
+    await advance()
+    async with callback_store() as session:
+        tasks = {t.task_id: t for t in await session.scalars(select(OpeningTask))}
+        assert tasks[first].pending and tasks[first].wait_reason == "CLOSE_RESULT_CONFLICT"
+        assert tasks["next"].state == "QUEUED" and tasks["next"].started_operation_id is None
+        (action,) = (await session.scalars(select(OpeningAction))).all()
+        assert action.command_code == close["command_code"] and action.state != "APPLIED"
+    assert not await line.store.claim(1, line.targets)
+
+
+@pytest.mark.parametrize(
+    "qty,started,cached",
+    [
+        (2000, False, False),
+        (2002, False, False),
+        (2014, False, True),
+        (2014, True, False),
+        (2014, True, True),
+    ],
+)
+async def test_tail_load_respects_device_limit(
+    opening_line, callback_store, callback_client, qty, started, cached
+):
+    from app.businesses.opening_machine.models import OpeningCarton
+
+    line = opening_line
+    async with callback_store.begin() as session:
+        session.add(
+            OpeningTask(
+                id=str(uuid7()),
+                task_id="old",
+                workline_code=line.code,
+                product_code="548",
+                task_version=1,
+                requested_sets=6,
+                dispatch_sequence=1,
+                state="COMPLETED",
+                pending=False,
+            )
+        )
+        session.add(
+            OpeningCarton(
+                id=str(uuid7()),
+                task_id="old",
+                carton_id="L",
+                barcode="L",
+                product_code="548",
+                cover_type="LOWER",
+                available_pcs=2014,
+                location="OP-BUFFER01" if cached else "OP-WORK01",
+                state="CACHED" if cached else "AT_WORK",
+                source_command_code=str(uuid7()),
+            )
+        )
+    body = line.mock.submit_task(
+        operation_id=str(uuid7()), task_id="new", upper_qty=12, lower_qty=qty, dispatch_sequence=2
+    )
+    assert (await callback_client.post("/api/v1/wms/events", json=body)).status_code == 202
+    if started:
+        async with callback_store.begin() as session:
+            task = await session.scalar(select(OpeningTask).where(OpeningTask.task_id == "new"))
+            task.state = "STARTED"
+            task.started_operation_id = str(uuid7())
+            task.execution_target_sets = qty
+    await line.service.scan_pending()
+    if qty == 2000:
+        await line.deliver("task.started")
+        await line.service.scan_pending()
+        load = await line.finish("CARTON_LOAD_REQUEST")
+        assert load["params"]["planned_qty"] == 2000
+        return
+    await line.service.scan_pending()
+    assert not await line.store.claim(1, line.targets)
+    async with callback_store() as session:
+        task = await session.scalar(select(OpeningTask).where(OpeningTask.task_id == "new"))
+        assert task.state == ("STARTED" if started else "QUEUED")
+        assert task.pending and task.wait_reason == "LOAD_QUANTITY_EXCEEDED"
+        assert (await session.scalar(select(OpeningCarton))).available_pcs == 2014
+
+
+async def _opening_event(store, device, source, carton, cover=None, *, timestamp=1, mock=False):
+    from app.businesses import catalog
+    from app.integrations.ecs_callback.receiver import receive_ecs_event
+    from app.services.device_bindings import resolve_binding
+
+    data = dict(
+        barcode=carton,
+        source_command_code=source,
+        location="OP-STATION_SCAN1" if mock else "CARTON_SCAN",
+    )
+    if cover:
+        data.update(carton_id=carton, cover_type=cover, location="OP-WORK01")
+        if device == "BUFFER":
+            data.update(location="OP-BUFFER01", buffer_no=1)
+    async with store.begin() as session:
+        response = await receive_ecs_event(
+            session,
+            json.dumps(
+                dict(
+                    device_code=f"MOCK-{device}" if mock else f"TRACE-{device}",
+                    event_type="CARTON_ARRIVED" if cover else "SCAN_COMPLETED",
+                    timestamp=timestamp,
+                    data=data,
+                )
+            ).encode(),
+            resolve_binding=resolve_binding,
+            resolve_input_target=catalog.input_target,
+        )
+        assert response.status_code == 200
+
+
+async def _start_with_tail_boxes(
+    line, store, client, *, upper=10, start_only=False, cache_evidence="valid"
+):
+    from app.businesses.opening_machine.ecs_command import CartonLoadRequest
+    from app.businesses.opening_machine.models import OpeningCarton
+    from app.integrations.ecs_command import CommandOwner
+
+    async with store.begin() as session:
+        session.add(
+            OpeningTask(
+                id=str(uuid7()),
+                task_id="old",
+                workline_code=line.code,
+                product_code="548",
+                task_version=1,
+                requested_sets=2,
+                lower_processed_qty=2,
+                dispatch_sequence=1,
+                state="COMPLETED",
+                pending=False,
+            )
+        )
+        if upper <= 10 and cache_evidence != "missing":
+            request = CartonLoadRequest(
+                task_id="old",
+                carton_id="LOWER",
+                product_code="548",
+                cover_type="LOWER",
+                planned_qty=2,
+                max_get_layers=1,
+                source_command_code=str(uuid7()),
+            )
+            ref = str(uuid7())
+            command = await line.ecs.create(
+                session,
+                owner=CommandOwner("opening_machine"),
+                call_key=ref,
+                device_code="TRACE-ARM02",
+                timeout_ms=30000,
+                command=request,
+            )
+            session.add(
+                OpeningAction(
+                    id=str(uuid7()),
+                    task_id="old",
+                    carton_id="LOWER",
+                    kind="CARTON_LOAD_REQUEST",
+                    sequence_no=1,
+                    state="APPLIED",
+                    action_ref=ref,
+                    command_code=command.command_code,
+                    device_code="TRACE-ARM02",
+                    request_data=request.model_dump(),
+                    pending=False,
+                )
+            )
+        for cover, qty, loc, state in [
+            ("UPPER", upper, "OP-WORK01", "AT_WORK"),
+            ("LOWER", 6, "OP-BUFFER01", "CACHED"),
+        ]:
+            if upper > 10 and cover == "LOWER":
+                continue
+            session.add(
+                OpeningCarton(
+                    id=str(uuid7()),
+                    task_id="old",
+                    carton_id=cover,
+                    barcode=cover,
+                    product_code="548",
+                    cover_type=cover,
+                    available_pcs=qty,
+                    location=loc,
+                    state=state,
+                    source_command_code=(
+                        command.command_code
+                        if cover == "LOWER" and cache_evidence in {"valid", "conflict"}
+                        else str(uuid7())
+                    ),
+                )
+            )
+    if upper <= 10 and cache_evidence != "missing":
+        wire = await line.finish("CARTON_LOAD_REQUEST")
+        if cache_evidence == "conflict":
+            async with store.begin() as session:
+                await _conflict(session, line, wire)
+    for seq, name in [(2, "first"), (3, "next")]:
+        body = line.mock.submit_task(
+            operation_id=str(uuid7()),
+            task_id=name,
+            upper_qty=10,
+            lower_qty=6,
+            dispatch_sequence=seq,
+        )
+        assert (await client.post("/api/v1/wms/events", json=body)).status_code == 202
+    if cache_evidence != "valid":
+        return
+    await line.service.scan_pending()
+    await line.deliver("task.started")
+    if not start_only:
+        await line.service.scan_pending()
+
+
+def _failure(wire):
+    return dict(
+        command_code=wire["command_code"],
+        device_code=wire["device_code"],
+        result="FAILED",
+        data={},
+        finish_time=2,
+        error_detail={"code": "DEVICE_BUSY", "msg": "occupied"},
+    )
+
+
+async def _conflict(session, line, wire):
+    from app.integrations.ecs_command.result import receive_ecs_result
+
+    reply = await receive_ecs_result(session, json.dumps(_failure(wire)).encode(), line.ecs)
+    assert reply.status_code == 409
+
+
+@pytest.mark.parametrize(
+    "kind", ["PICK_AND_PUT", "OPEN_CARTON", "CARTON_LOAD_REQUEST", "MOVE_BACKWARD"]
+)
+async def test_result_conflict_blocks_action_consumption(
+    opening_line, callback_store, callback_client, monkeypatch, kind
+):
+    import asyncio
+
+    from app.businesses.opening_machine.models import OpeningCarton
+
+    line = opening_line
+    advance = line.service.scan_pending
+    if kind in {"PICK_AND_PUT", "OPEN_CARTON"}:
+        body = line.mock.submit_task(
+            operation_id=str(uuid7()), task_id="first", upper_qty=10, lower_qty=6
+        )
+        assert (await callback_client.post("/api/v1/wms/events", json=body)).status_code == 202
+        await advance()
+        await line.deliver("task.started")
+        await advance()
+        wire = await line.finish("PICK_AND_PUT")
+        await _opening_event(callback_store, "ARM02", wire["command_code"], "UPPER")
+        if kind == "OPEN_CARTON":
+            await advance()
+            await line.deliver("carton.validate")
+            await advance()
+            wire = await line.finish(kind)
+            await _opening_event(callback_store, "WORK", wire["command_code"], "UPPER", "UPPER")
+    else:
+        await _start_with_tail_boxes(line, callback_store, callback_client)
+        wire = await line.finish("CARTON_LOAD_REQUEST")
+        if kind == "MOVE_BACKWARD":
+            await advance()
+            await advance()
+            wire = await line.finish(kind)
+            await _opening_event(callback_store, "WORK", wire["command_code"], "LOWER", "LOWER")
+
+    if callback_store.kw["bind"].dialect.name == "postgresql":
+        # Hold the conflicting writer open. The worker must wait for its commit.
+        backend = asyncio.get_running_loop().create_future()
+        original = line.ecs.get_command
+
+        async def read(session, **kwargs):
+            backend.set_result(await session.scalar(text("SELECT pg_backend_pid()")))
+            return await original(session, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(line.ecs, "get_command", read)
+            async with asyncio.timeout(10), asyncio.TaskGroup() as group:
+                async with callback_store.begin() as session:
+                    await _conflict(session, line, wire)
+                    worker = group.create_task(advance())
+                    pid = await backend
+                    async with callback_store() as observer:
+                        while not await observer.scalar(
+                            text("SELECT pg_blocking_pids(:pid)"), {"pid": pid}
+                        ):
+                            assert not worker.done()
+                            await observer.rollback()
+        await asyncio.gather(advance(), advance())
+    else:
+        async with callback_store.begin() as session:
+            await _conflict(session, line, wire)
+        await advance()
+    assert not await line.store.claim(1, line.targets)
+    async with callback_store() as session:
+        action = await session.scalar(
+            select(OpeningAction).where(OpeningAction.command_code == wire["command_code"])
+        )
+        assert action.state == "SENT"
+        task = await session.scalar(select(OpeningTask).where(OpeningTask.task_id == "first"))
+        assert task.wait_reason == "ACTION_RESULT_CONFLICT"
+        assert task.pending and task.upper_processed_qty == (10 if kind == "MOVE_BACKWARD" else 0)
+        if kind == "CARTON_LOAD_REQUEST":
+            box = await session.scalar(
+                select(OpeningCarton).where(OpeningCarton.carton_id == "UPPER")
+            )
+            assert (box.available_pcs, box.state) == (10, "AT_WORK")
+        if kind == "MOVE_BACKWARD":
+            box = await session.scalar(
+                select(OpeningCarton).where(OpeningCarton.carton_id == "LOWER")
+            )
+            assert box.state == "CACHED"
+
+
+async def _scan_concurrently(line, store):
+    import asyncio
+
+    advance = line.service.scan_pending
+    if store.kw["bind"].dialect.name == "postgresql":
+        await asyncio.gather(advance(), advance())
+    else:
+        await advance()
+        await advance()
+
+
+async def _migrate_opening(store, direction, revision):
+    from tests.helpers import run_alembic
+
+    engine = store.kw["bind"]
+    if engine.dialect.name == "postgresql":
+        url = engine.url.render_as_string(hide_password=False)
+        await engine.dispose()
+        result = await run_alembic(url, direction, revision)
+        assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("scenario", ["arrival_first", "worker_first", "settled", "conflict"])
+async def test_upgrade_resumes_original_return_and_unreported_supply(
+    opening_line, callback_store, callback_client, scenario
+):
+    line = opening_line
+    advance = line.service.scan_pending
+
+    await _start_with_tail_boxes(line, callback_store, callback_client)
+    await line.finish("CARTON_LOAD_REQUEST")
+    await _scan_concurrently(line, callback_store)
+    move = await line.finish("MOVE_BACKWARD")
+    await advance()
+
+    async def arrive():
+        await _opening_event(callback_store, "WORK", move["command_code"], "LOWER", "LOWER")
+
+    settled = scenario in {"settled", "conflict"}
+    if settled:
+        await arrive()
+        await advance()
+        load = await line.finish("CARTON_LOAD_REQUEST")
+        await advance()
+    await _migrate_opening(callback_store, "downgrade", "om_task_completed_20261224")
+    async with callback_store.begin() as session:
+        # The old worker cleared pending either before arrival or on the final load.
+        if settled:
+            await session.execute(
+                text("UPDATE opening_machine_task SET pending=false WHERE task_id='first'")
+            )
+            if scenario == "conflict":
+                await _conflict(session, line, load)
+        else:
+            move_action = await session.scalar(
+                select(OpeningAction).where(OpeningAction.command_code == move["command_code"])
+            )
+            move_action.pending = False
+    await _migrate_opening(callback_store, "upgrade", "head")
+    if not settled:
+        if scenario == "worker_first":
+            await _scan_concurrently(line, callback_store)
+            assert not await line.store.claim(1, line.targets)
+        await arrive()
+        await arrive()
+        await _scan_concurrently(line, callback_store)
+        load = await line.finish("CARTON_LOAD_REQUEST")
+        assert load["params"]["source_command_code"] == move["command_code"]
+        assert load["params"]["planned_qty"] == 6
+    await _scan_concurrently(line, callback_store)
+    async with callback_store() as session:
+        tasks = {t.task_id: t for t in await session.scalars(select(OpeningTask))}
+        assert tasks["next"].state == "QUEUED"
+        entries = (await session.scalars(select(OpeningSupplyEntry))).all()
+        assert (
+            await session.scalar(
+                select(func.count())
+                .select_from(OpeningAction)
+                .where(OpeningAction.kind == "MOVE_BACKWARD")
+            )
+            == 1
+        )
+        if scenario == "conflict":
+            assert tasks["first"].wait_reason == "LEGACY_SUPPLY_UNCONFIRMED"
+            assert not entries and not await line.store.claim(1, line.targets)
+            return
+        assert sorted((e.cover_type, e.drawn_pcs) for e in entries) == [("LOWER", 6), ("UPPER", 10)]
+    report = await line.deliver("task.supply_report")
+    notice = line.mock.complete_task(
+        operation_id=str(uuid7()),
+        task_id="first",
+        supply_report_operation_id=report["operation_id"],
+    )
+    assert (await callback_client.post("/api/v1/wms/events", json=notice)).status_code == 202
+    await _scan_concurrently(line, callback_store)
+    await line.finish("TASK_COMPLETED")
+    await _scan_concurrently(line, callback_store)
+    # Concurrent scans may both have selected candidates before release committed.
+    await advance()
+    started = await line.deliver("task.started")
+    assert started["data"]["task_id"] == "next"
+
+
+async def test_committed_load_is_not_deducted_again_after_late_conflict(
+    opening_line, callback_store, callback_client, monkeypatch
+):
+    from app.businesses.opening_machine.models import OpeningCarton
+
+    line = opening_line
+    await _start_with_tail_boxes(line, callback_store, callback_client)
+    wire = await line.finish("CARTON_LOAD_REQUEST")
+    if callback_store.kw["bind"].dialect.name == "postgresql":
+        await _conflict_during_consumption(line, callback_store, monkeypatch, _failure(wire))
+    else:
+        await line.service.scan_pending()
+    async with callback_store.begin() as session:
+        await _conflict(session, line, wire)
+    await line.service.scan_pending()
+    async with callback_store() as session:
+        task = await session.scalar(select(OpeningTask).where(OpeningTask.task_id == "first"))
+        box = await session.scalar(select(OpeningCarton).where(OpeningCarton.carton_id == "UPPER"))
+        assert (task.upper_processed_qty, box.available_pcs, box.state) == (10, 0, "CONSUMED")
+
+
+@pytest.mark.parametrize("first_state", ["STARTING", "STARTED", "COMPLETED"])
+async def test_upgrade_blocks_competing_orders_outside_scan_page(
+    opening_line, callback_store, callback_client, first_state
+):
+    import asyncio
+
+    line = opening_line
+    advance = line.service.scan_pending
+    await _start_with_tail_boxes(line, callback_store, callback_client, upper=12, start_only=True)
+    # Generate two genuine WMS start receipts as the old scheduler could do.
+    async with callback_store.begin() as db:
+        first = await db.scalar(select(OpeningTask).where(OpeningTask.task_id == "first"))
+        first.state, first.pending = "COMPLETED", False
+    await advance()
+    await line.deliver("task.started")
+    await _migrate_opening(callback_store, "downgrade", "om_task_completed_20261224")
+    async with callback_store.begin() as db:
+        await db.execute(
+            text(
+                "UPDATE opening_machine_task SET state=:state, pending=true, "
+                "completed_operation_id=:notice "
+                "WHERE task_id='first'"
+            ),
+            dict(state=first_state, notice=str(uuid7()) if first_state == "COMPLETED" else None),
+        )
+    await _migrate_opening(callback_store, "upgrade", "head")
+    await advance(limit=1)
+    if callback_store.kw["bind"].dialect.name == "postgresql":
+        await asyncio.gather(advance(), advance())
+    else:
+        await advance()
+    async with callback_store() as db:
+        tasks = {t.task_id: t for t in await db.scalars(select(OpeningTask))}
+        assert tasks["next"].wait_reason == "MULTIPLE_ACTIVE_TASKS"
+        if first_state != "COMPLETED":
+            assert tasks["first"].wait_reason == "MULTIPLE_ACTIVE_TASKS"
+        assert not await db.scalar(
+            select(OpeningAction).where(OpeningAction.kind != "TASK_COMPLETED")
+        )
+    if first_state == "COMPLETED":
+        await line.finish("TASK_COMPLETED")
+        await advance()
+        await advance()
+        load = await line.finish("CARTON_LOAD_REQUEST")
+        assert load["params"]["planned_qty"] == 10
+        assert load["params"]["task_id"] == "next"
+    assert not await line.store.claim(1, line.targets)
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "settled",
+        "early",
+        "wrong_source",
+        "conflict",
+        "later_move",
+        "tied_move",
+        "contested",
+        "fallback",
+        "unproven",
+        "projected_conflict",
+        "projected_move",
+        "projected_success",
+    ],
+)
+async def test_upgrade_settles_buffered_tail_once(
+    opening_line, callback_store, callback_client, scenario
+):
+    import asyncio
+
+    from app.businesses.opening_machine.models import OpeningCarton
+
+    line = opening_line
+    advance = line.service.scan_pending
+    await _start_with_tail_boxes(line, callback_store, callback_client, upper=22, start_only=True)
+    if scenario == "fallback":
+        async with callback_store.begin() as db:
+            (await db.scalar(select(OpeningCarton))).source_command_code = None
+    await advance()
+    load = await line.finish("CARTON_LOAD_REQUEST")
+    code = load["command_code"]
+    settled = scenario not in {"early", "wrong_source", "contested"}
+    if settled:
+        await advance()
+    await _migrate_opening(callback_store, "downgrade", "om_task_completed_20261224")
+    async with callback_store.begin() as db:
+        box = await db.scalar(select(OpeningCarton))
+        if scenario.startswith("projected_"):
+            box.location = "OP-BUFFER01"
+        elif scenario in {"fallback", "unproven"}:
+            box.source_command_code = None
+        elif settled:
+            box.source_command_code = load["params"]["source_command_code"]
+        else:
+            box.location, box.state = "OP-BUFFER01", "CACHED"
+            box.source_command_code = str(uuid7()) if scenario == "wrong_source" else code
+        if scenario in {"conflict", "projected_conflict"}:
+            await _conflict(db, line, load)
+        if scenario == "contested":
+            await db.execute(
+                text("UPDATE opening_machine_task SET state='STARTED' WHERE task_id='next'")
+            )
+        if scenario in {"later_move", "tied_move", "projected_move"}:
+            move_id = str(uuid7())
+            if scenario == "tied_move":
+                load_id = await db.scalar(
+                    select(OpeningAction.id).where(OpeningAction.command_code == code)
+                )
+                move_id = load_id[:13] + "-7000-8000-000000000000"
+            db.add(
+                OpeningAction(
+                    id=move_id,
+                    task_id="old",
+                    carton_id="UPPER",
+                    kind="MOVE_BACKWARD",
+                    sequence_no=0,
+                    state="APPLIED",
+                    action_ref=str(uuid7()),
+                    command_code=str(uuid7()),
+                    device_code="TRACE-BUFFER",
+                    request_data={},
+                    pending=False,
+                )
+            )
+    await _migrate_opening(callback_store, "upgrade", "head")
+
+    async def arrive(timestamp):
+        await _opening_event(callback_store, "BUFFER", code, "UPPER", "UPPER", timestamp=timestamp)
+
+    if scenario == "projected_conflict":
+        await _scan_concurrently(line, callback_store)
+        async with callback_store() as db:
+            task = await db.scalar(select(OpeningTask).where(OpeningTask.task_id == "first"))
+            assert task.wait_reason == "LEGACY_CACHE_UNCONFIRMED"
+    if settled:
+        await arrive(1)
+    if callback_store.kw["bind"].dialect.name == "postgresql":
+        await asyncio.gather(advance(), advance(), arrive(2))
+    else:
+        await advance()
+        await arrive(2)
+    await advance()
+    async with callback_store() as db:
+        task = await db.scalar(select(OpeningTask).where(OpeningTask.task_id == "first"))
+        box = await db.scalar(select(OpeningCarton))
+        loads = (
+            await db.scalars(
+                select(OpeningAction).where(OpeningAction.kind == "CARTON_LOAD_REQUEST")
+            )
+        ).all()
+        assert len(loads) == 1 and loads[0].command_code == code
+        if scenario in {
+            "wrong_source",
+            "conflict",
+            "later_move",
+            "tied_move",
+            "unproven",
+            "projected_conflict",
+            "projected_move",
+        }:
+            assert task.wait_reason == (
+                "ACTION_RESULT_CONFLICT" if scenario == "conflict" else "LEGACY_CACHE_UNCONFIRMED"
+            )
+            assert (task.upper_processed_qty, box.available_pcs) == (
+                (10, 12) if settled else (0, 22)
+            )
+            if scenario.startswith("projected_"):
+                assert task.pending and box.location == "OP-BUFFER01"
+                assert box.source_command_code == code
+                assert not await db.scalar(
+                    select(OpeningAction.id).where(OpeningAction.kind == "PICK_AND_PUT")
+                )
+            assert box.state == ("AT_WORK" if settled else "CACHED")
+            assert not await line.store.claim(1, line.targets)
+            return
+        assert not loads[0].pending and task.upper_processed_qty == 10
+        assert (box.location, box.state, box.available_pcs, box.source_command_code) == (
+            "OP-BUFFER01",
+            "CACHED",
+            12,
+            code,
+        )
+        if scenario == "contested":
+            assert task.wait_reason == "MULTIPLE_ACTIVE_TASKS"
+            assert not await line.store.claim(1, line.targets)
+            return
+    pick = await line.finish("PICK_AND_PUT")
+    assert pick["params"]["cover_type"] == "LOWER"
+
+
+@pytest.mark.parametrize("state", ["STARTING", "STARTED"])
+async def test_upgrade_holds_started_order_until_tail_can_be_parked(
+    opening_line, callback_store, callback_client, state
+):
+    from app.businesses.opening_machine.models import OpeningCarton
+
+    line = opening_line
+    await _start_with_tail_boxes(line, callback_store, callback_client, start_only=True)
+    await _migrate_opening(callback_store, "downgrade", "om_task_completed_20261224")
+    async with callback_store.begin() as db:
+        await db.execute(
+            text("UPDATE opening_machine_task SET state=:state WHERE task_id='first'"),
+            dict(state=state),
+        )
+        upper = await db.scalar(select(OpeningCarton).where(OpeningCarton.cover_type == "UPPER"))
+        upper.available_pcs = 22
+    await _migrate_opening(callback_store, "upgrade", "head")
+    await _scan_concurrently(line, callback_store)
+    async with callback_store.begin() as db:
+        task = await db.scalar(select(OpeningTask).where(OpeningTask.task_id == "first"))
+        assert (task.state, task.wait_reason, task.upper_processed_qty) == (
+            "STARTED",
+            "BOTH_POSITIONS_OCCUPIED",
+            0,
+        )
+        assert not await db.scalar(select(OpeningAction).where(OpeningAction.task_id == "first"))
+        assert not await line.store.claim(1, line.targets)
+        # After physical reconciliation the work carton can be emptied.
+        upper = await db.scalar(select(OpeningCarton).where(OpeningCarton.cover_type == "UPPER"))
+        upper.available_pcs = 10
+    await _scan_concurrently(line, callback_store)
+    load = await line.finish("CARTON_LOAD_REQUEST")
+    assert load["params"]["planned_qty"] == 10
+    assert not await line.store.claim(1, line.targets)
+
+
+async def test_waiting_orders_do_not_starve_later_close(opening_line, callback_store):
+    from app.models import WorkLine
+
+    line = opening_line
+    ids = sorted(str(uuid7()) for _ in range(101))
+    async with callback_store.begin() as db:
+        db.add(
+            WorkLine(
+                line_code="OTHER",
+                line_name="Other",
+                business_code="opening_machine",
+                device_bindings={},
+                position_bindings={},
+            )
+        )
+        for index, identity in enumerate(ids):
+            closing = index == 100
+            db.add(
+                OpeningTask(
+                    id=identity,
+                    task_id=str(index),
+                    workline_code=line.code if index >= 50 else "OTHER",
+                    product_code="548",
+                    task_version=1,
+                    requested_sets=2,
+                    dispatch_sequence=index + 1,
+                    state="COMPLETED" if closing else "STARTED",
+                    pending=True,
+                    execution_target_sets=2,
+                    completed_operation_id=str(uuid7()) if closing else None,
+                )
+            )
+    await _scan_concurrently(line, callback_store)
+    close = await line.finish("TASK_COMPLETED")
+    assert close["params"]["task_id"] == "100"
+    await line.service.scan_pending(limit=25)
+    async with callback_store() as db:
+        assert not (
+            await db.scalar(select(OpeningTask).where(OpeningTask.task_id == "100"))
+        ).pending
+        assert await db.scalar(select(func.count()).select_from(OpeningAction)) == 1
+
+
+@pytest.mark.parametrize("evidence", ["missing", "unrelated", "conflict"])
+async def test_upgrade_blocks_unverified_cached_carton(
+    opening_line, callback_store, callback_client, evidence
+):
+    from app.businesses.opening_machine.models import OpeningCarton
+
+    line = opening_line
+    await _start_with_tail_boxes(line, callback_store, callback_client, cache_evidence=evidence)
+    await _migrate_opening(callback_store, "downgrade", "om_task_completed_20261224")
+    await _migrate_opening(callback_store, "upgrade", "head")
+    await _scan_concurrently(line, callback_store)
+    async with callback_store() as db:
+        first = await db.scalar(select(OpeningTask).where(OpeningTask.task_id == "first"))
+        assert (first.state, first.wait_reason) == ("QUEUED", "LEGACY_CACHE_UNCONFIRMED")
+        box = await db.scalar(select(OpeningCarton).where(OpeningCarton.carton_id == "LOWER"))
+        assert (box.state, box.available_pcs) == ("CACHED", 6)
+        assert not await db.scalar(select(OpeningAction.id).where(OpeningAction.task_id == "first"))
+    assert not await line.store.claim(1, line.targets)
+
+
+async def test_conflict_after_final_load_prevents_supply_report(
+    opening_line, callback_store, callback_client
+):
+    line = opening_line
+    await _start_with_tail_boxes(line, callback_store, callback_client)
+    await line.finish("CARTON_LOAD_REQUEST")
+    await line.service.scan_pending()
+    await line.service.scan_pending()
+    move = await line.finish("MOVE_BACKWARD")
+    await _opening_event(callback_store, "WORK", move["command_code"], "LOWER", "LOWER")
+    await line.service.scan_pending()
+    load = await line.finish("CARTON_LOAD_REQUEST")
+    await line.service.scan_pending()
+    async with callback_store.begin() as db:
+        await _conflict(db, line, load)
+    await _scan_concurrently(line, callback_store)
+    async with callback_store() as db:
+        task = await db.scalar(select(OpeningTask).where(OpeningTask.task_id == "first"))
+        assert (task.upper_processed_qty, task.lower_processed_qty) == (10, 6)
+        assert task.pending and task.wait_reason == "ACTION_RESULT_CONFLICT"
+        assert not task.supply_report_operation_id and not task.supply_report_message_id
+        assert not await db.scalar(select(OpeningSupplyEntry.id))
+    assert not await line.store.claim(1, line.targets)
+
+
+async def test_two_lines_claim_one_outbound_validation(
+    opening_line, callback_store, callback_client
+):
+    from app.services.opening_mock import LINE
+
+    second = await _build_line(callback_store, code=LINE, ecs_url="http://127.0.0.1:18881")
+    picks = []
+    for line in (opening_line, second):
+        body = line.mock.submit_task(
+            operation_id=str(uuid7()), task_id=line.code, upper_qty=10, lower_qty=6
+        )
+        assert (await callback_client.post("/api/v1/wms/events", json=body)).status_code == 202
+        await line.service.scan_pending()
+        await line.deliver("task.started")
+        await line.service.scan_pending()
+        picks.append(await line.finish("PICK_AND_PUT"))
+    await _opening_event(callback_store, "ARM02", picks[0]["command_code"], "SAME")
+    await _opening_event(callback_store, "ARM02", picks[1]["command_code"], "SAME", mock=True)
+    if callback_store.kw["bind"].dialect.name == "postgresql":
+        async with callback_store.begin() as db:
+            await db.execute(
+                text("SELECT pg_advisory_xact_lock(hashtext('opening_machine:outbound:SAME'))")
+            )
+            await _scan_concurrently(opening_line, callback_store)
+            assert not await opening_line.store.claim(1, opening_line.targets)
+    await _scan_concurrently(opening_line, callback_store)
+    await _migrate_opening(callback_store, "downgrade", "om_task_completed_20261224")
+    await _migrate_opening(callback_store, "upgrade", "head")
+    await _scan_concurrently(opening_line, callback_store)
+    async with callback_store() as db:
+        tasks = (await db.scalars(select(OpeningTask))).all()
+        assert sum(t.wait_reason == "CARTON_VALIDATION_CONFLICT" for t in tasks) == 1
+        actions = (await db.scalars(select(OpeningAction))).all()
+        assert len(actions) == 2
+        (owner,) = [a for a in actions if a.request_data.get("validation")]
+        original = owner.request_data["validation"]["operation_id"]
+    winner = opening_line if owner.task_id == opening_line.code else second
+    validation = await winner.deliver("carton.validate")
+    assert validation["operation_id"] == original
+    await _scan_concurrently(winner, callback_store)
+    opened = await winner.finish("OPEN_CARTON")
+    assert opened["params"]["carton_id"] == "SAME"
+    assert not await winner.store.claim(1, winner.targets)

@@ -52,11 +52,17 @@ async def scan_completed(ctx: EcsEventContext, payload: ScanCompletedData) -> No
         if action.carton_id != payload.barcode:
             ctx.note("OPENING_CARTON_CONFLICT", carton_id=action.carton_id)
         return
-    action.carton_id = payload.barcode
     cover_type = (action.request_data or {}).get("cover_type")
-    if cover_type == "UPPER":
-        task.upper_carton_id = payload.barcode
-    elif cover_type == "LOWER":
-        task.lower_carton_id = payload.barcode
-    else:
+    if cover_type not in {"UPPER", "LOWER"}:
         ctx.note("OPENING_COVER_TYPE_MISSING", action_id=action.id)
+        return
+    if payload.location != ctx.binding.position_bindings.get("CARTON_SCAN"):
+        ctx.note("OPENING_SCAN_LOCATION_CONFLICT", action_id=action.id)
+        return
+    if len(payload.barcode) > 128:
+        ctx.note("OPENING_CARTON_ID_TOO_LONG", action_id=action.id)
+        return
+    # The current WMS contract uses the scan as the proposed carton identity.
+    # Bind the task only once WMS confirms outbound stock.
+    action.carton_id = payload.barcode
+    task.pending = True

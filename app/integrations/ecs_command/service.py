@@ -371,11 +371,18 @@ class EcsCommands:
         )
 
     async def get_command(
-        self, session: AsyncSession, *, owner: CommandOwner, command_code: str
+        self,
+        session: AsyncSession,
+        *,
+        owner: CommandOwner,
+        command_code: str,
+        for_update: bool = False,
     ) -> CommandView | None:
         from .results import get_command
 
-        return await get_command(session, owner_domain=owner.domain, command_code=command_code)
+        return await get_command(
+            session, owner_domain=owner.domain, command_code=command_code, for_update=for_update
+        )
 
     async def is_delivery_proven_unaccepted(
         self, session: AsyncSession, *, owner: CommandOwner, command_code: str

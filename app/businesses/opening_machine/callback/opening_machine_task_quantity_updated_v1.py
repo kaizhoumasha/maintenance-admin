@@ -34,6 +34,7 @@ async def accept(ctx: CallbackContext, payload: TaskQuantityUpdated):
     task.requested_sets = payload.requested_sets
     task.upper_qty = payload.upper_qty or payload.requested_sets
     task.lower_qty = payload.lower_qty or payload.requested_sets
+    task.wait_reason = None
     task.pending = True
     return {"task_id": payload.task_id}
 

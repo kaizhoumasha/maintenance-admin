@@ -40,6 +40,11 @@ class _Session:
         )
 
     async def scalars(self, query):
+        if query.column_descriptions[0]["name"] == "workline_code":
+            return SimpleNamespace(all=lambda: [])
+        if query.column_descriptions[0]["name"] == "OpeningAction":
+            action = await self.scalar(query)
+            return SimpleNamespace(all=lambda: [action] if action else [])
         if query.column_descriptions[0]["name"] == "WorkLine":
             return [self.line] if self.line is not None else []
         return SimpleNamespace(all=lambda: [self.task])
@@ -121,6 +126,7 @@ async def test_scan_pending_reads_positions_into_pick_and_put_intent(follow_up):
         started_message_id=42,
         source_event_receipt_id=101,
         upper_carton_id="U001" if follow_up else None,
+        upper_processed_qty=2 if follow_up else 0,
         lower_carton_id=None,
     )
     line = SimpleNamespace(
@@ -136,8 +142,7 @@ async def test_scan_pending_reads_positions_into_pick_and_put_intent(follow_up):
             "NG_BUFFER": "STATION_NGBUFFER1",
         },
     )
-    action = SimpleNamespace(state="SENT", command_code="upper", carton_id="U001")
-    session = _Session(task, line=line, action=action if follow_up else None)
+    session = _Session(task, line=line)
     sent = {}
 
     async def create(session, **kwargs):
@@ -165,11 +170,7 @@ async def test_scan_pending_reads_positions_into_pick_and_put_intent(follow_up):
     assert await service.scan_pending() == 1
     assert sent["device_code"] == "OP-ARM01"
     assert sent["source_event_receipt_id"] == 101
-    if follow_up:
-        assert sent["trigger_result"].command_code == "upper"
-        assert sent["trigger_result"].applied_result_id == "upper-result"
-    else:
-        assert sent["trigger_result"] is None
+    assert sent["trigger_result"] is None
     assert sent["command"].source.location_id == ("STATION_B" if follow_up else "STATION_A")
     assert sent["command"].target.location_id == "STATION_INPUT01"
     assert "carton_id" not in sent["command"].model_dump()
@@ -197,7 +198,10 @@ async def test_scan_completed_fills_carton_id_after_pick_and_put():
     ctx = SimpleNamespace(
         session=session,
         device_code="OP-ARM02",
-        binding=SimpleNamespace(device_bindings={"ARM01": "OP-ARM01"}),
+        binding=SimpleNamespace(
+            device_bindings={"ARM01": "OP-ARM01"},
+            position_bindings={"CARTON_SCAN": "STATION_SCAN1"},
+        ),
         work_line_id=1,
         note=lambda *args, **kwargs: notes.append(args),
     )
@@ -207,7 +211,7 @@ async def test_scan_completed_fills_carton_id_after_pick_and_put():
     )
 
     assert action.carton_id == "U001"
-    assert task.upper_carton_id == "U001"
+    assert task.upper_carton_id is None
     assert notes == []
 
 
@@ -353,7 +357,30 @@ async def test_scan_pending_moves_cached_carton_after_work_position_is_empty():
         location="OP-BUFFER01",
         state="CACHED",
     )
-    session = _CartonProgressSession(task, line, cached)
+    cached.source_command_code = "load-cmd-1"
+    owner = _progress_task(cached.task_id)
+    owner.upper_processed_qty = 2
+    load = SimpleNamespace(
+        id="load-1",
+        command_code=cached.source_command_code,
+        pending=False,
+        request_data=dict(
+            task_id=owner.task_id,
+            carton_id=cached.carton_id,
+            product_code=owner.product_code,
+            cover_type=cached.cover_type,
+            planned_qty=2,
+        ),
+    )
+
+    class CacheSession(_CartonProgressSession):
+        async def execute(self, query):
+            if query.column_descriptions[0]["name"] == "OpeningAction":
+                return SimpleNamespace(one_or_none=lambda: (load, owner))
+            return await super().execute(query)
+
+    session = CacheSession(task, line, None, cached)
+    result = SimpleNamespace(needs_reconciliation=False, result={"result": "SUCCESS"})
     created = {}
 
     async def create(session, **kwargs):
@@ -363,7 +390,7 @@ async def test_scan_pending_moves_cached_carton_after_work_position_is_empty():
     service = OpeningMachineService(
         SimpleNamespace(
             session_factory=lambda: session,
-            ecs=SimpleNamespace(create=create),
+            ecs=SimpleNamespace(create=create, get_command=AsyncMock(return_value=result)),
             wms=SimpleNamespace(),
         ),
         TaskStarted,
@@ -562,8 +589,10 @@ async def test_carton_load_request_falls_back_to_open_carton_for_legacy_ecs():
 
 
 @pytest.mark.asyncio
-async def test_carton_load_result_decrements_remaining_quantity_once():
+@pytest.mark.parametrize("target,settled", [(5, 5), (2, 0)])
+async def test_carton_load_result_respects_remaining_demand(target, settled):
     task = _progress_task("OPEN-LOAD-002")
+    task.upper_qty = target
     task.upper_processed_qty = 0
     carton = OpeningCarton(
         id="carton-row-load-2",
@@ -623,11 +652,10 @@ async def test_carton_load_result_decrements_remaining_quantity_once():
     )
 
     assert await service.scan_pending() == 1
-    assert carton.available_pcs == 7
+    assert carton.available_pcs == 12 - settled
     assert carton.state == "AT_WORK"
-    assert task.upper_processed_qty == 5
-    assert action.state == "APPLIED"
-    assert action.pending is False
+    assert task.upper_processed_qty == settled
+    assert action.pending is (settled == 0)
 
 
 @pytest.mark.asyncio
@@ -853,6 +881,7 @@ async def test_failed_pick_continues_when_notification_cannot_be_sent():
 async def test_scan_pending_waits_for_scan_after_successful_pick_result_without_duplicate_action():
     task = SimpleNamespace(
         task_id="OPEN-004",
+        workline_code="OPEN-LINE-01",
         state="STARTED",
         pending=True,
         upper_carton_id=None,

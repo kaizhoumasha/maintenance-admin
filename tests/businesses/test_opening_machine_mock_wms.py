@@ -61,6 +61,7 @@ def test_mock_wms_validates_carton_and_rejects_conflicting_replay():
     status, code, data = mock.receive(message)
     assert (status, code) == (200, "DECIDED")
     assert data["available_pcs"] == 22
+    assert mock.receive(message) == (status, code, data)
     changed = {**message, "data": {**message["data"], "expected_cover_type": "LOWER"}}
     assert mock.receive(changed) == (409, "CONFLICT", {"reason_code": "IDEMPOTENCY_CONFLICT"})
 
@@ -213,6 +214,10 @@ def test_mock_wms_deduplicates_supply_and_discrepancy_reports():
             "lower": {"drawn_pcs": 6, "success_pcs": 6, "ng_pcs": 0},
         },
     }
+    assert mock.receive(supply)[0] == 409
+    supply["operation_id"] = "corrected-supply"
+    supply["data"]["upper"] = {"drawn_pcs": 5, "success_pcs": 3, "ng_pcs": 2}
+    supply["data"]["lower"] = {"drawn_pcs": 5, "success_pcs": 5, "ng_pcs": 0}
     assert mock.receive(supply) == (200, "RECORDED", {})
     assert mock.receive(supply) == (200, "DUPLICATE", {})
     discrepancy = {
@@ -326,3 +331,20 @@ def test_mock_wms_rejects_unknown_carton_task_and_invalid_message_identity():
     assert mock.receive(
         {"operation_id": "bad-json", "operation": CARTON_VALIDATE, "data": {"bad": {1, 2}}}
     ) == (422, "REJECTED", {"reason_code": "INVALID_DATA"})
+
+
+def test_operator_retries_unconfirmed_submit_with_original_identity():
+    import pytest
+
+    mock = OpeningMachineWmsMock("OPEN-MOCK-01", "548")
+    quantities = dict(upper_qty=5, lower_qty=3)
+    original, change = mock.prepare("submit", "T", "first", 100, **quantities)
+    mock.finish_delivery(original, change, 503)
+    with pytest.raises(KeyError):
+        mock.task_status("T")
+    with pytest.raises(ValueError):
+        mock.prepare("submit", "T", "other", 150, upper_qty=6, lower_qty=3)
+    replay, change = mock.prepare("submit", "T", "second", 200, **quantities)
+    assert replay == original
+    mock.finish_delivery(replay, change, 200)
+    assert mock.task_status("T")["upper_qty"] == 5

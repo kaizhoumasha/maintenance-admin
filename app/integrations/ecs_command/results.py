@@ -6,7 +6,7 @@ from app.models import EcsCommand, EcsResultEvidence, ReliableMessage
 from app.reliable.lifecycle import EvidenceIntegrityError
 
 
-async def get_command(session, *, owner_domain: str, command_code: str):
+async def get_command(session, *, owner_domain: str, command_code: str, for_update: bool = False):
     from .protocol import OPERATION
     from .service import CommandView
 
@@ -15,6 +15,17 @@ async def get_command(session, *, owner_domain: str, command_code: str):
     link = evidence.c.command_code == root.c.command_code
     message = ReliableMessage.__table__
     with session.no_autoflush:
+        if for_update:
+            # Serialize consumption with receive_ecs_result. Read the joined
+            # evidence in a fresh statement after any competing writer commits.
+            await session.execute(
+                select(root.c.id)
+                .where(
+                    root.c.owner_domain == owner_domain,
+                    root.c.command_code == command_code,
+                )
+                .with_for_update()
+            )
         row = (
             (
                 await session.execute(
