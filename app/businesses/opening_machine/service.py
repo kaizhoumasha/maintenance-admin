@@ -183,8 +183,8 @@ class OpeningMachineService:
             OpeningTask.pending.is_(True) & ((OpeningTask.state != "QUEUED") | ~blocked)
         )
 
-    async def _confirmed_legacy_supply(self, session, task):
-        """Require original, uncontested loads for both sides before recovering a report."""
+    async def _confirmed_supply(self, session, task):
+        """Lock the original results through report creation, including previously settled loads."""
         if not task.execution_target_sets or await session.scalar(
             select(OpeningSupplyEntry.id).where(OpeningSupplyEntry.task_id == task.task_id)
         ):
@@ -224,7 +224,7 @@ class OpeningMachineService:
         cover = carton.cover_type
         other = "LOWER" if cover == "UPPER" else "UPPER"
         qty = action.request_data.get("planned_qty")
-        settled_in_buffer = carton.location == "OP-BUFFER01" and carton.state == "AT_WORK"
+        settled_in_buffer = carton.location == "OP-BUFFER01" and not action.pending
         if (
             action.request_data.get("task_id") != task.task_id
             or action.request_data.get("carton_id") != carton.carton_id
@@ -323,9 +323,6 @@ class OpeningMachineService:
                 OpeningCarton.state.in_(("CACHED", "AT_WORK")),
             )
         )
-        if cached and cached.state == "AT_WORK":
-            if not await self._restore_settled_cache(session, task, cached):
-                return work, cached, "LEGACY_CACHE_UNCONFIRMED"
         if any(box and box.product_code != task.product_code for box in (work, cached)):
             return work, cached, "CARTON_PRODUCT_MISMATCH"
         if any(
@@ -333,6 +330,9 @@ class OpeningMachineService:
             for box in (work, cached)
         ):
             return work, cached, "LOAD_QUANTITY_EXCEEDED"
+        # Older receivers could mark a box CACHED without checking its source.
+        if cached and not await self._restore_settled_cache(session, task, cached):
+            return work, cached, "LEGACY_CACHE_UNCONFIRMED"
         # Only a non-final tail needs somewhere to park.
         if work and cached and self._remaining_qty(task, work.cover_type) < work.available_pcs:
             other = "LOWER" if work.cover_type == "UPPER" else "UPPER"
@@ -687,8 +687,12 @@ class OpeningMachineService:
                     cover: self._remaining_qty(task, cover) for cover in ("UPPER", "LOWER")
                 }
                 if not any(remaining.values()):
-                    if not task.pending and not await self._confirmed_legacy_supply(session, task):
-                        task.wait_reason = "LEGACY_SUPPLY_UNCONFIRMED"
+                    if not await self._confirmed_supply(session, task):
+                        task.wait_reason = (
+                            "ACTION_RESULT_CONFLICT"
+                            if task.pending
+                            else "LEGACY_SUPPLY_UNCONFIRMED"
+                        )
                         continue
                     await self.submit_supply_report(
                         session,
@@ -923,10 +927,33 @@ class OpeningMachineService:
         known_carton = select(OpeningCarton.id).where(
             (OpeningCarton.carton_id == pick.carton_id) | (OpeningCarton.barcode == pick.carton_id)
         )
-        if validation is None:
-            if await session.scalar(known_carton):
-                self._hold_validation(task, pick, "CARTON_ALREADY_REGISTERED")
+        if validation is None and session.get_bind().dialect.name == "postgresql":
+            # Different lines lock different worklines. Never wait for a second
+            # barcode in the same page: a busy pick stays pending for the next scan.
+            if not await session.scalar(
+                select(
+                    func.pg_try_advisory_xact_lock(
+                        func.hashtext(f"opening_machine:outbound:{pick.carton_id}")
+                    )
+                )
+            ):
                 return
+        if await session.scalar(known_carton):
+            self._hold_validation(task, pick, "CARTON_ALREADY_REGISTERED")
+            return
+        # The frozen request is the durable claim, including pre-upgrade requests.
+        # An ambiguous pair of existing claims must not open either carton.
+        if await session.scalar(
+            select(OpeningAction.id).where(
+                OpeningAction.kind == "PICK_AND_PUT",
+                OpeningAction.carton_id == pick.carton_id,
+                OpeningAction.id != pick.id,
+                OpeningAction.request_data["validation"]["operation_id"].as_string().is_not(None),
+            )
+        ):
+            self._hold_validation(task, pick, "CARTON_VALIDATION_CONFLICT")
+            return
+        if validation is None:
             operation_id = str(uuid7())
             reference = await self.capabilities.wms.send(
                 session,
@@ -942,6 +969,7 @@ class OpeningMachineService:
                 **pick.request_data,
                 "validation": {"operation_id": operation_id, "message_id": reference.message_id},
             }
+            await session.flush()
             return
         result = await self.capabilities.wms.get_result(
             session, operation="opening_machine.carton.validate@v1", **validation
@@ -979,10 +1007,6 @@ class OpeningMachineService:
             self._hold_validation(task, pick, "LOAD_QUANTITY_EXCEEDED")
             return
         if not arm02 or planned <= 0:
-            return
-        existing = await session.scalar(known_carton)
-        if existing is not None:
-            self._hold_validation(task, pick, "CARTON_ALREADY_REGISTERED")
             return
         request = OpenCarton(
             task_id=task.task_id,

@@ -357,7 +357,30 @@ async def test_scan_pending_moves_cached_carton_after_work_position_is_empty():
         location="OP-BUFFER01",
         state="CACHED",
     )
-    session = _CartonProgressSession(task, line, cached)
+    cached.source_command_code = "load-cmd-1"
+    owner = _progress_task(cached.task_id)
+    owner.upper_processed_qty = 2
+    load = SimpleNamespace(
+        id="load-1",
+        command_code=cached.source_command_code,
+        pending=False,
+        request_data=dict(
+            task_id=owner.task_id,
+            carton_id=cached.carton_id,
+            product_code=owner.product_code,
+            cover_type=cached.cover_type,
+            planned_qty=2,
+        ),
+    )
+
+    class CacheSession(_CartonProgressSession):
+        async def execute(self, query):
+            if query.column_descriptions[0]["name"] == "OpeningAction":
+                return SimpleNamespace(one_or_none=lambda: (load, owner))
+            return await super().execute(query)
+
+    session = CacheSession(task, line, None, cached)
+    result = SimpleNamespace(needs_reconciliation=False, result={"result": "SUCCESS"})
     created = {}
 
     async def create(session, **kwargs):
@@ -367,7 +390,7 @@ async def test_scan_pending_moves_cached_carton_after_work_position_is_empty():
     service = OpeningMachineService(
         SimpleNamespace(
             session_factory=lambda: session,
-            ecs=SimpleNamespace(create=create),
+            ecs=SimpleNamespace(create=create, get_command=AsyncMock(return_value=result)),
             wms=SimpleNamespace(),
         ),
         TaskStarted,

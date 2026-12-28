@@ -1924,12 +1924,16 @@ async def test_tail_load_respects_device_limit(
         assert (await session.scalar(select(OpeningCarton))).available_pcs == 2014
 
 
-async def _opening_event(store, device, source, carton, cover=None, *, timestamp=1):
+async def _opening_event(store, device, source, carton, cover=None, *, timestamp=1, mock=False):
     from app.businesses import catalog
     from app.integrations.ecs_callback.receiver import receive_ecs_event
     from app.services.device_bindings import resolve_binding
 
-    data = dict(barcode=carton, source_command_code=source, location="CARTON_SCAN")
+    data = dict(
+        barcode=carton,
+        source_command_code=source,
+        location="OP-STATION_SCAN1" if mock else "CARTON_SCAN",
+    )
     if cover:
         data.update(carton_id=carton, cover_type=cover, location="OP-WORK01")
         if device == "BUFFER":
@@ -1939,7 +1943,7 @@ async def _opening_event(store, device, source, carton, cover=None, *, timestamp
             session,
             json.dumps(
                 dict(
-                    device_code=f"TRACE-{device}",
+                    device_code=f"MOCK-{device}" if mock else f"TRACE-{device}",
                     event_type="CARTON_ARRIVED" if cover else "SCAN_COMPLETED",
                     timestamp=timestamp,
                     data=data,
@@ -1951,8 +1955,12 @@ async def _opening_event(store, device, source, carton, cover=None, *, timestamp
         assert response.status_code == 200
 
 
-async def _start_with_tail_boxes(line, store, client, *, upper=10, start_only=False):
+async def _start_with_tail_boxes(
+    line, store, client, *, upper=10, start_only=False, cache_evidence="valid"
+):
+    from app.businesses.opening_machine.ecs_command import CartonLoadRequest
     from app.businesses.opening_machine.models import OpeningCarton
+    from app.integrations.ecs_command import CommandOwner
 
     async with store.begin() as session:
         session.add(
@@ -1963,11 +1971,46 @@ async def _start_with_tail_boxes(line, store, client, *, upper=10, start_only=Fa
                 product_code="548",
                 task_version=1,
                 requested_sets=2,
+                lower_processed_qty=2,
                 dispatch_sequence=1,
                 state="COMPLETED",
                 pending=False,
             )
         )
+        if upper <= 10 and cache_evidence != "missing":
+            request = CartonLoadRequest(
+                task_id="old",
+                carton_id="LOWER",
+                product_code="548",
+                cover_type="LOWER",
+                planned_qty=2,
+                max_get_layers=1,
+                source_command_code=str(uuid7()),
+            )
+            ref = str(uuid7())
+            command = await line.ecs.create(
+                session,
+                owner=CommandOwner("opening_machine"),
+                call_key=ref,
+                device_code="TRACE-ARM02",
+                timeout_ms=30000,
+                command=request,
+            )
+            session.add(
+                OpeningAction(
+                    id=str(uuid7()),
+                    task_id="old",
+                    carton_id="LOWER",
+                    kind="CARTON_LOAD_REQUEST",
+                    sequence_no=1,
+                    state="APPLIED",
+                    action_ref=ref,
+                    command_code=command.command_code,
+                    device_code="TRACE-ARM02",
+                    request_data=request.model_dump(),
+                    pending=False,
+                )
+            )
         for cover, qty, loc, state in [
             ("UPPER", upper, "OP-WORK01", "AT_WORK"),
             ("LOWER", 6, "OP-BUFFER01", "CACHED"),
@@ -1985,9 +2028,18 @@ async def _start_with_tail_boxes(line, store, client, *, upper=10, start_only=Fa
                     available_pcs=qty,
                     location=loc,
                     state=state,
-                    source_command_code=str(uuid7()),
+                    source_command_code=(
+                        command.command_code
+                        if cover == "LOWER" and cache_evidence in {"valid", "conflict"}
+                        else str(uuid7())
+                    ),
                 )
             )
+    if upper <= 10 and cache_evidence != "missing":
+        wire = await line.finish("CARTON_LOAD_REQUEST")
+        if cache_evidence == "conflict":
+            async with store.begin() as session:
+                await _conflict(session, line, wire)
     for seq, name in [(2, "first"), (3, "next")]:
         body = line.mock.submit_task(
             operation_id=str(uuid7()),
@@ -1997,6 +2049,8 @@ async def _start_with_tail_boxes(line, store, client, *, upper=10, start_only=Fa
             dispatch_sequence=seq,
         )
         assert (await client.post("/api/v1/wms/events", json=body)).status_code == 202
+    if cache_evidence != "valid":
+        return
     await line.service.scan_pending()
     await line.deliver("task.started")
     if not start_only:
@@ -2446,7 +2500,7 @@ async def test_upgrade_holds_started_order_until_tail_can_be_parked(
             "BOTH_POSITIONS_OCCUPIED",
             0,
         )
-        assert not await db.scalar(select(OpeningAction))
+        assert not await db.scalar(select(OpeningAction).where(OpeningAction.task_id == "first"))
         assert not await line.store.claim(1, line.targets)
         # After physical reconciliation the work carton can be emptied.
         upper = await db.scalar(select(OpeningCarton).where(OpeningCarton.cover_type == "UPPER"))
@@ -2498,3 +2552,93 @@ async def test_waiting_orders_do_not_starve_later_close(opening_line, callback_s
             await db.scalar(select(OpeningTask).where(OpeningTask.task_id == "100"))
         ).pending
         assert await db.scalar(select(func.count()).select_from(OpeningAction)) == 1
+
+
+@pytest.mark.parametrize("evidence", ["missing", "unrelated", "conflict"])
+async def test_upgrade_blocks_unverified_cached_carton(
+    opening_line, callback_store, callback_client, evidence
+):
+    from app.businesses.opening_machine.models import OpeningCarton
+
+    line = opening_line
+    await _start_with_tail_boxes(line, callback_store, callback_client, cache_evidence=evidence)
+    await _migrate_opening(callback_store, "downgrade", "om_task_completed_20261224")
+    await _migrate_opening(callback_store, "upgrade", "head")
+    await _scan_concurrently(line, callback_store)
+    async with callback_store() as db:
+        first = await db.scalar(select(OpeningTask).where(OpeningTask.task_id == "first"))
+        assert (first.state, first.wait_reason) == ("QUEUED", "LEGACY_CACHE_UNCONFIRMED")
+        box = await db.scalar(select(OpeningCarton).where(OpeningCarton.carton_id == "LOWER"))
+        assert (box.state, box.available_pcs) == ("CACHED", 6)
+        assert not await db.scalar(select(OpeningAction.id).where(OpeningAction.task_id == "first"))
+    assert not await line.store.claim(1, line.targets)
+
+
+async def test_conflict_after_final_load_prevents_supply_report(
+    opening_line, callback_store, callback_client
+):
+    line = opening_line
+    await _start_with_tail_boxes(line, callback_store, callback_client)
+    await line.finish("CARTON_LOAD_REQUEST")
+    await line.service.scan_pending()
+    await line.service.scan_pending()
+    move = await line.finish("MOVE_BACKWARD")
+    await _opening_event(callback_store, "WORK", move["command_code"], "LOWER", "LOWER")
+    await line.service.scan_pending()
+    load = await line.finish("CARTON_LOAD_REQUEST")
+    await line.service.scan_pending()
+    async with callback_store.begin() as db:
+        await _conflict(db, line, load)
+    await _scan_concurrently(line, callback_store)
+    async with callback_store() as db:
+        task = await db.scalar(select(OpeningTask).where(OpeningTask.task_id == "first"))
+        assert (task.upper_processed_qty, task.lower_processed_qty) == (10, 6)
+        assert task.pending and task.wait_reason == "ACTION_RESULT_CONFLICT"
+        assert not task.supply_report_operation_id and not task.supply_report_message_id
+        assert not await db.scalar(select(OpeningSupplyEntry.id))
+    assert not await line.store.claim(1, line.targets)
+
+
+async def test_two_lines_claim_one_outbound_validation(
+    opening_line, callback_store, callback_client
+):
+    from app.services.opening_mock import LINE
+
+    second = await _build_line(callback_store, code=LINE, ecs_url="http://127.0.0.1:18881")
+    picks = []
+    for line in (opening_line, second):
+        body = line.mock.submit_task(
+            operation_id=str(uuid7()), task_id=line.code, upper_qty=10, lower_qty=6
+        )
+        assert (await callback_client.post("/api/v1/wms/events", json=body)).status_code == 202
+        await line.service.scan_pending()
+        await line.deliver("task.started")
+        await line.service.scan_pending()
+        picks.append(await line.finish("PICK_AND_PUT"))
+    await _opening_event(callback_store, "ARM02", picks[0]["command_code"], "SAME")
+    await _opening_event(callback_store, "ARM02", picks[1]["command_code"], "SAME", mock=True)
+    if callback_store.kw["bind"].dialect.name == "postgresql":
+        async with callback_store.begin() as db:
+            await db.execute(
+                text("SELECT pg_advisory_xact_lock(hashtext('opening_machine:outbound:SAME'))")
+            )
+            await _scan_concurrently(opening_line, callback_store)
+            assert not await opening_line.store.claim(1, opening_line.targets)
+    await _scan_concurrently(opening_line, callback_store)
+    await _migrate_opening(callback_store, "downgrade", "om_task_completed_20261224")
+    await _migrate_opening(callback_store, "upgrade", "head")
+    await _scan_concurrently(opening_line, callback_store)
+    async with callback_store() as db:
+        tasks = (await db.scalars(select(OpeningTask))).all()
+        assert sum(t.wait_reason == "CARTON_VALIDATION_CONFLICT" for t in tasks) == 1
+        actions = (await db.scalars(select(OpeningAction))).all()
+        assert len(actions) == 2
+        (owner,) = [a for a in actions if a.request_data.get("validation")]
+        original = owner.request_data["validation"]["operation_id"]
+    winner = opening_line if owner.task_id == opening_line.code else second
+    validation = await winner.deliver("carton.validate")
+    assert validation["operation_id"] == original
+    await _scan_concurrently(winner, callback_store)
+    opened = await winner.finish("OPEN_CARTON")
+    assert opened["params"]["carton_id"] == "SAME"
+    assert not await winner.store.claim(1, winner.targets)

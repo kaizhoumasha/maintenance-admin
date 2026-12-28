@@ -68,10 +68,11 @@ curl --json "{\"device_code\":\"MOCK-ARM02\",\"data\":{\"source_command_code\":\
 | `CARTON_PRODUCT_MISMATCH` | 余箱产品与新工单不同，启动前核对换型及清场 |
 | `OUTBOUND_REJECTED` | WMS 明确拒绝出库，保留原扫码、校验引用和拒绝原因，等待核对 |
 | `INVALID_OUTBOUND_DECISION`、`CARTON_ALREADY_REGISTERED`、`OUTBOUND_DELIVERY_FAILED` | 分别核对校验结果、重复纸箱或已终止的投递。暂时性 503 沿原请求重试 |
-| `ACTION_RESULT_CONFLICT` | 供箱、开箱、取料或回推命令的回执待核对。保留原命令，不扣量、不推进后续动作 |
+| `CARTON_VALIDATION_CONFLICT` | 另一供箱动作已为同箱码申请出库。核对两线扫码记录和 WMS 原请求，禁止再次申请出库。若升级前已有多个在途请求，暂停自动开箱 |
+| `ACTION_RESULT_CONFLICT` | 供箱、开箱、取料或回推命令的回执待核对。保留原命令，不重复扣量。末次取料结算后、创建汇总前出现冲突时保留已结算数量，暂停发送供料汇总 |
 | `LEGACY_SUPPLY_UNCONFIRMED` | 历史工单双侧数量已满足，但原动作未结、结果冲突或供料证据不完整。保留工作线，核对原命令和汇总记录 |
 | `MULTIPLE_ACTIVE_TASKS` | 同线存在多张已启动或待收尾工单。核对原启动、在途动作和收尾记录。系统继续结算原回执，恢复唯一执行工单前不新增供箱或取料 |
-| `LEGACY_CACHE_UNCONFIRMED` | 历史余箱的原取料命令、成功回执、数量或动作顺序无法核实。核对缓存位条码、原工单和最后一次移动，禁止用新箱替代或重复扣量 |
+| `LEGACY_CACHE_UNCONFIRMED` | 即使已标记为 `CACHED`，若历史余箱的原取料命令、成功回执、数量或动作顺序无法核实，也暂停准入和回推。核对缓存位条码、原工单和最后一次移动，禁止用新箱替代或重复扣量 |
 | `AMBIGUOUS_OPENING_ACTION` | 同一工单有多个未结动作。保留原命令，核对在途纸箱和设备执行记录，禁止自动补箱 |
 | `LOAD_QUANTITY_EXCEEDED` | 单箱计划取料超过 2000 片。余箱在启动前拦截，可改量或取消。已启动工单保留原箱及关联请求，等待核对，不自动拆单 |
 | `SUPPLY_REPORT_UNCONFIRMED` | 已收完成通知，但原汇总尚未发出、明确被拒绝或缺少投递依据。保留明细及工作线，核对原请求 |
