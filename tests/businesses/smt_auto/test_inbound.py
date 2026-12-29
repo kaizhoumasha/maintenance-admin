@@ -245,7 +245,7 @@ async def inbound_host(s5_roller, request, monkeypatch):
                     actual_qty=0, pick_and_put_result="PICK_EMPTY" if empty is True else empty
                 )
             if scan:
-                data.update(barcode="原始料盘," * 60, scanned_at=88)
+                data.update(barcode="原始料盘," * 60, scanned_at=88, thickness_mm=20)
             body = dict(
                 command_code=code,
                 device_code=view.device_code,
@@ -257,7 +257,9 @@ async def inbound_host(s5_roller, request, monkeypatch):
                 body["error_detail"] = dict(code="STOPPED", msg="stopped")
             return await receive_ecs_result(session, json.dumps(body).encode(), ecs)
 
-    async def platform_scan(command_code, barcode="原始料盘," * 60, timestamp=88, revision=1):
+    async def platform_scan(
+        command_code, barcode="原始料盘," * 60, timestamp=88, revision=1, thickness_mm=20
+    ):
         async with host.factory.begin() as session:
             ctx = SimpleNamespace(
                 session=session,
@@ -268,6 +270,7 @@ async def inbound_host(s5_roller, request, monkeypatch):
             payload = SimpleNamespace(
                 previous_command_code=command_code,
                 barcode=barcode,
+                thickness_mm=thickness_mm,
                 scan_revision=revision,
             )
             return await host.inbound.accept_platform_scan(ctx, payload)
@@ -327,11 +330,19 @@ async def test_one_normal_plate_original_public_physical_report_chain(inbound_ho
         assert plate.source_params["reel_diameter"] == 381
         assert json.loads(command.request_wire)["timeout"] == 0
     assert (await host.arm_result(pick_code)).status_code == 200
-    assert await host.platform_scan(pick_code)
+    assert await host.platform_scan(pick_code, thickness_mm=18.5)
     async with host.factory.begin() as session:
         plate = await host.inbound.advance(session, work_line_id=1, plate_id=plate_id, now_ms=50)
         assert plate.scanned_at_ms == 88
         assert plate.barcode == "原始料盘," * 60
+        decision = await session.scalar(
+            select(AutoInboundDecisionRound).where(
+                AutoInboundDecisionRound.plate_id == plate_id,
+                AutoInboundDecisionRound.purpose == "MATERIAL_DECIDE",
+            )
+        )
+        assert decision is not None
+        assert decision.request_data["thickness_mm"] == 18.5
         assert not await host.inbound.closed(session, plate)
     target = dict(
         bin_code="A000000001",

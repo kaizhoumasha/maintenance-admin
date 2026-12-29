@@ -180,7 +180,7 @@ class Outbound:
             return
 
         event_id = command.get("platform_scan_event_id")
-        scan = (payload.barcode, ctx.timestamp)
+        scan = (payload.barcode, ctx.timestamp, payload.thickness_mm)
         revision = command.get("platform_scan_revision", 1)
         if payload.scan_revision < revision:
             ctx.note("PLATFORM_SCAN_STALE_REVISION")
@@ -206,13 +206,14 @@ class Outbound:
                     ctx.note("PLATFORM_SCAN_NO_READ")
                     return
                 # Older scanners may version failed attempts before reporting the first read.
-                plate.barcode, plate.scanned_at_ms = scan
+                plate.barcode, plate.scanned_at_ms = scan[:2]
                 plate.source_arrival_snapshot = {
                     **snapshot,
                     "pick_command": {
                         **command,
                         "platform_scan_event_id": ctx.receipt_id,
                         "platform_scan_revision": payload.scan_revision,
+                        "platform_scan_thickness_mm": payload.thickness_mm,
                     },
                 }
                 ctx.bind_application(
@@ -224,7 +225,9 @@ class Outbound:
                     )
                 )
                 return
-            if pending is not None and (pending["barcode"], pending["timestamp"]) != scan:
+            if pending is not None and (
+                pending["barcode"], pending["timestamp"], pending["thickness_mm"]
+            ) != scan:
                 ctx.note("PLATFORM_SCAN_CONFLICT")
                 return
             if pending is None:
@@ -233,6 +236,7 @@ class Outbound:
                     revision=payload.scan_revision,
                     barcode=payload.barcode,
                     timestamp=ctx.timestamp,
+                    thickness_mm=payload.thickness_mm,
                 )
                 plate.source_arrival_snapshot = {**snapshot, "pending_platform_scan": pending}
                 if plate.put_command_code is None and plate.final_decision_round_id is None:
@@ -270,10 +274,14 @@ class Outbound:
                 ):
                     ctx.note("PLATFORM_SCAN_CONFLICT")
             event_id = ctx.receipt_id
-            plate.barcode, plate.scanned_at_ms = scan
+            plate.barcode, plate.scanned_at_ms = scan[:2]
             plate.source_arrival_snapshot = {
                 **snapshot,
-                "pick_command": {**command, "platform_scan_event_id": event_id},
+                "pick_command": {
+                    **command,
+                    "platform_scan_event_id": event_id,
+                    "platform_scan_thickness_mm": payload.thickness_mm,
+                },
             }
         ctx.bind_application(EventApplicationRef("AUTO_OUTBOUND_PLATE", str(plate.id), event_id))
 
@@ -303,7 +311,12 @@ class Outbound:
         if plate.final_decision_round_id is not None or len(rounds) > 1:
             return
         original = rounds[0] if rounds else None
-        data = {**context, "barcode": pending["barcode"], "scanned_at": pending["timestamp"]}
+        data = {
+            **context,
+            "barcode": pending["barcode"],
+            "scanned_at": pending["timestamp"],
+            "thickness_mm": pending["thickness_mm"],
+        }
         identity = str(uuid7())
         if plate.bin_work_id is not None:
             operation, request = "outbound.bin.material.decide@v1", BinDecide(**data)
@@ -838,7 +851,14 @@ class Outbound:
             plate.pick_consumed_at_ms = now_ms
             plate.barcode, plate.scanned_at_ms = scan.barcode, scan.scanned_at
         context = {k: v for k, v in plate.source_locator.items() if k != "type"}
-        context.update(task_id=plate.task_id, barcode=scan.barcode, scanned_at=scan.scanned_at)
+        context.update(
+            task_id=plate.task_id,
+            barcode=scan.barcode,
+            scanned_at=scan.scanned_at,
+            thickness_mm=plate.source_arrival_snapshot.get("pick_command", {}).get(
+                "platform_scan_thickness_mm", plate.source_params.get("reel_thickness")
+            ),
+        )
         operation = (
             "outbound.bin.material.decide@v1"
             if plate.bin_work_id
@@ -1364,7 +1384,14 @@ class Outbound:
         if scan is None:
             return None
         expected = {k: v for k, v in plate.source_locator.items() if k != "type"}
-        expected.update(task_id=plate.task_id, barcode=scan.barcode, scanned_at=scan.scanned_at)
+        expected.update(
+            task_id=plate.task_id,
+            barcode=scan.barcode,
+            scanned_at=scan.scanned_at,
+            thickness_mm=plate.source_arrival_snapshot.get("pick_command", {}).get(
+                "platform_scan_thickness_mm", plate.source_params.get("reel_thickness")
+            ),
+        )
         if round_.request_data != expected:
             return None
         chain = await self._material_rounds(session, plate)

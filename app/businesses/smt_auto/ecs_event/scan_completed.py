@@ -2,7 +2,7 @@
 
 from typing import Annotated, Literal
 
-from pydantic import Field
+from pydantic import Field, FiniteFloat
 
 from app.businesses._components.sorting_task.contracts import Identifier
 from app.integrations.ecs_callback import CallbackPayload, EcsEventContext, ecs_event
@@ -14,6 +14,7 @@ class PlatformScan(CallbackPayload):
     location: Literal["SCAN_PLATFORM"]
     barcode: Annotated[Barcode, Field(pattern=r"^[^\x00]+$")]
     previous_command_code: Identifier
+    thickness_mm: int | FiniteFloat = Field(description="料盘厚度，单位为毫米")
     scan_revision: Annotated[int, Field(strict=True, ge=1, le=2**31 - 1)] = 1
 
 
