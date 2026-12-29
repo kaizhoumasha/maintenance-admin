@@ -587,8 +587,14 @@ class AutoRackPorts:
                 pick = await self.outbound._result(session, row, "pick")
                 request = {key: value for key, value in row.source_locator.items() if key != "type"}
                 request.update(
-                    task_id=row.task_id, barcode=row.barcode, scanned_at=row.scanned_at_ms
+                    task_id=row.task_id,
+                    barcode=row.barcode,
+                    scanned_at=row.scanned_at_ms,
                 )
+                if "thickness_mm" in round_.request_data:
+                    request["thickness_mm"] = row.source_arrival_snapshot.get(
+                        "pick_command", {}
+                    ).get("platform_scan_thickness_mm", row.source_params.get("reel_thickness"))
                 if (
                     response is None
                     or response.response_data != data
@@ -736,8 +742,14 @@ class AutoRackPorts:
                     }
                 request = {key: value for key, value in locator.items() if key != "type"}
                 request.update(
-                    task_id=row.task_id, barcode=row.barcode, scanned_at=row.scanned_at_ms
+                    task_id=row.task_id,
+                    barcode=row.barcode,
+                    scanned_at=row.scanned_at_ms,
                 )
+                if "thickness_mm" in round_.request_data:
+                    request["thickness_mm"] = row.source_arrival_snapshot.get(
+                        "pick_command", {}
+                    ).get("platform_scan_thickness_mm", row.source_params.get("reel_thickness"))
                 if row.source_locator != locator or round_.request_data != request:
                     return None
 

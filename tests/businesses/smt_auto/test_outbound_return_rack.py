@@ -137,7 +137,7 @@ async def test_return_rack_pick_uses_independent_platform_scan(outbound_host, ev
         pick_code = plate.pick_command_code
 
     if event_first:
-        assert (await host.platform_scan(pick_code)).status_code == 200
+        assert (await host.platform_scan(pick_code, thickness_mm=16.5)).status_code == 200
     else:
         assert (await host.arm_result(pick_code, barcode=None, scanned_at=None)).status_code == 200
     async with host.factory.begin() as session:
@@ -154,10 +154,10 @@ async def test_return_rack_pick_uses_independent_platform_scan(outbound_host, ev
     if event_first:
         assert (await host.arm_result(pick_code)).status_code == 200
     else:
-        event = await host.platform_scan(pick_code)
+        event = await host.platform_scan(pick_code, thickness_mm=16.5)
         assert event.status_code == 200
         assert not event.diagnostic
-    assert (await host.platform_scan(pick_code)).outcome == "duplicate"
+    assert (await host.platform_scan(pick_code, thickness_mm=16.5)).outcome == "duplicate"
     async with host.factory.begin() as session:
         for now_ms in (110, 120):
             plate = await host.outbound.advance(
@@ -176,6 +176,7 @@ async def test_return_rack_pick_uses_independent_platform_scan(outbound_host, ev
         assert decision.request_data["slot_id"] == "S1"
         assert decision.request_data["barcode"] == "原始料盘," * 60
         assert decision.request_data["scanned_at"] == 88
+        assert decision.request_data["thickness_mm"] == 16.5
         assert await session.scalar(select(func.count()).select_from(EcsCommand)) == 1
 
 

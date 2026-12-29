@@ -1511,7 +1511,8 @@ WMS 返回 `READY` 后，来源机械臂按授权取出栈顶料盘并扫码。�
     "bin_code": "BIN-001",
     "cell_id": "BIN-0013",
     "barcode": "P032-0561-000HF,Q3000,M0805S106K160CT,D260505,L100R028291,S72052872716100149602",
-    "scanned_at": 1786064899900
+    "scanned_at": 1786064899900,
+    "thickness_mm": 20
   }
 }
 ```
@@ -1523,6 +1524,7 @@ WMS 返回 `READY` 后，来源机械臂按授权取出栈顶料盘并扫码。�
 | `data.cell_id` | string | 是 | 本次取盘所属的 WMS 料格业务编码 |
 | `data.barcode` | string | 是 | 完整扫码原文，非空，最多 `1000` 个 Unicode code point；不拆分、截断或转换 |
 | `data.scanned_at` | integer | 是 | 本盘完整条码形成时间，UTC Unix 毫秒，范围同 `timestamp` |
+| `data.thickness_mm` | integer/number | 是 | ECS 实测料盘厚度，单位毫米，转发给 WMS |
 
 `task_id`、`bin_code`、`cell_id` 必须匹配正则 `[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}`。
 operation 已明确料箱取料业务，请求不再套 `source_locator` 或发送来源类型字段。请求不发送原来源 `rack_id`、`rack_face`、`plan_revision` 或设备定位字段 `cell_index`。
@@ -1686,7 +1688,8 @@ WES 根据 `REJECT/BARCODE_INVALID` 保留原盘并等待同一原取盘命令�
     "rack_face": "A",
     "slot_id": "A-03",
     "barcode": "P032-0561-000HF,Q3000,M0805S106K160CT,D260505,L100R028291,S72052872716100149602",
-    "scanned_at": 1786064899900
+    "scanned_at": 1786064899900,
+    "thickness_mm": 20
   }
 }
 ```
@@ -1699,6 +1702,7 @@ WES 根据 `REJECT/BARCODE_INVALID` 保留原盘并等待同一原取盘命令�
 | `data.slot_id` | string | 是 | 本盘实际来源储位编码 |
 | `data.barcode` | string | 是 | 完整扫码原文，非空，最多 `1000` 个 Unicode code point |
 | `data.scanned_at` | integer | 是 | 本盘完整扫码时间，UTC Unix 毫秒，范围同 `timestamp` |
+| `data.thickness_mm` | integer/number | 是 | ECS 实测料盘厚度，单位毫米，转发给 WMS |
 
 任务、货架和储位编码匹配正则 `[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}`。operation 已明确货架储位业务，不再发送 `source_locator.type`，请求字段不含 `bin_code` 或 `cell_id`。
 前置计划的同任务同架面只安排一次，`plan_revision` 用于接收计划增量，不作为本盘请求的必填引用。WMS 必须用本请求的任务、实际来源和当前有效单盘授权唯一核对本次作业；无法唯一关联时返回 `409 / CONFLICT`、`reason_code=REFERENCE_CONFLICT`，不按最近历史或条码单独猜测。
@@ -3524,7 +3528,8 @@ ECS 向 `POST /api/v1/callback/event` 上报 `SCAN_COMPLETED`。事件顶层 `ti
   "data": {
     "location": "SCAN_PLATFORM",
     "barcode": "REEL-EXAMPLE-001",
-    "previous_command_code": "019f3408-1a12-71ab-8cde-123456789001"
+    "previous_command_code": "019f3408-1a12-71ab-8cde-123456789001",
+    "thickness_mm": 20
   }
 }
 ```

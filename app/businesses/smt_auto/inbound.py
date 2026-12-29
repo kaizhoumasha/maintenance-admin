@@ -147,6 +147,7 @@ class Inbound:
                             **latest.request_data,
                             "barcode": payload.barcode,
                             "scanned_at": ctx.timestamp,
+                            "thickness_mm": payload.thickness_mm,
                         }
                         operation_id = str(uuid7())
                         ref = await self.requests.send(
@@ -177,14 +178,22 @@ class Inbound:
                     "pending_barcode_rescan": not rescan_created,
                 }
             else:
-                if (payload.barcode, ctx.timestamp) != (plate.barcode, plate.scanned_at_ms):
+                if (payload.barcode, ctx.timestamp, payload.thickness_mm) != (
+                    plate.barcode,
+                    plate.scanned_at_ms,
+                    command.get("platform_scan_thickness_mm"),
+                ):
                     ctx.note("PLATFORM_SCAN_CONFLICT")
                 return True
         plate.barcode = payload.barcode
         plate.scanned_at_ms = ctx.timestamp
         plate.source_arrival_snapshot = {
             **(plate.source_arrival_snapshot or {}),
-            "pick_command": {**command, "platform_scan_revision": payload.scan_revision},
+            "pick_command": {
+                **command,
+                "platform_scan_revision": payload.scan_revision,
+                "platform_scan_thickness_mm": payload.thickness_mm,
+            },
         }
         return True
 
@@ -514,6 +523,9 @@ class Inbound:
             source={k: plate.source_locator[k] for k in ("rack_id", "bin_code", "cell_id")},
             barcode=pick.data["barcode"],
             scanned_at=pick.data["scanned_at"],
+            thickness_mm=plate.source_arrival_snapshot.get("pick_command", {}).get(
+                "platform_scan_thickness_mm", plate.source_params.get("reel_thickness")
+            ),
         )
         stage = f"plate:{plate.id}:material"
         round_ = await session.scalar(

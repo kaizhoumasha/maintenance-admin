@@ -340,7 +340,13 @@ async def outbound_host(s5_roller, request, monkeypatch):
         )
 
     async def platform_scan(
-        code, *, barcode="原始料盘," * 60, timestamp=88, device="SCANNER_001", scan_revision=None
+        code,
+        *,
+        barcode="原始料盘," * 60,
+        timestamp=88,
+        device="SCANNER_001",
+        scan_revision=None,
+        thickness_mm=20,
     ):
         from app.businesses.runtime import BusinessRuntime
 
@@ -352,6 +358,7 @@ async def outbound_host(s5_roller, request, monkeypatch):
                 "location": "SCAN_PLATFORM",
                 "barcode": barcode,
                 "previous_command_code": code,
+                "thickness_mm": thickness_mm,
             },
         }
         if scan_revision is not None:

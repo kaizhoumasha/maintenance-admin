@@ -58,7 +58,7 @@ async def test_original_bin_pick_put_report_survives_wait_and_disable(
         assert raw["params"]["source"]["reel_diameter"] == 7
         assert plate.source_params["reel_diameter"] == 179
     if wait:
-        assert (await host.platform_scan(pick_code)).status_code == 200
+        assert (await host.platform_scan(pick_code, thickness_mm=17.5)).status_code == 200
     else:
         assert (await host.arm_result(pick_code)).status_code == 200
         wrong_pick = await host.platform_scan("wrong-pick-command")
@@ -73,8 +73,8 @@ async def test_original_bin_pick_put_report_survives_wait_and_disable(
     if wait:
         assert (await host.arm_result(pick_code)).status_code == 200
     else:
-        assert (await host.platform_scan(pick_code)).status_code == 200
-    assert (await host.platform_scan(pick_code)).outcome == "duplicate"
+        assert (await host.platform_scan(pick_code, thickness_mm=17.5)).status_code == 200
+    assert (await host.platform_scan(pick_code, thickness_mm=17.5)).outcome == "duplicate"
     conflict = await host.platform_scan(pick_code, barcode="different")
     assert conflict.diagnostic[0]["reason_code"] == "PLATFORM_SCAN_CONFLICT"
     async with host.factory.begin() as session:
@@ -89,6 +89,7 @@ async def test_original_bin_pick_put_report_survives_wait_and_disable(
         assert len(rounds) == 1
         assert rounds[0].request_data["barcode"] == "原始料盘," * 60
         assert rounds[0].request_data["scanned_at"] == 88
+        assert rounds[0].request_data["thickness_mm"] == 17.5
     if wait:
         await host.settle(
             "outbound.bin.material.decide@v1", dict(result="WAIT", retry_after_ms=100)

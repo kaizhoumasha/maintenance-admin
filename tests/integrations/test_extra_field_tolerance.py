@@ -25,12 +25,14 @@ def test_ecs_event_accepts_peer_added_envelope_and_payload_fields():
                 "location": "SCAN_PLATFORM",
                 "barcode": "REEL-1",
                 "previous_command_code": "CMD-1",
+                "thickness_mm": 20,
                 "peer_payload_field": {"trace": "ignored"},
             },
         }
     )
     payload = PlatformScan.model_validate(envelope.data)
     assert payload.barcode == "REEL-1"
+    assert payload.thickness_mm == 20
     assert "peer_envelope_field" not in envelope.model_dump()
     assert "peer_payload_field" not in payload.model_dump()
 
