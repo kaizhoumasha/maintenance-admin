@@ -225,9 +225,10 @@ class Outbound:
                     )
                 )
                 return
-            if pending is not None and (
-                pending["barcode"], pending["timestamp"], pending["thickness_mm"]
-            ) != scan:
+            if (
+                pending is not None
+                and (pending["barcode"], pending["timestamp"], pending["thickness_mm"]) != scan
+            ):
                 ctx.note("PLATFORM_SCAN_CONFLICT")
                 return
             if pending is None:

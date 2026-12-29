@@ -178,13 +178,10 @@ class Inbound:
                     "pending_barcode_rescan": not rescan_created,
                 }
             else:
-                if (
-                    (payload.barcode, ctx.timestamp, payload.thickness_mm)
-                    != (
-                        plate.barcode,
-                        plate.scanned_at_ms,
-                        command.get("platform_scan_thickness_mm"),
-                    )
+                if (payload.barcode, ctx.timestamp, payload.thickness_mm) != (
+                    plate.barcode,
+                    plate.scanned_at_ms,
+                    command.get("platform_scan_thickness_mm"),
                 ):
                     ctx.note("PLATFORM_SCAN_CONFLICT")
                 return True
