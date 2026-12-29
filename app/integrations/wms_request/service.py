@@ -185,6 +185,54 @@ class WmsRequests:
             .execution_options(populate_existing=True)
         )
 
+    async def stop_rejected_fact(self, session, *, message_id, operation, operation_id, data):
+        """Stop retries only for a matching, observed business rejection under the sender lock."""
+        old = await self._lock_original(
+            session, message_id=message_id, operation=operation, operation_id=operation_id
+        )
+        if (
+            old is None
+            or old.protocol != PROTOCOL_OF[Endpoint.FACTS]
+            or old.last_http_status != 422
+            or old.last_failure_kind is not None
+            or old.lease_id is not None
+            or old.superseded_by_message_id is not None
+            or old.status
+            not in (MessageStatus.PENDING, MessageStatus.FAILED, MessageStatus.ABANDONED)
+            or old.pause_reason
+            != ("MANUAL_NG_OVERRIDE" if old.status == MessageStatus.ABANDONED else None)
+        ):
+            return None
+        frozen = json_object(old.frozen_request_wire or b"") or {}
+        reply = json_object(old.terminal_response_wire or old.last_response_wire or b"") or {}
+        detail = reply.get("data")
+        if (
+            frozen.get("operation") != operation
+            or frozen.get("operation_id") != operation_id
+            or frozen.get("data") != data
+            or reply.get("operation_id") != operation_id
+            or reply.get("code") != "REJECTED"
+            or type(reply.get("timestamp")) is not int
+            or not 0 <= reply["timestamp"] <= 2**63 - 1
+            or not isinstance(detail, dict)
+            or not isinstance(detail.get("reason_code"), str)
+            or not detail["reason_code"]
+        ):
+            return None
+        if old.status == MessageStatus.PENDING:
+            old.status = MessageStatus.ABANDONED
+            old.pause_reason = "MANUAL_NG_OVERRIDE"
+            old.next_attempt_at = None
+            old.updated_at = self.clock()
+        return dict(
+            operation_id=operation_id,
+            message_id=message_id,
+            http_status=422,
+            response_code="REJECTED",
+            reason_code=detail["reason_code"],
+            timestamp=reply["timestamp"],
+        )
+
     async def fence_replacement(self, session, *, message_id, operation, operation_id):
         """Prevent a fresh attempt once the original is known to be unaccepted."""
         old = await self._lock_original(

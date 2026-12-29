@@ -1,18 +1,28 @@
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from typing import Annotated
 from uuid import UUID
 
 from fastapi import BackgroundTasks, Depends, Path, Query, Request, Response
 from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
 
+from app.businesses._components.bin_roller.service import RackLockSetChanged
 from app.businesses._components.sorting_task.ports import ForceCloseRequest
 from app.core import SessionDep, error_responses, require_permission
+from app.core.clock import unix_ms
 from app.core.errors import AppError, ErrorCode
 from app.core.request_context import get_trace_id
 from app.core.routing import new_router
 from app.database import SCHEMA
 from app.models import AuditLog, User
-from app.schemas.sorting_task import SortingTaskForceCloseIn, SortingTaskForceCloseOut
+from app.reliable.lifecycle import database_failure_code
+from app.schemas.sorting_task import (
+    SortingTaskForceCloseIn,
+    SortingTaskForceCloseOut,
+    SortingTaskForceNgAndResumeIn,
+    SortingTaskForceNgAndResumeOut,
+)
 from app.schemas.sorting_task_monitoring import SortingTaskMonitoringResponse
 from app.schemas.sorting_task_runtime import (
     SortingTaskInteractionDetail,
@@ -94,6 +104,58 @@ async def force_close_task(
             )
         return SortingTaskForceCloseOut(**result)
     raise AppError(ErrorCode.NOT_FOUND, "SORTING 任务不存在")
+
+
+@router.post(
+    "/{task_id}/bins/{bin_work_id}/force-ng-and-resume",
+    response_model=SortingTaskForceNgAndResumeOut,
+    responses=error_responses(404, 409),
+)
+async def force_ng_and_resume(
+    task_id: str,
+    bin_work_id: int,
+    body: SortingTaskForceNgAndResumeIn,
+    request: Request,
+    user: Annotated[User, Depends(require_permission("sorting:bin:force_ng_and_resume"))],
+) -> SortingTaskForceNgAndResumeOut:
+    runtime = getattr(request.app.state, "business_runtime", None)
+    service = runtime.services.get("smt_auto") if runtime else None
+    if service is None:
+        raise AppError(ErrorCode.NOT_FOUND, "SMT-AUTO 业务运行时不可用")
+    for attempt in range(3):
+        try:
+            async with service.capabilities.session_factory() as session, session.begin():
+                if session.get_bind().dialect.name == "postgresql":
+                    await session.connection(execution_options={"isolation_level": "SERIALIZABLE"})
+                try:
+                    result = await service.force_ng_and_resume(
+                        session,
+                        task_id=task_id,
+                        bin_work_id=bin_work_id,
+                        operator=user.id,
+                        reason=body.reason,
+                        now_ms=unix_ms(datetime.now(UTC)),
+                    )
+                except ValueError as exc:
+                    raise AppError(ErrorCode.CONFLICT, str(exc)) from exc
+                session.add(
+                    AuditLog(
+                        user_id=user.id,
+                        action="sorting:bin:force_ng_and_resume",
+                        trace_id=get_trace_id(),
+                        resource="smt_auto_bin_work",
+                        resource_id=bin_work_id,
+                        detail={**result, "reason": body.reason, "bin_route": "NG"},
+                    )
+                )
+                response = SortingTaskForceNgAndResumeOut(**result)
+            request.state.audit_recorded = True
+            return response
+        except (RackLockSetChanged, DBAPIError) as exc:
+            if isinstance(exc, DBAPIError) and database_failure_code(exc) != "40001":
+                raise
+            if attempt == 2:
+                raise AppError(ErrorCode.CONFLICT, "工作线状态变化，请刷新重试") from exc
 
 
 @asynccontextmanager
