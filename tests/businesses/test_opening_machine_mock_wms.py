@@ -1,3 +1,5 @@
+import pytest
+
 from app.businesses.opening_machine.mock_wms import (
     CARTON_OPENED,
     CARTON_SUPPLY_REPORT,
@@ -30,7 +32,8 @@ def test_mock_wms_issues_and_confirms_start_once():
     assert mock.receive(message) == (200, "DUPLICATE", {})
 
 
-def test_mock_wms_validates_carton_and_rejects_conflicting_replay():
+@pytest.fixture
+def started_mock():
     mock = OpeningMachineWmsMock("OPEN-LINE-01", "548")
     mock.issue_task(operation_id="issued", task_id="OPEN-VALIDATE", requested_sets=5)
     assert (
@@ -49,6 +52,54 @@ def test_mock_wms_validates_carton_and_rejects_conflicting_replay():
         )[0]
         == 200
     )
+    return mock
+
+
+@pytest.mark.parametrize(
+    ("barcode", "cover", "qty"),
+    [
+        (
+            "P151-1531-000.AHF,Q16,M151-1531-000.ACC-04031-01-GP3,D,L2642,SCMC00120261013000019",
+            "UPPER",
+            16,
+        ),
+        (
+            "P151-1238-000.FHF,Q22,M151-1238-000.FCC-04032-01-GP3,D,L2609,SCMC00120260225000312",
+            "LOWER",
+            22,
+        ),
+        ("P151-1531-000.AHF,Q7,M1,D,L2,S3", "UPPER", 7),
+        ("P151-1238-000.FHF,Q22,M1", "UPPER", None),
+        ("P151-1531-000.AHF,Q16,M1", "LOWER", None),
+        ("P151-0000-000.AHF,Q16,M1", "UPPER", None),
+        ("P151-1531-000.AHF,M1", "UPPER", None),
+        ("P151-1531-000.AHF,Q0,M1", "UPPER", None),
+        ("P151-1531-000.AHF,Q16x,M1", "UPPER", None),
+        ("P151-1531-000.AHF,Q16,Q22", "UPPER", None),
+    ],
+)
+def test_mock_carton_uses_label_part_and_quantity(started_mock, barcode, cover, qty):
+    message = dict(
+        operation_id="label",
+        operation=CARTON_VALIDATE,
+        data=dict(
+            task_id="OPEN-VALIDATE", carton_id=barcode, barcode=barcode, expected_cover_type=cover
+        ),
+    )
+    status, code, data = started_mock.receive(message)
+    assert (status, code) == (200, "DECIDED")
+    assert started_mock.receive(message) == (status, code, data)
+    if qty is None:
+        assert data["decision"] == "REJECT"
+    else:
+        assert data["decision"] == "ALLOW"
+        assert data["cover_type"] == cover
+        assert data["available_pcs"] == qty
+        assert data["carton_id"] == barcode
+
+
+def test_mock_wms_validates_carton_and_rejects_conflicting_replay(started_mock):
+    mock = started_mock
     message = {
         "operation_id": "validate",
         "operation": CARTON_VALIDATE,

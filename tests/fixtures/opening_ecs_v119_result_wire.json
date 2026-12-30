@@ -1,0 +1,11 @@
+{
+  "command_code": "__COMMAND_CODE__",
+  "device_code": "__DEVICE_CODE__",
+  "result": "SUCCESS",
+  "finish_time": 1793836804000,
+  "data": {
+    "actual_qty": 1,
+    "pick_and_put_result": "PUT_FINISHED"
+  },
+  "error_detail": null
+}
