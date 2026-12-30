@@ -1106,6 +1106,19 @@ class SmtManualTaskFlow:
                     session, job_id=job.id, action_id=action.id
                 )
                 outcome = result.outcome if result else None
+                associated = [m for m in members if m["rack_work_id"] == job.id]
+                if (
+                    action.kind == "ENTER"
+                    and job.state == "NOT_ARRIVED"
+                    and (job.closure_basis or {}).get("responsibility_release", {}).get("kind")
+                    == "SUBMIT_REJECTION"
+                    and associated
+                    and all(
+                        m["status"] == "CANCELLED" and m["cancelled_operation_id"]
+                        for m in associated
+                    )
+                ):
+                    continue
                 if transfer and not target_required:
                     if action.kind == "ENTER" and outcome and outcome["status"] == "CANCELLED":
                         return False

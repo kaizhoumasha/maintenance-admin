@@ -1,5 +1,9 @@
+import json
+
 import pytest
 from sqlalchemy import update
+
+from app.models import ReliableMessage
 
 
 async def cancel_direct(flow, *, faces=("A",), revision=1):
@@ -207,6 +211,95 @@ async def test_started_member_prevents_departure_until_original_completion(manua
         next(m for m in await flow.rows("member") if m["rack_face"] == "A")["status"] == "COMPLETED"
     )
     assert await flow.rack_advance() == "WAITING_FOR_DEPARTURE"
+
+
+async def test_cancelled_direct_member_closes_confirmed_uncertain_entry_rejection(manual_racks):
+    flow = manual_racks
+    await flow.ready()
+    await flow.plan()
+    await flow.reconcile()
+    await cancel_direct(flow)
+    action = (await flow.rows("rack_action"))[0]
+    await flow.rack_response(
+        "rack_action",
+        {"reason_code": "REFERENCE_CONFLICT", "transport_task_id": action["transport_task_id"]},
+        code="REJECTED",
+        http=422,
+    )
+    async with flow.factory.begin() as session:
+        await session.execute(
+            update(ReliableMessage)
+            .where(ReliableMessage.id == action["submit_message_id"])
+            .values(
+                status="EXPIRED",
+                last_http_status=422,
+                last_verdict="UNKNOWN",
+                delivery_uncertain=True,
+                last_response_wire=json.dumps(
+                    dict(
+                        operation_id=action["submit_operation_id"],
+                        code="REJECTED",
+                        data=dict(
+                            reason_code="REFERENCE_CONFLICT",
+                            transport_task_id=action["transport_task_id"],
+                        ),
+                    )
+                ).encode(),
+            )
+        )
+
+    assert await flow.rack_advance() == "NOT_ARRIVED"
+    async with flow.factory() as session:
+        rack_id = (await flow.rows("rack"))[0]["id"]
+        rack = await flow.racks.dispatch.progress(session, job_id=rack_id)
+    assert rack.pending is False
+    assert rack.state == "NOT_ARRIVED"
+    assert rack.closure_basis["responsibility_release"]["kind"] == "SUBMIT_REJECTION"
+    assert (await flow.rows("member"))[0]["status"] == "CANCELLED"
+
+
+async def test_closed_last_cancelled_rack_rechecks_owner_task_completion(
+    manual_host, manual_completion_tools
+):
+    flow = manual_host
+    await flow.ready()
+    await flow.plan()
+    await flow.reconcile()
+    await cancel_direct(flow)
+    action = (await flow.rows("rack_action"))[0]
+    await flow.rack_response(
+        "rack_action",
+        {"reason_code": "REFERENCE_CONFLICT", "transport_task_id": action["transport_task_id"]},
+        code="REJECTED",
+        http=422,
+    )
+    async with flow.factory.begin() as session:
+        await session.execute(
+            update(ReliableMessage)
+            .where(ReliableMessage.id == action["submit_message_id"])
+            .values(
+                status="EXPIRED",
+                last_http_status=422,
+                last_verdict="UNKNOWN",
+                delivery_uncertain=True,
+                last_response_wire=json.dumps(
+                    dict(
+                        operation_id=action["submit_operation_id"],
+                        code="REJECTED",
+                        data=dict(
+                            reason_code="REFERENCE_CONFLICT",
+                            transport_task_id=action["transport_task_id"],
+                        ),
+                    )
+                ).encode(),
+            )
+        )
+
+    state = await flow.host.advance("MANUAL_RACK", (await flow.rows("rack"))[0]["id"])
+
+    assert state == "EXECUTING"
+    assert len(await flow.confirmations()) == 1
+    assert (await flow.rows("task"))[0]["status"] == "EXECUTING"
 
 
 @pytest.mark.parametrize("cancel_before_arrival", [True, False])

@@ -1142,12 +1142,40 @@ class ManualRackFlow:
             if demand.coverage and not started and not allocated:
                 demand = PointDemand(demand.point, "NONE", demand.coverage)
                 handoff = DirectHandoff(handoff.point, "CLEAR", handoff.coverage)
+        allow_confirmed_cancelled_rejection = False
+        entry = next((a for a in job.actions if a.kind == "ENTER"), None)
+        if entry is not None and demand.state in ("NONE", "CONTINUE") and handoff.state == "CLEAR":
+            members = self.tables["member"]
+            cancelled_member = await session.scalar(
+                select(members)
+                .where(
+                    members.c.task_id == task["task_id"],
+                    members.c.rack_work_id == job.id,
+                    members.c.kind == "DIRECT",
+                    members.c.preparation_action_id == entry.id,
+                    members.c.status == "CANCELLED",
+                    members.c.cancelled_operation_id.is_not(None),
+                )
+                .limit(1)
+            )
+            active_member = await session.scalar(
+                select(members.c.id)
+                .where(
+                    members.c.rack_work_id == job.id,
+                    members.c.status.in_(("PENDING", "STARTED")),
+                )
+                .limit(1)
+            )
+            allow_confirmed_cancelled_rejection = (
+                cancelled_member is not None and active_member is None
+            )
         job = await self.dispatch.advance(
             session,
             job_id=job.id,
             demand=demand,
             handoff=handoff,
             now_ms=int(time() * 1000) if now_ms is None else now_ms,
+            allow_confirmed_cancelled_rejection=allow_confirmed_cancelled_rejection,
         )
         entry = next((a for a in job.actions if a.kind == "ENTER"), None)
         if first_arrival and job.origin.source_kind == "MANUAL_RETURN" and _arrived(job, entry):

@@ -26,7 +26,7 @@ from app.integrations.wms_transport import (
     Zone,
 )
 from app.integrations.wms_transport.types import validate_face, validate_text
-from app.models import WorkLine, WorkLinePosition
+from app.models import ReliableMessage, WorkLine, WorkLinePosition
 from app.reliable import ScopeRef
 
 from .contracts import (
@@ -1464,7 +1464,16 @@ class RackDispatch:
             }
         )
 
-    async def _submission_rejection(self, session, job, actions, demand, handoff):
+    async def _submission_rejection(
+        self,
+        session,
+        job,
+        actions,
+        demand,
+        handoff,
+        *,
+        allow_confirmed_cancelled_rejection=False,
+    ):
         if (
             len(actions) != 1
             or actions[0].kind != "ENTER"
@@ -1481,15 +1490,27 @@ class RackDispatch:
             return False
         action = actions[0]
         result = await self._result(session, job, action)
+        retained_rejection = None
+        if allow_confirmed_cancelled_rejection and result:
+            retained_rejection = await self._retained_uncertain_rejection(session, action, result)
+        confirmed_rejection = (
+            result and result.closure == "CLOSED" and result.closure_reason == "SUBMIT_REJECTION"
+        )
+        cancelled_rejection = retained_rejection is not None or (
+            allow_confirmed_cancelled_rejection
+            and result
+            and result.submission_response_state == "VALID"
+            and result.submission_http_status in (409, 422)
+            and result.submission_delivery_uncertain is True
+        )
         if not (
             result
             and self._matches_entry(job, action, result)
-            and result.closure == "CLOSED"
-            and result.closure_reason == "SUBMIT_REJECTION"
+            and (confirmed_rejection or cancelled_rejection)
             and result.submission_state == "AVAILABLE"
-            and result.submission_response_state == "VALID"
-            and result.submission_http_status in (409, 422)
-            and not result.submission_delivery_uncertain
+            and (result.submission_response_state == "VALID" or retained_rejection is not None)
+            and (result.submission_http_status in (409, 422) or retained_rejection is not None)
+            and (not result.submission_delivery_uncertain or cancelled_rejection)
             and not result.has_pending_outcome
             and result.outcome is None
             and result.position_observation is None
@@ -1505,9 +1526,17 @@ class RackDispatch:
             predecessor_ids=(action.transport_task_id,),
             rack_id=job.rack_id,
         )
+        retained_predecessor = (
+            retained_rejection is not None
+            and not predecessors.complete
+            and len(predecessors.unresolved) == 1
+            and predecessors.unresolved[0].transport_task_id == action.transport_task_id
+            and predecessors.unresolved[0].client_request_id == action.client_request_id
+            and predecessors.unresolved[0].reason == "DELIVERY_OR_RESULT_UNCERTAIN"
+        )
         if (
-            not predecessors.complete
-            or predecessors.unresolved
+            (not predecessors.complete and not retained_predecessor)
+            or (predecessors.unresolved and not retained_predecessor)
             or predecessors.caller != _caller(job)
             or predecessors.cycle_id != job.original_cycle_id
             or predecessors.rack_id != job.rack_id
@@ -1517,11 +1546,77 @@ class RackDispatch:
             != [(action.transport_task_id, action.client_request_id)]
         ):
             return False
+        submission_rejection = (
+            retained_rejection
+            or result.closure_basis
+            or dict(
+                transport_task_id=result.transport_task_id,
+                submission_message_id=result.submission_message_id,
+                submission_target=result.submission_target,
+                operation_id=result.operation_id,
+                http_status=result.submission_http_status,
+                response_code=result.submission_response_code,
+                response_data=result.submission_response_data,
+            )
+        )
         return dict(
             action_id=action.id,
-            submission_rejection=result.closure_basis,
+            submission_rejection=submission_rejection,
+            responsibility_release={"kind": "SUBMIT_REJECTION", **submission_rejection},
             demand=asdict(demand),
             handoff=asdict(handoff),
+        )
+
+    async def _retained_uncertain_rejection(self, session, action, result):
+        if not (
+            result.submission_delivery_uncertain is True
+            and result.submission_message_id == action.submit_message_id
+            and result.submission_target == action.submit_target
+            and result.has_submission_acceptance is False
+            and result.outcome is None
+            and result.position_observation is None
+            and not result.has_pending_outcome
+        ):
+            return None
+        rows = await session.execute(
+            select(
+                ReliableMessage.operation_id,
+                ReliableMessage.last_http_status,
+                ReliableMessage.last_response_wire,
+            )
+            .where(
+                ReliableMessage.target == action.submit_target,
+                ReliableMessage.last_http_status.in_((409, 422)),
+            )
+            .order_by(ReliableMessage.id.desc())
+        )
+        evidence = None
+        response = None
+        data = None
+        for candidate in rows.mappings():
+            try:
+                candidate_response = json.loads(candidate["last_response_wire"])
+            except (TypeError, UnicodeDecodeError, json.JSONDecodeError):
+                continue
+            candidate_data = candidate_response.get("data")
+            if (
+                candidate_response.get("code") in ("CONFLICT", "REJECTED")
+                and isinstance(candidate_data, dict)
+                and candidate_data.get("transport_task_id") == action.transport_task_id
+            ):
+                evidence, response, data = candidate, candidate_response, candidate_data
+                break
+        if evidence is None:
+            return None
+        return dict(
+            transport_task_id=result.transport_task_id,
+            submission_message_id=action.submit_message_id,
+            submission_target=action.submit_target,
+            operation_id=action.submit_operation_id,
+            http_status=evidence["last_http_status"],
+            response_code=response["code"],
+            response_data=data,
+            retained_response=True,
         )
 
     @staticmethod
@@ -1890,6 +1985,7 @@ class RackDispatch:
         authorized_original_id: str | None = None,
         allow_new_departure: bool = True,
         withdraw_xray_departure: bool = False,
+        allow_confirmed_cancelled_rejection: bool = False,
     ) -> RackProgress:
         job = await self._job(session, job_id, lock=True)
         if not job:
@@ -1933,7 +2029,14 @@ class RackDispatch:
             await self._advance_stopped(session, job, actions, demand, handoff, now_ms)
             await session.flush()
             return _snapshot(job, actions)
-        rejection = await self._submission_rejection(session, job, actions, demand, handoff)
+        rejection = await self._submission_rejection(
+            session,
+            job,
+            actions,
+            demand,
+            handoff,
+            allow_confirmed_cancelled_rejection=allow_confirmed_cancelled_rejection,
+        )
         if rejection:
             _close(job, "NOT_ARRIVED", "NOT_ARRIVED", rejection, now_ms)
             return _snapshot(job, actions)
