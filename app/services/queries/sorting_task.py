@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any, Protocol
 from urllib.parse import quote
 from uuid import UUID
 
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.businesses._components.bin_roller.models import BinPassage, BinReturn, FaceWork
@@ -41,7 +42,8 @@ from app.schemas.sorting_task_monitoring import (
     SortingTaskMonitoringResponse,
     SortingTaskMonitoringTask,
 )
-from app.services.queries.common import Completeness, utc_now
+from app.services.pagination import paginate
+from app.services.queries.common import Completeness, paginate_items, utc_now
 
 DOMAINS = ("transport", "bin_roller", "device", "wms")
 TERMINAL_MESSAGE_STATES = {"DONE", "FAILED", "EXPIRED", "ABANDONED"}
@@ -455,6 +457,286 @@ def _query_links(task: SortingTaskRecord, evidence: TaskEvidence, facts: dict[st
     return links
 
 
+OPEN_STATUSES = ("QUEUED", "PREPARING", "EXECUTING")
+
+
+def _workline_matches(line: WorkLine | None, owner_domain: str | None = None) -> bool:
+    return (
+        line is not None
+        and line.business_code in ("smt_manual", "smt_auto")
+        and (owner_domain is None or line.business_code == owner_domain)
+    )
+
+
+async def list_tasks(session: AsyncSession, workline_id: int, params) -> dict[str, Any]:
+    line = await session.get(WorkLine, workline_id)
+    if not _workline_matches(line):
+        raise AppError(ErrorCode.NOT_FOUND, "SMT 分拣工作线不存在")
+
+    statement = select(SortingTaskRecord).where(
+        SortingTaskRecord.work_line_id == workline_id,
+        SortingTaskRecord.owner_domain == line.business_code,
+    )
+    if params.status is None:
+        statement = statement.where(SortingTaskRecord.status.in_(OPEN_STATUSES))
+    else:
+        statement = statement.where(SortingTaskRecord.status == params.status)
+    statement = statement.order_by(
+        case((SortingTaskRecord.status.in_(OPEN_STATUSES), 0), else_=1),
+        SortingTaskRecord.issued_timestamp.desc(),
+        SortingTaskRecord.dispatch_sequence.desc(),
+        SortingTaskRecord.task_id.desc(),
+    )
+    page = await paginate(session, statement, params)
+    page["items"] = [
+        {
+            "task_id": task.task_id,
+            "business_type": task.business_type,
+            "status": task.status,
+            "issued_timestamp": task.issued_timestamp,
+            "closed_at_ms": task.closed_at_ms,
+            "plan_revision": task.plan_revision,
+            "work_line_id": task.work_line_id,
+        }
+        for task in page["items"]
+    ]
+    return page
+
+
+def _epoch_ms(value: int | None) -> datetime | None:
+    if not isinstance(value, int):
+        return None
+    return datetime.fromtimestamp(value / 1000, UTC)
+
+
+async def task_history(session: AsyncSession, task_id: str, params) -> dict[str, Any] | None:
+    task = await session.get(SortingTaskRecord, task_id)
+    if task is None:
+        return None
+    line = await session.get(WorkLine, task.work_line_id)
+    if not _workline_matches(line, task.owner_domain):
+        return None
+
+    items: list[dict[str, Any]] = []
+    limitations: list[str] = []
+
+    def append_event(
+        *,
+        evidence_id: str,
+        event_type: str,
+        occurred_at: datetime | None,
+        recorded_at: datetime | None,
+        time_basis: str,
+        fact_type: str,
+        source_kind: str,
+        source_id: str,
+        state: dict[str, Any] | None = None,
+        evidence_refs: list[dict[str, Any]] | None = None,
+    ) -> None:
+        if occurred_at is None:
+            limitations.append("TIME_NOT_RECORDED")
+            return
+        items.append(
+            {
+                "stable_id": evidence_id,
+                "evidence_id": evidence_id,
+                "event_type": event_type,
+                "occurred_at": occurred_at,
+                "recorded_at": recorded_at,
+                "time_basis": time_basis,
+                "fact_type": fact_type,
+                "source": {"kind": source_kind, "id": source_id},
+                "task_id": task.task_id,
+                "state": state or {},
+                "evidence_refs": evidence_refs or [],
+                "sort_at": occurred_at,
+                "visibility_at": recorded_at or occurred_at,
+            }
+        )
+
+    append_event(
+        evidence_id=f"SORTING_TASK:{task.task_id}:issued",
+        event_type="TASK_ISSUED",
+        occurred_at=_epoch_ms(task.issued_timestamp),
+        recorded_at=None,
+        time_basis="TASK_ISSUED_TIMESTAMP",
+        fact_type="SORTING_TASK",
+        source_kind="SORTING_TASK",
+        source_id=task.task_id,
+        state={"business_type": task.business_type},
+        evidence_refs=[{"kind": "OPERATION", "id": task.issued_operation_id}],
+    )
+
+    if task.owner_domain == "smt_manual":
+        inputs = await session.scalars(
+            select(ManualInput).where(
+                ManualInput.task_id == task.task_id,
+                ManualInput.work_line_id == task.work_line_id,
+            )
+        )
+        for row in inputs:
+            append_event(
+                evidence_id=f"MANUAL_INPUT:{row.operation}:{row.operation_id}",
+                event_type="TASK_INPUT_RECORDED",
+                occurred_at=_epoch_ms(row.timestamp),
+                recorded_at=None,
+                time_basis="INPUT_TIMESTAMP",
+                fact_type="SMT_MANUAL_INPUT",
+                source_kind="SMT_MANUAL_INPUT",
+                source_id=f"{row.operation}:{row.operation_id}",
+                state={
+                    "operation": row.operation,
+                    "state": row.state,
+                    "plan_revision": row.plan_revision,
+                },
+                evidence_refs=[
+                    ref
+                    for ref in (
+                        {"kind": "RECEIPT", "id": row.receipt_id}
+                        if row.receipt_id is not None
+                        else None,
+                    )
+                    if ref is not None
+                ],
+            )
+        requests = await session.scalars(
+            select(ManualRequest).where(
+                ManualRequest.task_id == task.task_id,
+                ManualRequest.work_line_id == task.work_line_id,
+            )
+        )
+        for row in requests:
+            append_event(
+                evidence_id=f"MANUAL_REQUEST:{row.operation}:{row.operation_id}",
+                event_type="TASK_REQUEST_RECORDED",
+                occurred_at=_epoch_ms(row.saved_at_ms),
+                recorded_at=_epoch_ms(row.saved_at_ms),
+                time_basis="REQUEST_SAVED_AT",
+                fact_type="SMT_MANUAL_REQUEST",
+                source_kind="SMT_MANUAL_REQUEST",
+                source_id=f"{row.operation}:{row.operation_id}",
+                state={"kind": row.kind, "state": row.state, "decision_code": row.decision_code},
+                evidence_refs=[{"kind": "MESSAGE", "id": row.message_id}],
+            )
+        bins = await session.scalars(
+            select(ManualBin).where(
+                ManualBin.task_id == task.task_id,
+                ManualBin.work_line_id == task.work_line_id,
+            )
+        )
+        for row in bins:
+            append_event(
+                evidence_id=f"MANUAL_BIN:{row.arrival_id}:scanned",
+                event_type="BIN_FACT_RECORDED",
+                occurred_at=_epoch_ms(row.scanned_at),
+                recorded_at=None,
+                time_basis="BIN_SCANNED_AT",
+                fact_type="SMT_MANUAL_BIN",
+                source_kind="SMT_MANUAL_BIN",
+                source_id=row.arrival_id,
+                state={"state": row.state, "bin_code": row.bin_code},
+            )
+    else:
+        inputs = await session.scalars(
+            select(AutoTaskInput).where(AutoTaskInput.task_id == task.task_id)
+        )
+        for row in inputs:
+            append_event(
+                evidence_id=f"AUTO_INPUT:{row.id}",
+                event_type="TASK_INPUT_RECORDED",
+                occurred_at=_epoch_ms(row.request_timestamp),
+                recorded_at=_epoch_ms(row.first_received_at_ms),
+                time_basis="INPUT_REQUEST_TIMESTAMP",
+                fact_type="SMT_AUTO_TASK_INPUT",
+                source_kind="SMT_AUTO_TASK_INPUT",
+                source_id=str(row.id),
+                state={"operation": row.operation, "disposition": row.disposition},
+                evidence_refs=[{"kind": "OPERATION", "id": row.operation_id}],
+            )
+        requests = await session.scalars(
+            select(AutoTaskRequest).where(AutoTaskRequest.task_id == task.task_id)
+        )
+        for row in requests:
+            append_event(
+                evidence_id=f"AUTO_REQUEST:{row.id}:response",
+                event_type="TASK_RESPONSE_RECORDED",
+                occurred_at=_epoch_ms(row.response_recorded_at_ms),
+                recorded_at=_epoch_ms(row.response_recorded_at_ms),
+                time_basis="RESPONSE_RECORDED_AT",
+                fact_type="SMT_AUTO_TASK_REQUEST",
+                source_kind="SMT_AUTO_TASK_REQUEST",
+                source_id=str(row.id),
+                state={"purpose": row.purpose, "unresolved": row.unresolved},
+                evidence_refs=[
+                    {"kind": "OPERATION", "id": row.operation_id},
+                    {"kind": "MESSAGE", "id": row.message_id},
+                ],
+            )
+            append_event(
+                evidence_id=f"AUTO_REQUEST:{row.id}:consumed",
+                event_type="TASK_REQUEST_CONSUMED",
+                occurred_at=_epoch_ms(row.consumed_at_ms),
+                recorded_at=_epoch_ms(row.consumed_at_ms),
+                time_basis="REQUEST_CONSUMED_AT",
+                fact_type="SMT_AUTO_TASK_REQUEST",
+                source_kind="SMT_AUTO_TASK_REQUEST",
+                source_id=str(row.id),
+                state={"purpose": row.purpose},
+            )
+        for model, kind, fields in (
+            (
+                AutoInboundPlate,
+                "SMT_AUTO_INBOUND_PLATE",
+                (
+                    "scanned_at_ms",
+                    "pick_consumed_at_ms",
+                    "put_consumed_at_ms",
+                    "report_consumed_at_ms",
+                ),
+            ),
+            (
+                AutoOutboundPlate,
+                "SMT_AUTO_OUTBOUND_PLATE",
+                (
+                    "scanned_at_ms",
+                    "pick_consumed_at_ms",
+                    "put_consumed_at_ms",
+                    "report_consumed_at_ms",
+                ),
+            ),
+        ):
+            rows = await session.scalars(select(model).where(model.task_id == task.task_id))
+            for row in rows:
+                for field_name in fields:
+                    value = getattr(row, field_name)
+                    if value is None:
+                        continue
+                    append_event(
+                        evidence_id=f"{kind}:{row.id}:{field_name}",
+                        event_type="TASK_FACT_RECORDED",
+                        occurred_at=_epoch_ms(value),
+                        recorded_at=None,
+                        time_basis=field_name.upper(),
+                        fact_type=kind,
+                        source_kind=kind,
+                        source_id=str(row.id),
+                    )
+
+    result = await paginate_items(
+        items,
+        query_kind="sorting-task.history",
+        filters={"task_id": task.task_id},
+        params=params,
+        observed_at=utc_now(),
+    )
+    if limitations:
+        result["completeness"] = {
+            "state": "PARTIAL",
+            "limitations": sorted(set(limitations)),
+        }
+    return result
+
+
 async def read_monitoring(
     session: AsyncSession, task_id: str, *, workline_id: int | None = None
 ) -> dict[str, Any]:
@@ -497,6 +779,7 @@ async def read_monitoring(
             for domain in DOMAINS
         },
         detail=SortingTaskMonitoringDetail(
+            history_endpoint=f"/api/v1/sorting-tasks/{quote(task.task_id, safe='')}/history",
             domains=list(DOMAINS),
             query_links=query_links,
         ),

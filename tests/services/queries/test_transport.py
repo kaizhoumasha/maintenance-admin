@@ -38,6 +38,30 @@ def test_departure_decide_is_not_physical_departure():
     assert transport._lifecycle([action])["type"] == "UNKNOWN"
 
 
+def test_departure_lifecycle_exposes_source_and_frozen_rack_identity():
+    action = SimpleNamespace(
+        kind="DEPART",
+        source={"kind": "RACK_POSITION", "location_code": "KT11"},
+        target={"kind": "ZONE", "location_code": "WH01"},
+        job_id="job-1",
+        id="action-1",
+        phase="ACCEPTED",
+        ordinal=2,
+        acceptance_basis={"response_code": "OK"},
+        accepted_at_ms=1797722280523,
+    )
+    task = SimpleNamespace(frozen={"rack_id": "510042"})
+
+    lifecycle = transport._lifecycle([action], task)
+
+    assert lifecycle["type"] == "DEPARTURE"
+    assert lifecycle["rack_id"] == "510042"
+    assert lifecycle["source"] == {"kind": "RACK_POSITION", "location_code": "KT11"}
+    assert lifecycle["target"] == {"kind": "ZONE", "location_code": "WH01"}
+    assert lifecycle["action_phase"] == "ACCEPTED"
+    assert lifecycle["accepted_at_ms"] == 1797722280523
+
+
 async def test_transport_list_and_detail_preserve_task_identity(db):
     task = TransportTask(
         submission_exchange_id=uuid7(),

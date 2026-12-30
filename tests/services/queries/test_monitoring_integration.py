@@ -74,6 +74,12 @@ async def _seed_four_domains(db):
         owner_domain="smt_auto",
         created_at=NOW,
         cycle_id="cycle-1",
+        frozen={
+            "kind": "RACK_MOVE",
+            "rack_id": "rack-1",
+            "source": {"kind": "RACK_POSITION", "location_code": "KT11"},
+            "target": {"kind": "ZONE", "location_code": "WH01"},
+        },
         outcome_status="SUCCEEDED",
         submission_acceptance={
             "accepted_at": 1797933600000,
@@ -462,6 +468,11 @@ async def test_four_query_capabilities_read_real_facts_without_cross_domain_infe
     assert transport_page["items"][0]["rack_lifecycle_type"] == "ENTRY"
     transport_detail = await transport.get_transport(db, ids["transport_id"])
     assert transport_detail["rack_lifecycle"]["dispatch_action_id"] == "rack-action-1"
+    assert transport_detail["rack_lifecycle"]["rack_id"] == "rack-1"
+    assert transport_detail["rack_lifecycle"]["source"] == {
+        "kind": "RACK_POSITION",
+        "location_code": "KT11",
+    }
     assert "do-not-return" not in str(transport_detail)
     transport_history = await transport.history(db, ids["transport_id"], _params(limit=10))
     assert {item["source"]["kind"] for item in transport_history["items"]} >= {
