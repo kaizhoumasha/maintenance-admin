@@ -27,7 +27,8 @@ ENTRY_MODULES = (
     "app.businesses.opening_machine.request.opening_machine_task_supply_report_v1",
 )
 MODEL_MODULES = ("app.businesses.opening_machine.models",)
-COMMANDS = (PickAndPut, OpenCarton, CartonLoadRequest, MoveBackward, TaskCompleted)
+COMMANDS = (PickAndPut, OpenCarton, MoveBackward, TaskCompleted)
+HISTORY_COMMANDS = (CartonLoadRequest,)
 PROGRESSION = "scan_pending"
 
 

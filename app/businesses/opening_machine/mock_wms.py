@@ -321,7 +321,23 @@ class OpeningMachineWmsMock:
             ):
                 return 200, "DECIDED", {"decision": "REJECT", "reason_code": "INVALID_DATA"}
             cover = data["expected_cover_type"]
-            available = 22 if cover == "UPPER" else 16
+            barcode = data["barcode"]
+            if "," in barcode or barcode.startswith("P151-"):
+                part, *fields = barcode.split(",")
+                parts = {"P151-1531-000.AHF": "UPPER", "P151-1238-000.FHF": "LOWER"}
+                quantities = [field[1:] for field in fields if field.startswith("Q")]
+                qty = quantities[0] if len(quantities) == 1 else ""
+                if (
+                    parts.get(part) != cover
+                    or not qty.isascii()
+                    or not qty.isdecimal()
+                    or len(qty) > 19
+                    or not 0 < int(qty) < 2**63
+                ):
+                    return 200, "DECIDED", {"decision": "REJECT", "reason_code": "INVALID_DATA"}
+                available = int(qty)
+            else:
+                available = 22 if cover == "UPPER" else 16
             self._validated[task.task_id, data["carton_id"]] = (cover, available)
             return (
                 200,

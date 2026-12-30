@@ -24,8 +24,8 @@ from .contracts import (
     merge_annexes,
 )
 from .declaration import command_declaration
-from .protocol import OPERATION, PROTOCOL
-from .routing import UnconfiguredRoutes, retry_window_error
+from .protocol import NG_DECISION, OPERATION, PROTOCOL
+from .routing import RouteSnapshot, UnconfiguredRoutes, retry_window_error
 
 
 @dataclass(frozen=True)
@@ -154,6 +154,35 @@ class EcsCommands:
             trigger_result=trigger_result,
         )
 
+    async def forward_carton_ng(self, session, *, trigger_result: TriggerResult) -> CommandView:
+        """Send §3.5 to the ECS that handled the original pick, even after a route change."""
+        pick = await session.get(EcsCommand, trigger_result.command_code)
+        if (
+            pick is None
+            or pick.owner_domain != "opening_machine"
+            or pick.task_type != "PICK_AND_PUT"
+            or pick.applied_result_id != trigger_result.applied_result_id
+            or pick.needs_reconciliation
+        ):
+            raise ValueError("NG requires the original applied opening pick")
+
+        async def resolve_route():
+            route = dict(pick.route)
+            route["retry_window"] = timedelta(seconds=route["retry_window"])
+            return RouteSnapshot(**route)
+
+        return await self._enqueue(
+            session,
+            owner=CommandOwner(pick.owner_domain),
+            call_key=f"NG:{pick.command_code}",
+            device_code=pick.device_code,
+            task_type=NG_DECISION,
+            timeout_ms=None,
+            params={"source_command_code": pick.command_code, "decision": "NG"},
+            resolve_route=resolve_route,
+            trigger_result=trigger_result,
+        )
+
     async def _enqueue(
         self,
         session,
@@ -231,35 +260,39 @@ class EcsCommands:
             session, owner.domain, source_event_receipt_id, trigger_result
         )
         route = await resolve_route()
-        if route.device_code != device_code or task_type not in route.commands:
+        route_command = "PICK_AND_PUT" if task_type == NG_DECISION else task_type
+        if route.device_code != device_code or route_command not in route.commands:
             raise UnsupportedEcsCommand("route/device/action mismatch")
         if (
             not isinstance(route.retry_window, timedelta)
             or route.retry_window != PROTOCOL_RETRY_WINDOW
         ):
             raise retry_window_error()
-        models = self.annexes.get((route.annex_id, route.annex_version))
-        if models is None:
-            raise ValueError("confirmed annex required")
-        canonical_digest(params)
-        # Callers validate original models; serialized JSON is not Python model input.
-        if (
-            type(timeout_ms) is not int
-            or not models.timeout_min_ms <= timeout_ms <= models.timeout_max_ms
-        ):
-            raise ValueError("timeout is outside the confirmed annex range")
         now = self.clock()
         code = str(uuid7())
-        envelope = CommandEnvelope(
-            device_code=device_code,
-            command_code=code,
-            task_type=task_type,
-            priority=1,
-            timeout=timeout_ms,
-            timestamp=int(now.timestamp() * 1000),
-            params=params,
-        )
-        raw = envelope.model_dump_json().encode()
+        if task_type == NG_DECISION:
+            raw = json.dumps(params, separators=(",", ":")).encode()
+        else:
+            models = self.annexes.get((route.annex_id, route.annex_version))
+            if models is None:
+                raise ValueError("confirmed annex required")
+            canonical_digest(params)
+            # Callers validate original models; serialized JSON is not Python model input.
+            if (
+                type(timeout_ms) is not int
+                or not models.timeout_min_ms <= timeout_ms <= models.timeout_max_ms
+            ):
+                raise ValueError("timeout is outside the confirmed annex range")
+            envelope = CommandEnvelope(
+                device_code=device_code,
+                command_code=code,
+                task_type=task_type,
+                priority=1,
+                timeout=timeout_ms,
+                timestamp=int(now.timestamp() * 1000),
+                params=params,
+            )
+            raw = envelope.model_dump_json().encode()
         if len(raw) > 262144 or any("\x00" in v for v in (device_code, task_type)):
             raise ValueError("invalid command payload")
         snapshot = DeliverySnapshot(route.origin, PROTOCOL, unknown_policy)

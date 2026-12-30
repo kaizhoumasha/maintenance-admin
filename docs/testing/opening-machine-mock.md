@@ -8,9 +8,9 @@
 
 | 合同 | MOCK HTTP 行为 | WES 业务事实 |
 | --- | --- | --- |
-| `OPEN_CARTON` | 接收 ARM02 命令，校验 `task_id`、`carton_id`、`product_code`、`cover_type`、`max_get_layers`、`source_command_code` | 成功 Result 立即记整箱出库，Result `data` 可以为空 |
-| `CARTON_LOAD_REQUEST` | 接收 ARM02 命令，校验 `planned_qty`、`max_get_layers` 和原 `OPEN_CARTON` 命令号 | 成功 Result 扣减 `planned_qty`。存在 `data.actual_qty` 时必须等于计划数 |
-| `CARTON_ARRIVED` | 通过 `/mock/commands/{command_code}/event` 回调，工作位使用 `OP-WORK01`，缓存位使用 `OP-BUFFER01` 和 `buffer_no=1` | 按纸箱号、条码、盖型和来源命令绑定位置。重复 HTTP 回调只应用一次 |
+| `PICK_AND_PUT` | ARM01 取箱，独立扫码站上报原取箱命令号及完整条码 | 原命令成功后才能校验箱码，WMS 允许后才开箱 |
+| `OPEN_CARTON` | ARM02 开箱，携带 `task_id`、`carton_id`、`product_code`、`cover_type`、`max_get_layers`、`source_command_code` | 成功 Result 记整箱出库并按本次计划量结算，`data` 可以为空对象 |
+| `CARTON_ARRIVED` | 回调工作位 `OP-WORK01` 或缓存位 `OP-BUFFER01`，缓存位必须带 1～4 的整数 `buffer_no` | 匹配箱号、条码、盖型及原 ARM01 命令号。重复回调只应用一次 |
 | `MOVE_BACKWARD` | 接收 `source.location_id=OP-BUFFER01`、`source.location_type=WORK_PLATFORM` | Result 只确认移动命令，收到匹配的 `CARTON_ARRIVED(OP-WORK01)` 后才恢复工作位 |
 | `TASK_COMPLETED` | 接收 `task_id`、`product_code`、`notice_operation_id`，允许空 Result | ECS 成功 Result 释放工作线。重复 Result 保持幂等 |
 
@@ -18,27 +18,29 @@
 
 ### HTTP 回调和 PostgreSQL 并发验收
 
-下列测试通过真实回环 HTTP 服务驱动 WES、WMS MOCK 和 ECS MOCK。PostgreSQL 参数会并发发送相同的 `CARTON_ARRIVED` 和 `TASK_COMPLETED` 回调，验证只保留一份业务应用结果。
+使用独立 PostgreSQL 验证回调、重复投递和恢复。真实 worker 与 Beat 的运行方式见文末。
 
 ```bash
 TEST_DATABASE_URL=postgresql+asyncpg://... \
   uv run pytest -q -n0 \
   tests/businesses/test_opening_machine_callbacks.py \
-  -k opening_http_delivery_waits_and_recovers_without_reissuing
+  -k 'v119 or queued_task_waits_for_complete_live_capabilities'
 ```
 
 验证重点包括命令字段完整性、开箱成功即出库、缓存移动方向、空收尾 Result、重复回调 HTTP 200 以及工作线只释放一次。
 
 ## 现场接入边界
 
-MOCK 固化四项 P0 合同。`OPEN_CARTON` 成功即整箱出库，`CARTON_LOAD_REQUEST` 的 `data.actual_qty`（如返回）必须等于 `planned_qty`，纸箱到位事件只有 `CARTON_ARRIVED`。`TASK_COMPLETED` 按现有 ECS 合同处理，成功 Result 即完成收尾并释放工作线，Result 可为空对象，未知扩展字段不会改变该事实。
+正式命令仅有 `PICK_AND_PUT`、`OPEN_CARTON`、`MOVE_BACKWARD` 和 `TASK_COMPLETED`。`EXCEPTION_NOTIFY` 是默认关闭的可选扩展，启用后仍需目标设备声明支持。NG 是关联原取箱命令的决策，报文仅含 `source_command_code` 和 `decision=NG`。
 
-本地 MOCK 演练独立取料命令扩展，现场 v1.19 仅声明开箱时传载板数量。**设备方确认前不得把 MOCK 配置复制到实机。** 在途物理命令先停止新增并与设备核对，旧 outbox 的既有投递不会因下述准入检查而自动撤销。无新增数据库迁移。API、发送进程和业务 worker 使用同一部署配置，变更配置需重启对应进程。
+`planned_qty` 仅在 WES 内部使用。新箱按 `ceil(planned_qty / pcs_per_board)` 计算 `OPEN_CARTON.max_get_layers`，携带原 ARM01 的 `source_command_code`。开箱成功 Result 既确认整箱出库，也按本次计划数量结算一次。
 
-1. 配置工作线的 ARM01、ARM02、CARTON_SCAN、WORK、REMAINING_BUFFER，分别绑定供箱臂、开箱臂、独立扫码站、工作位、余箱位。按合同分别使用设备编码 OP-STATION_SCAN1 和位置编码 STATION_INPUT01。A/B 来源位置为 STATION_A/B。当前 bin_type 取 product_code，待现场核对。
+启动前按当前设备路由查询 ECS Status，核对绑定设备、四条正式命令和扫码、到位、退箱事件能力。缺少能力时保持 `QUEUED`，不提交 `task.started`。发送命令前另查目标设备在线、空闲及命令能力。不要把 MOCK 的地址或设备编码复制到现场。更新配置时需同步 API、worker 和 Beat。
+
+1. 配置工作线的 ARM01、ARM02、CARTON_SCAN、WORK、REMAINING_BUFFER，分别绑定供箱臂、开箱臂、独立扫码站、工作位、余箱位。扫码设备使用 OP-STATION_SCAN1。入口设备编码是 OP-STATION_INPUT01，CARTON_INLET 和取箱目标位置使用 STATION_INPUT01。已有库须核对工作线位置及绑定，初始化不会覆盖已有配置。A/B 来源位置为 STATION_A/B。当前 bin_type 取 product_code。
 2. 过渡位绑定 BEFORE_WORK，退箱位必须绑定 NG_BUFFER。漏绑时禁止新单启动和新增供箱，历史动作仍可接收原回执。STATION_A 至 STATION_F 按实际事件源绑定。A/B 缺箱、C/D 满架、E/F 废料满通过 station.event_report 通知 WMS，不据此推断补料已完成。缺箱事件需原 start_operation_id。
-3. OPENING_ECS_LINES 以工作线编码为键。仅在供应商保证 OPEN_CARTON 不送板、CARTON_LOAD_REQUEST 只送一次板且其成功 Result 代表本次转移完成后，才可按下例声明 load_contract。pcs_per_board 为确认后的每板片数，计划数保持原值，载板数向上取整。completion_device 必须是该线绑定的 COMPLETION 或 REMAINING_BUFFER 设备，须核实支持 TASK_COMPLETED。EXCEPTION_NOTIFY 为可选扩展，默认不发送。
-4. OP-BUFFER01 只允许 buffer_no=1。MOVE_BACKWARD 线上只传 source，箱号保存在本地动作。到位原始命令由原 OPEN_CARTON 保存的 source_command_code 核实，当前动作另行核验。ECS 与 WES 须同步 UTC 毫秒时钟。早于当前动作或不能唯一定位的来源进入核对，不因收到 HTTP 200 直接认定到位。
+3. `OPENING_ECS_LINES` 按工作线编码配置。`pcs_per_board` 为每板片数，`completion_device` 必须绑定到 COMPLETION 或 REMAINING_BUFFER 并声明 TASK_COMPLETED。`exception_notify` 和 `report_carton_opened` 均为可选开关。升级时删除旧的独立取料配置项，未知字段会被拒绝。
+4. OP-BUFFER01 的 buffer_no 为整数 1～4。MOVE_BACKWARD 只下发 source。到位事件使用原 ARM01 命令号，移动命令号独立保存。
 5. 升级时，只有保留旧版供箱请求结构（顶层盖型、BIN 来源不含盖型和箱型）的在途动作才允许原工作线 ARM02 报扫码。新供箱动作必须由独立扫码站上报。准入暂停期间保留原回执，不派发新的物理动作。
 6. 新增的扫码、过渡位和退箱设备会改变本地 MOCK 绑定。已有旧测试线需使用新的隔离库重建，准备脚本不会覆盖旧配置。
 
@@ -56,7 +58,7 @@ v1.19 未定义签名串。以下是本项目提供的可选对接约定，设�
 
 ```sh
 export ENVIRONMENT=local
-export OPENING_ECS_LINES='{"OPEN-MOCK-01":{"completion_device":"MOCK-CLOSE","pcs_per_board":2,"load_contract":"OPEN_ONLY_THEN_LOAD_RESULT_AFTER_TRANSFER","exception_notify":true,"report_carton_opened":true}}'
+export OPENING_ECS_LINES='{"OPEN-MOCK-01":{"completion_device":"MOCK-CLOSE","pcs_per_board":2,"exception_notify":true,"report_carton_opened":true}}'
 export RELIABLE_TARGETS='{"targets":{"wms-transport":{"base_url":"http://127.0.0.1:8000","protocol":"wms-transport"},"wms-facts":{"base_url":"http://127.0.0.1:8000","protocol":"wms-facts"},"wms-decisions":{"base_url":"http://127.0.0.1:8000","protocol":"wms-decisions"}}}'
 uv run alembic upgrade head
 # 下列四条命令分别在独立终端运行
@@ -66,7 +68,7 @@ uv run celery -A app.tasks.celery_app worker -l info
 uv run celery -A app.tasks.celery_app beat -l info
 ```
 
-`--prepare-line` 在 local 库中创建 OPEN-MOCK-01 和八台回环设备。配置相同可重复运行，已有绑定冲突时拒绝覆盖。WMS MOCK 使用产品 548，上盖整箱 22 片，下盖整箱 16 片。
+`--prepare-line` 在 local 库中创建 OPEN-MOCK-01 和八台回环设备。已有绑定冲突时拒绝覆盖。产品 548 的真实格式标签按 P 段识别盖型、Q 段读取数量，示例见[人工工位验收单](opening-machine-manual-acceptance.md)。下文简单测试码 BOX-UPPER 和 BOX-LOWER 使用模拟数量 22 和 16，不代表真实标签箱量。
 
 ## 工单操作
 
@@ -103,8 +105,7 @@ curl --json "{\"device_code\":\"MOCK-SCAN1\",\"data\":{\"source_command_code\":\
 | 命令 | 成功后需要的事件 |
 | --- | --- |
 | PICK_AND_PUT | 发送上述扫码事件，下盖换用新条码 BOX-LOWER |
-| OPEN_CARTON | 可先由 MOCK-ROLL 上报 OP-BUFFER_BEFORE_WORK，确认没有新的取料命令。随后由 MOCK-WORK 上报到达 OP-WORK01 |
-| CARTON_LOAD_REQUEST | 第一种盖型有余箱且需要让位时，由 MOCK-BUFFER 上报到达 OP-BUFFER01。最后一箱留在工作位 |
+| OPEN_CARTON | MOCK-ROLL 可上报过渡位置，MOCK-WORK 上报 OP-WORK01。第一种盖型余箱让位时，MOCK-BUFFER 上报 OP-BUFFER01。最后一箱留在工作位 |
 | MOVE_BACKWARD | MOCK-WORK 上报缓存箱已到达 OP-WORK01 |
 | TASK_COMPLETED | 无，等待 WES 消费成功 Result 释放工作线 |
 
@@ -123,12 +124,13 @@ curl --json "{\"device_code\":\"MOCK-SCAN1\",\"data\":{\"source_command_code\":\
 | 等待原因 | 处理方式 |
 | --- | --- |
 | `ECS_CONTRACT_UNCONFIRMED`、`ECS_BINDING_INCOMPLETE`、`ECS_AUTH_UNCONFIGURED` | 分别核对工作线扩展合同、设备绑定及验签配置 |
-| `LOAD_COMMAND_UNSUPPORTED` | 未能创建取料命令，恢复后重新核对原开箱成功回执及冲突，再登记取料。禁止重复开箱 |
+| `DEVICE_STATUS_UNAVAILABLE` | 查询失败或清单缺少绑定设备，检查路由和 Status 响应 |
+| `DEVICE_COMMAND_UNSUPPORTED`、`DEVICE_EVENT_UNSUPPORTED` | 检查对应设备的命令、事件能力。恢复后由后续扫描重新检查 |
 | `PICK_RESULT_UNCONFIRMED`、`LOAD_QUANTITY_DISCREPANCY` | 成功回执内的取箱或取料数据矛盾，暂停出库或结算 |
-| `LOAD_TRANSFER_UNCONFIRMED` | 实际命令并非独立取料，或历史动作记录了开箱回退。禁止凭开箱成功结算，核对原取料证据 |
+| `LOAD_TRANSFER_UNCONFIRMED` | 历史取料记录缺少可信依据，核对原始记录，不补发旧动作 |
 | `BOTH_POSITIONS_OCCUPIED` | 两处均有余箱，工作位取料后仍有余料且还需另一盖型。未启动的工单保持排队，可按 WMS 实际需求改量或取消。历史已启动工单保留原启动记录，暂停新增取料。核对两处实际余量与位置，解除阻塞后自动复查 |
 | `CARTON_PRODUCT_MISMATCH` | 余箱产品与新工单不同，启动前核对换型及清场 |
-| `OUTBOUND_REJECTED` | WMS 明确拒绝开箱，保留原扫码、校验引用和拒绝原因。只在 NG_BUFFER 上报原供箱命令的 REJECTED_CARTON_REMOVED 后重算缺口。NG 指令转发路径尚待确认 |
+| `OUTBOUND_REJECTED` | WMS 拒绝开箱。核对 `GET /mock/decisions` 中的 NG 决策，等待投递 ACK 和原取箱命令的 REJECTED_CARTON_REMOVED |
 | `REMOVAL_UNCONFIRMED`、`REMOVAL_OUTBOUND_CONFLICT` | 已收到移除，原箱码校验申请缺失或 WMS 已允许开箱。保留原动作，核对实物和出库记录，禁止自动补箱 |
 | `INVALID_OUTBOUND_DECISION`、`CARTON_ALREADY_REGISTERED`、`OUTBOUND_DELIVERY_FAILED` | 分别核对校验结果、重复纸箱或已终止的投递。暂时性 503 沿原请求重试 |
 | `CARTON_VALIDATION_CONFLICT` | 另一供箱动作已为同箱码发起校验。核对两线扫码记录和 WMS 原请求，禁止重复校验。若升级前已有多个在途请求，暂停自动开箱 |
@@ -145,11 +147,11 @@ curl --json "{\"device_code\":\"MOCK-SCAN1\",\"data\":{\"source_command_code\":\
 须由现场重新核实实物移除，再由已绑定的 NG_BUFFER 上报本次核实事件，沿用原供箱命令号。
 禁止改写旧回执或仅修改旧时间戳。未取得新的可信确认时继续等待。
 
-WMS 拒绝和原纸箱移除两项事实可乱序到达。两者齐备后解除该次条码占用，允许重新供箱并以新请求校验，保留原校验和移除记录。历史供箱动作已扫码且 pending 已清除时，仍按原供箱命令保留首次移除凭据。若开箱或取料已登记，迟到移除会触发 REMOVAL_OUTBOUND_CONFLICT，暂停后续调度和工作线释放。已登记命令仍可能执行，须核对 ECS 实物动作及原回执。WES 不主动发送未确认的 NG 退箱指令。当前没有通过 MOCK 强制解除拒绝或收尾冲突的入口。
+WMS 拒绝与移除事件可乱序到达。WES 转发 NG 并收到 ACK，且已记录原纸箱移除后才允许再次供箱。若开箱已登记，迟到移除触发 REMOVAL_OUTBOUND_CONFLICT。当前没有强制解除冲突的 MOCK 入口。
 
 - 用 `PUT /mock/available?value=false` 令 ECS 拒收新投递，再设为 true，观察原命令重投。WMS 可用带令牌的 `PUT /api/v1/dev/mock-wms/mode` 切换 `{"mode":"unavailable"}` 和 `{"mode":"accept"}`，该开关影响同一进程全部 WMS MOCK 请求。
 - 延迟扫码或到位时，确认后续命令未下发。补发匹配的事件后继续；重复提交同一成功 Result 不应重复扣量。
-- 取料失败时发送 `{"result":"FAILED","error_detail":{"code":"BUFFER_BUSY","msg":"occupied"}}`。对 EXCEPTION_NOTIFY 可回传 `{"result":"SUCCESS","clearance":{"resolution":"CLEARED","operator_note":"checked"}}`。清除报警后仍需核对原任务，原命令再报 SUCCESS 返回 409。请在独立用例中验证此分支。
+- 供箱失败时发送 `{"result":"FAILED","error_detail":{"code":"BUFFER_BUSY","msg":"occupied"}}`。对 EXCEPTION_NOTIFY 可回传 `{"result":"SUCCESS","clearance":{"resolution":"CLEARED","operator_note":"checked"}}`。清除报警后仍需核对原任务，原命令再报 SUCCESS 返回 409。请在独立用例中验证此分支。
 
 设置独立的 TEST_DATABASE_URL 后运行 `uv run pytest -n0 -q tests/businesses/test_opening_machine_callbacks.py -k http`。测试在两个回环 HTTP 服务间传输，显式驱动可靠投递和待办推进，不依赖 Celery 定时调度。
 

@@ -3,7 +3,12 @@ from sqlalchemy import select
 
 from app.businesses.opening_machine.models import OpeningSupplyEntry, OpeningTask
 from app.integrations.wms_callback.operation import CallbackPayload
-from app.integrations.wms_callback.registry import CallbackContext, Conflict, callback_operation
+from app.integrations.wms_callback.registry import (
+    Accepted,
+    CallbackContext,
+    Conflict,
+    callback_operation,
+)
 
 
 class TaskCompleted(CallbackPayload):
@@ -22,12 +27,18 @@ async def accept(ctx: CallbackContext, payload: TaskCompleted):
         raise Conflict({"task_id": payload.task_id, "reason_code": "STATE_CONFLICT"})
     if task.supply_report_operation_id != payload.supply_report_operation_id:
         raise Conflict({"task_id": payload.task_id, "reason_code": "REFERENCE_CONFLICT"})
-    if not await ctx.session.scalar(
-        select(OpeningSupplyEntry.id).where(
-            OpeningSupplyEntry.task_id == task.task_id,
-            OpeningSupplyEntry.operation_id == payload.supply_report_operation_id,
+    entries = (
+        await ctx.session.scalars(
+            select(OpeningSupplyEntry)
+            .where(OpeningSupplyEntry.task_id == task.task_id)
+            .with_for_update()
         )
-    ):
+    ).all()
+    if not entries or any(entry.pending for entry in entries):
+        raise Conflict({"task_id": payload.task_id, "reason_code": "SUPPLY_REPORT_UNCONFIRMED"})
+    if {entry.cover_type for entry in entries} != {"UPPER", "LOWER"}:
+        raise Conflict({"task_id": payload.task_id, "reason_code": "SUPPLY_REPORT_INCOMPLETE"})
+    if not any(entry.operation_id == payload.supply_report_operation_id for entry in entries):
         raise Conflict({"task_id": payload.task_id, "reason_code": "REFERENCE_CONFLICT"})
     task.completed_operation_id = ctx.operation_id
     task.state = "COMPLETED"
@@ -35,6 +46,13 @@ async def accept(ctx: CallbackContext, payload: TaskCompleted):
     return {"task_id": payload.task_id}
 
 
+async def recheck(ctx: CallbackContext, payload: TaskCompleted, original_response):
+    return Accepted(await accept(ctx, payload))
+
+
 handler = callback_operation(
-    "opening_machine.task.completed@v1", data=TaskCompleted, echo_keys=("task_id",)
+    "opening_machine.task.completed@v1",
+    data=TaskCompleted,
+    echo_keys=("task_id",),
+    recheck=recheck,
 )(accept)

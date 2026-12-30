@@ -1,0 +1,68 @@
+# 仅与 docker-compose.yml 叠加使用。单 API、单 MOCK，共用独立的回环网络。
+name: opening-mock
+
+x-opening-env: &opening-env
+  ENVIRONMENT: local
+  OPENING_ECS_LINES: '{"OPEN-MOCK-01":{"completion_device":"MOCK-CLOSE","pcs_per_board":2,"exception_notify":true,"report_carton_opened":true}}'
+  RELIABLE_TARGETS: '{"targets":{"wms-facts":{"protocol":"wms-facts","base_url":"http://127.0.0.1:8000"},"wms-decisions":{"protocol":"wms-decisions","base_url":"http://127.0.0.1:8000"},"wms-transport":{"protocol":"wms-transport","base_url":"http://127.0.0.1:8000"}}}'
+
+services:
+  postgres:
+    ports: !reset []
+  redis:
+    ports: !reset []
+  migrate:
+    env_file: !reset []
+    environment: *opening-env
+  # API 和 MOCK 同时重启时仍加入同一个网络命名空间。
+  opening-net:
+    image: nginx:1.27-alpine
+    command: sleep infinity
+    restart: unless-stopped
+    networks:
+      default:
+        aliases: [api]
+  api:
+    env_file: !reset []
+    environment: *opening-env
+    network_mode: service:opening-net
+  worker:
+    network_mode: service:opening-net
+    env_file: !reset []
+    environment: *opening-env
+  beat:
+    env_file: !reset []
+    environment: *opening-env
+  opening-ecs-mock:
+    extends:
+      file: docker-compose.yml
+      service: migrate
+    restart: unless-stopped
+    env_file: !reset []
+    environment: *opening-env
+    network_mode: service:opening-net
+    command: python -m scripts.opening_ecs_mock --prepare-line --state-file /tmp/ecs.json
+    volumes: [mockstate:/tmp]
+    depends_on:
+      api: {condition: service_healthy}
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - |
+          import urllib.request as http
+          http.urlopen("http://127.0.0.1:8000/ready", timeout=3)
+          http.urlopen("http://127.0.0.1:18081/api/v1/device/status", timeout=3)
+      interval: 5s
+  nginx:
+    ports: !override ["127.0.0.1:${OPENING_MOCK_PORT:-18080}:80"]
+    networks: [default, ingress]
+
+networks:
+  default:
+    internal: true
+  ingress: {}
+
+volumes:
+  mockstate:

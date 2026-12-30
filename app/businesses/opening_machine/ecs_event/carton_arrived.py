@@ -30,7 +30,7 @@ async def transit_arrived(ctx: EcsEventContext, payload: TransitArrival) -> None
 
 class CartonArrivedData(ArrivalIdentity):
     location: Literal["OP-WORK01", "OP-BUFFER01"]
-    buffer_no: Annotated[int, Field(strict=True, ge=1, le=1)] | None = None
+    buffer_no: Annotated[int, Field(strict=True, ge=1, le=4)] | None = None
 
 
 async def carton_arrived(ctx: EcsEventContext, payload: CartonArrivedData) -> None:
@@ -117,8 +117,22 @@ async def carton_arrived(ctx: EcsEventContext, payload: CartonArrivedData) -> No
         kind = "OPEN_CARTON"
     elif work and carton.state == "CACHED":
         kind = "MOVE_BACKWARD"
-    elif not work and carton.state == "AT_WORK":
-        kind = "CARTON_LOAD_REQUEST"
+    elif not work and carton.state in ("AT_WORK", "RESERVED"):
+        open_action = await ctx.session.scalar(
+            select(OpeningAction.id)
+            .join(OpeningTask, OpeningTask.task_id == OpeningAction.task_id)
+            .where(
+                OpeningTask.workline_code == line_code,
+                OpeningTask.state == "STARTED",
+                OpeningAction.kind == "OPEN_CARTON",
+                OpeningAction.carton_id == carton.carton_id,
+                OpeningAction.state.in_(("SENT", "APPLIED")),
+            )
+        )
+        if open_action is None:
+            ctx.note("OPENING_ACTION_NOT_ELIGIBLE", carton_id=carton.carton_id)
+            return
+        kind = "OPEN_CARTON"
     else:
         ctx.note("OPENING_ARRIVAL_SOURCE_CONFLICT", carton_id=carton.carton_id)
         return
@@ -136,32 +150,16 @@ async def carton_arrived(ctx: EcsEventContext, payload: CartonArrivedData) -> No
         )
         .with_for_update()
     )
-    # Existing installations echo the individual action code. v1.19 keeps the
-    # ARM01 identity across moves, including those on a later work order.
-    action = await ctx.session.scalar(
-        eligible.where(OpeningAction.command_code == payload.source_command_code)
-    )
-    if action is None:
-        origin = await ctx.session.scalar(
-            select(OpeningAction.id).where(
-                OpeningAction.kind == "OPEN_CARTON",
-                OpeningAction.task_id == carton.task_id,
-                OpeningAction.carton_id == carton.carton_id,
-                OpeningAction.request_data["source_command_code"].as_string()
-                == payload.source_command_code,
-            )
+    action = await ctx.session.scalar(eligible)
+    if (
+        action is None
+        or payload.source_command_code != carton.source_command_code
+        or action.request_data.get("source_command_code", carton.source_command_code)
+        != payload.source_command_code
+        or (
+            "issued_at_ms" in action.request_data
+            and ctx.timestamp < action.request_data["issued_at_ms"]
         )
-        if origin is not None:
-            # Never apply a delayed arrival from a previous visit. The ECS
-            # timestamp is frozen on retries. Ambiguous visits require review.
-            matches = (await ctx.session.scalars(eligible.limit(2))).all()
-            if len(matches) == 1:
-                candidate = matches[0]
-                issued = candidate.request_data.get("issued_at_ms")
-                if type(issued) is int and ctx.timestamp >= issued:
-                    action = candidate
-    if action is None or (
-        kind == "OPEN_CARTON" and action.command_code != carton.source_command_code
     ):
         ctx.note("OPENING_ACTION_NOT_ELIGIBLE", carton_id=carton.carton_id)
         return
@@ -181,23 +179,15 @@ async def carton_arrived(ctx: EcsEventContext, payload: CartonArrivedData) -> No
         ):
             ctx.note("OPENING_FINAL_CARTON_STAYS_AT_WORK", carton_id=carton.carton_id)
             return
-        if action.state == "APPLIED" and carton.source_command_code != action.command_code:
-            # Old settled loads retained their input source. Reserve the buffer
-            # until the worker verifies the original Result under the command lock.
-            if action.pending or (
-                carton.source_command_code is not None
-                and carton.source_command_code != action.request_data.get("source_command_code")
-            ):
-                ctx.note("OPENING_ARRIVAL_SOURCE_CONFLICT", carton_id=carton.carton_id)
-                return
-            action.request_data = {
-                **action.request_data,
-                "cache_arrived": True,
-                "settled_cache_arrival": True,
-            }
-            action.pending = True
-            task.pending = True
-            return
+        # Cache arrival supersedes the work position, including before Result consumption.
+        action.request_data = {**action.request_data, "work_arrived": False, "cache_arrived": True}
+        carton.location = "OP-BUFFER01"
+        carton.state = "CACHED"
+        if action.request_data.get("settled"):
+            action.pending = False
+            setattr(task, f"{carton.cover_type.lower()}_carton_id", carton.carton_id)
+        task.pending = True
+        return
     if kind == "MOVE_BACKWARD" and action.state == "APPLIED" and not action.pending:
         # An old worker could clear pending before arrival. A later load makes
         # this event a replay, even if the carton is now back in the buffer.
@@ -214,12 +204,11 @@ async def carton_arrived(ctx: EcsEventContext, payload: CartonArrivedData) -> No
         action.request_data = {**action.request_data, "work_arrived": True}
     elif kind == "OPEN_CARTON" or action.state == "SENT":
         # The event may arrive before the worker consumes the command Result.
-        arrival_flag = "work_arrived" if work else "cache_arrived"
-        action.request_data = {**action.request_data, arrival_flag: True}
+        action.request_data = {**action.request_data, "work_arrived": True}
     else:
         carton.location = payload.location
         carton.state = "AT_WORK" if work else "CACHED"
-        carton.source_command_code = action.command_code
+        action.request_data = {**action.request_data, "work_arrived": True}
         setattr(task, f"{carton.cover_type.lower()}_carton_id", carton.carton_id)
     task.pending = True
 

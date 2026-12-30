@@ -21,7 +21,7 @@ from app.reliable.lifecycle import transaction_limits
 from app.transactions import after_commit
 
 from .contracts import PauseReason, ResultEnvelope
-from .protocol import OPERATION
+from .protocol import NG_DECISION, OPERATION
 
 ACK = {"code": 200, "message": "ACK"}
 
@@ -86,6 +86,8 @@ async def receive_ecs_result(
         .with_for_update()
         .execution_options(populate_existing=True)
     )
+    if command is not None and command.task_type == NG_DECISION:
+        return reply(404, "COMMAND_NOT_FOUND")
     if command is None or command.device_code != envelope.device_code:
         return replace(
             reply(404, "COMMAND_NOT_FOUND"),
