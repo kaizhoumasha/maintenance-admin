@@ -19,7 +19,7 @@ from app.models import (
 from app.services.queries.common import as_utc, paginate_items
 
 
-def _lifecycle(actions: list[RackAction]) -> dict[str, Any]:
+def _lifecycle(actions: list[RackAction], task: TransportTask | None = None) -> dict[str, Any]:
     if not actions:
         return {"relation": "NOT_RECORDED", "type": "UNKNOWN"}
     if len(actions) != 1:
@@ -29,12 +29,31 @@ def _lifecycle(actions: list[RackAction]) -> dict[str, Any]:
     lifecycle = kinds.get(action.kind)
     if lifecycle is None:
         return {"relation": "NOT_RECORDED", "type": "UNKNOWN"}
+
+    action_target = getattr(action, "target", None)
+    action_source = getattr(action, "source", None)
+    target = action_target if isinstance(action_target, dict) else None
+    source = action_source if isinstance(action_source, dict) else None
+    task_frozen = getattr(task, "frozen", None) if task is not None else None
+    frozen = task_frozen if isinstance(task_frozen, dict) else None
+    rack_id = next(
+        (
+            value.get("rack_id")
+            for value in (target, source, frozen)
+            if isinstance(value, dict) and value.get("rack_id")
+        ),
+        None,
+    )
     return {
         "relation": "MATCHED",
         "type": lifecycle,
-        "rack_id": (action.target or {}).get("rack_id")
-        if isinstance(action.target, dict)
-        else None,
+        "rack_id": rack_id,
+        "source": source or (frozen or {}).get("source"),
+        "target": target or (frozen or {}).get("target"),
+        "actual_position": getattr(action, "actual_position", None),
+        "position_observation": getattr(action, "position_observation", None),
+        "acceptance_basis": getattr(action, "acceptance_basis", None),
+        "accepted_at_ms": getattr(action, "accepted_at_ms", None),
         "dispatch_job_id": action.job_id,
         "dispatch_action_id": action.id,
         "dispatch_action_kind": action.kind,
@@ -120,12 +139,12 @@ async def list_transports(session: AsyncSession, params):
             task
             for task in tasks
             if task.kind.startswith("RACK_")
-            and _lifecycle(by_task.get(task.transport_task_id, [])).get("type")
+            and _lifecycle(by_task.get(task.transport_task_id, []), task).get("type")
             == params.rack_lifecycle_type
         ]
     items = []
     for task in tasks:
-        item = _summary(task, _lifecycle(by_task.get(task.transport_task_id, [])))
+        item = _summary(task, _lifecycle(by_task.get(task.transport_task_id, []), task))
         item["sort_at"] = as_utc(task.created_at)
         item["visibility_at"] = as_utc(task.created_at)
         items.append(item)
@@ -160,7 +179,7 @@ async def get_transport(session: AsyncSession, transport_task_id: str) -> dict[s
         .where(TransportHttpExchange.transport_task_id == transport_task_id)
         .order_by(TransportHttpExchange.started_at.desc())
     )
-    lifecycle = _lifecycle(actions)
+    lifecycle = _lifecycle(actions, task)
     response = None
     if exchange is not None:
         response = {
