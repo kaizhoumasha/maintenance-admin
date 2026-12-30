@@ -13,17 +13,39 @@ from app.models import ReliableDeliveryAttempt, ReliableMessage
 from tests.helpers import EcsMove, ecs_status_document, loopback_app, simulator_sender
 
 
-@pytest.mark.parametrize("owner", ["coarse_sorting", "xray"])
-async def test_coarse_command_waits_for_fresh_idle_and_sends_original(ecs, owner):
+@pytest.mark.parametrize("owner", ["coarse_sorting", "opening_machine", "xray"])
+async def test_dispatch_checks_fresh_status_by_owner_and_sends_original(ecs, owner):
     peer = FastAPI()
-    states = iter(("RUNNING", None, "IDLE"))
+    if owner == "opening_machine":
+        checks = [
+            ("ERROR", True, ["MOVE"], "DEVICE_NOT_IDLE"),
+            (None, False, None, "DEVICE_STATUS_UNAVAILABLE"),
+            ("IDLE", True, [], "DEVICE_COMMAND_UNSUPPORTED"),
+            ("IDLE", True, None, "DEVICE_COMMAND_UNSUPPORTED"),
+            ("IDLE", True, ["PICK_AND_PUT"], "DEVICE_COMMAND_UNSUPPORTED"),
+            ("IDLE", False, ["MOVE"], "DEVICE_NOT_IDLE"),
+        ]
+    elif owner == "coarse_sorting":
+        checks = [
+            ("RUNNING", True, [], "DEVICE_NOT_IDLE"),
+            (None, False, None, "DEVICE_STATUS_UNAVAILABLE"),
+        ]
+    else:
+        checks = []
+    supported = ["OTHER", "MOVE"] if owner == "opening_machine" else []
+    states = iter([*checks, ("IDLE", True, supported, None)])
     requests = []
 
     @peer.get("/api/v1/device/status")
     async def status(device_code: str):
         requests.append(("status", device_code))
-        state = next(states)
-        return {"devices": []} if state is None else ecs_status_document(device_code, status=state)
+        state, online, commands, _ = next(states)
+        if state is None:
+            return {"devices": []}
+        document = ecs_status_document(device_code, status=state)
+        document["devices"][0]["state"]["is_online"] = online
+        document["devices"][0]["device"]["supported_commands"] = commands
+        return document
 
     @peer.post("/api/v1/device/command")
     async def command(request: Request):
@@ -45,15 +67,16 @@ async def test_coarse_command_waits_for_fresh_idle_and_sends_original(ecs, owner
         now = datetime.now(UTC)
         async with simulator_sender(ecs, (origin,)) as sender:
             sender.clock = sender.store.clock = lambda: now
-            for checks in range(1, 3) if owner == "coarse_sorting" else ():
+            for count, (*_, reason) in enumerate(checks, 1):
                 assert await sender.tick(maintain=False) == 1
                 await asyncio.gather(*sender.inflight)
-                assert requests == [("status", "D1")] * checks
+                assert requests == [("status", "D1")] * count
                 async with ecs.factory() as session:
                     item = await session.get(ReliableMessage, original.message_id)
                     assert item.status == "PENDING"
                     assert item.attempts == item.not_received_count == 0
                     assert item.dispatch_started_at is None
+                    assert item.pause_reason == reason
                     assert not await session.scalar(
                         select(ReliableDeliveryAttempt.id).where(
                             ReliableDeliveryAttempt.message_id == item.id
@@ -66,7 +89,9 @@ async def test_coarse_command_waits_for_fresh_idle_and_sends_original(ecs, owner
             await asyncio.gather(*sender.inflight)
 
         assert [kind for kind, _ in requests] == (
-            ["status", "status", "status", "command"] if owner == "coarse_sorting" else ["command"]
+            ["status"] * (len(checks) + 1) + ["command"]
+            if owner in {"coarse_sorting", "opening_machine"}
+            else ["command"]
         )
         assert json.loads(requests[-1][1])["command_code"] == original.command_code
         async with ecs.factory() as session:

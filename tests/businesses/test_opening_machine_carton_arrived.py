@@ -3,6 +3,7 @@ from contextlib import AsyncExitStack
 from types import SimpleNamespace
 
 import pytest
+from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -57,6 +58,7 @@ def _context(session, notes, role="WORK"):
 @pytest.mark.asyncio
 async def test_carton_arrived_at_work_updates_location_and_task_binding():
     carton = SimpleNamespace(
+        source_command_code="move-1",
         carton_id="C-001",
         barcode="BC-001",
         cover_type="UPPER",
@@ -115,6 +117,168 @@ async def test_carton_arrived_at_buffer_requires_buffer_number():
     assert notes == [("OPENING_CARTON_BUFFER_NUMBER_MISSING", {"carton_id": "C-002"})]
 
 
+@pytest.mark.parametrize("buffer_no", [1, 2, 3, 4])
+def test_carton_arrived_accepts_each_contract_buffer_number(buffer_no):
+    payload = CartonArrivedData(
+        location="OP-BUFFER01",
+        carton_id="C-BUFFER",
+        cover_type="UPPER",
+        barcode="BC-BUFFER",
+        source_command_code="move-buffer",
+        buffer_no=buffer_no,
+    )
+
+    assert payload.buffer_no == buffer_no
+
+
+@pytest.mark.parametrize("buffer_no", [0, 5])
+def test_carton_arrived_rejects_buffer_number_outside_contract(buffer_no):
+    with pytest.raises(ValidationError):
+        CartonArrivedData(
+            location="OP-BUFFER01",
+            carton_id="C-BUFFER",
+            cover_type="UPPER",
+            barcode="BC-BUFFER",
+            source_command_code="move-buffer",
+            buffer_no=buffer_no,
+        )
+
+
+@pytest.mark.asyncio
+async def test_carton_arrived_rejects_buffer_number_at_work():
+    notes = []
+    await carton_arrived(
+        _context(
+            _Session(
+                SimpleNamespace(
+                    carton_id="C-WORK",
+                    barcode="BC-WORK",
+                    cover_type="UPPER",
+                    location="OP-WORK01",
+                    state="AT_WORK",
+                    task_id="TASK-WORK",
+                )
+            ),
+            notes,
+        ),
+        CartonArrivedData(
+            location="OP-WORK01",
+            carton_id="C-WORK",
+            cover_type="UPPER",
+            barcode="BC-WORK",
+            source_command_code="move-work",
+            buffer_no=1,
+        ),
+    )
+
+    assert notes == [("OPENING_CARTON_BUFFER_NUMBER_UNEXPECTED", {"carton_id": "C-WORK"})]
+
+
+@pytest.mark.asyncio
+async def test_open_carton_settlement_can_move_the_carton_to_buffer():
+    carton = SimpleNamespace(
+        carton_id="C-OPEN",
+        barcode="BC-OPEN",
+        cover_type="UPPER",
+        location="OP-WORK01",
+        state="AT_WORK",
+        task_id="TASK-OPEN",
+        source_command_code="pick-command",
+    )
+    action = _applied("TASK-OPEN", "C-OPEN", "OPEN_CARTON", "open-command")
+    action.request_data = {"settled": True, "source_command_code": "pick-command"}
+    task = SimpleNamespace(
+        upper_carton_id=None,
+        lower_carton_id=None,
+        pending=False,
+        upper_processed_qty=5,
+        lower_processed_qty=0,
+        upper_qty=5,
+        lower_qty=5,
+        requested_sets=5,
+    )
+    notes = []
+
+    await carton_arrived(
+        _context(_Session(carton, 1, action, task), notes, role="REMAINING_BUFFER"),
+        CartonArrivedData(
+            location="OP-BUFFER01",
+            carton_id="C-OPEN",
+            cover_type="UPPER",
+            barcode="BC-OPEN",
+            source_command_code="pick-command",
+            buffer_no=1,
+        ),
+    )
+
+    assert (carton.location, carton.state) == ("OP-BUFFER01", "CACHED")
+    assert task.upper_carton_id == "C-OPEN"
+    assert task.pending is True
+    assert notes == []
+
+
+@pytest.mark.asyncio
+async def test_carton_arrived_at_buffer_does_not_consume_legacy_load_action():
+    carton = SimpleNamespace(
+        carton_id="C-LEGACY",
+        barcode="BC-LEGACY",
+        cover_type="UPPER",
+        location="OP-WORK01",
+        state="AT_WORK",
+        task_id="TASK-LEGACY",
+    )
+    notes = []
+
+    await carton_arrived(
+        _context(_Session(carton, None), notes, role="REMAINING_BUFFER"),
+        CartonArrivedData(
+            location="OP-BUFFER01",
+            carton_id="C-LEGACY",
+            cover_type="UPPER",
+            barcode="BC-LEGACY",
+            source_command_code="legacy-load",
+            buffer_no=1,
+        ),
+    )
+
+    assert (carton.location, carton.state) == ("OP-WORK01", "AT_WORK")
+    assert notes == [("OPENING_ACTION_NOT_ELIGIBLE", {"carton_id": "C-LEGACY"})]
+
+
+@pytest.mark.asyncio
+async def test_move_backward_arrival_records_evidence_before_result():
+    carton = SimpleNamespace(
+        source_command_code="move-event",
+        carton_id="C-MOVE-EVENT",
+        barcode="BC-MOVE-EVENT",
+        cover_type="UPPER",
+        location="OP-BUFFER01",
+        state="CACHED",
+        task_id="TASK-MOVE-EVENT",
+    )
+    action = _applied("TASK-MOVE-EVENT", "C-MOVE-EVENT", "MOVE_BACKWARD", "move-event")
+    action.state = "SENT"
+    action.pending = False
+    task = SimpleNamespace(upper_carton_id=None, lower_carton_id=None, pending=False)
+    notes = []
+
+    await carton_arrived(
+        _context(_Session(carton, action, task), notes),
+        CartonArrivedData(
+            location="OP-WORK01",
+            carton_id="C-MOVE-EVENT",
+            cover_type="UPPER",
+            barcode="BC-MOVE-EVENT",
+            source_command_code="move-event",
+        ),
+    )
+
+    assert (carton.location, carton.state) == ("OP-BUFFER01", "CACHED")
+    assert action.request_data == {"work_arrived": True}
+    assert task.pending is True
+    assert notes == []
+
+
 @pytest.mark.asyncio
 async def test_carton_arrived_identity_conflict_is_acknowledged_without_mutation():
     carton = SimpleNamespace(
@@ -170,7 +334,12 @@ async def test_carton_arrived_persists_cache_state_in_database(tmp_path, sqlite_
 
         async with session_factory.begin() as session:
             session.add(_line())
-            session.add(_applied("TASK-CACHE", "C-CACHE", "CARTON_LOAD_REQUEST", "pick-cache"))
+            action = _applied("TASK-CACHE", "C-CACHE", "OPEN_CARTON", "open-cache")
+            action.request_data = {
+                "settled": True,
+                "source_command_code": "open-cache",
+            }
+            session.add(action)
             session.add(
                 OpeningTask(
                     id="task-row-cache",
@@ -188,7 +357,7 @@ async def test_carton_arrived_persists_cache_state_in_database(tmp_path, sqlite_
             session.add(
                 OpeningCarton(
                     id="carton-row-cache",
-                    source_command_code="pick-cache",
+                    source_command_code="open-cache",
                     carton_id="C-CACHE",
                     task_id="TASK-CACHE",
                     product_code="548",
@@ -209,7 +378,7 @@ async def test_carton_arrived_persists_cache_state_in_database(tmp_path, sqlite_
                     carton_id="C-CACHE",
                     cover_type="UPPER",
                     barcode="BC-CACHE",
-                    source_command_code="pick-cache",
+                    source_command_code="open-cache",
                     buffer_no=1,
                 ),
             )
@@ -224,7 +393,7 @@ async def test_carton_arrived_persists_cache_state_in_database(tmp_path, sqlite_
 
         assert carton.location == "OP-BUFFER01"
         assert carton.state == "CACHED"
-        assert carton.source_command_code == "pick-cache"
+        assert carton.source_command_code == "open-cache"
         assert task.pending is True
         assert task.upper_carton_id == "C-CACHE"
         assert notes == []
@@ -350,6 +519,7 @@ async def test_postgres_carton_arrived_serializes_same_location_callbacks(pg_url
                     ),
                     OpeningCarton(
                         id="carton-concurrent-1",
+                        source_command_code="pick-1",
                         carton_id="C-CONCURRENT-1",
                         task_id="TASK-CONCURRENT-1",
                         product_code="548",
@@ -361,6 +531,7 @@ async def test_postgres_carton_arrived_serializes_same_location_callbacks(pg_url
                     ),
                     OpeningCarton(
                         id="carton-concurrent-2",
+                        source_command_code="pick-2",
                         carton_id="C-CONCURRENT-2",
                         task_id="TASK-CONCURRENT-2",
                         product_code="548",
@@ -383,7 +554,7 @@ async def test_postgres_carton_arrived_serializes_same_location_callbacks(pg_url
                         carton_id=carton_id,
                         cover_type="UPPER" if carton_id.endswith("1") else "LOWER",
                         barcode=barcode,
-                        source_command_code=f"move-{task_id}",
+                        source_command_code=f"pick-{task_id[-1]}",
                     ),
                 )
             return notes

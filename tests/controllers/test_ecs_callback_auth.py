@@ -22,7 +22,10 @@ async def test_signed_device_rejects_forged_and_expired_callbacks_before_receipt
     monkeypatch.setattr(
         get_settings(),
         "ECS_CALLBACK_SIGNERS",
-        {device: CallbackSigner(app_id="peer", app_secret=secret)},
+        {
+            device: CallbackSigner(app_id="peer", app_secret=secret),
+            "OTHER": CallbackSigner(app_id="peer", app_secret=secrets.token_hex(32)),
+        },
     )
     raw = json.dumps(
         dict(device_code=device, timestamp=1, event_type="TEST_EVENT", data={})
@@ -30,9 +33,9 @@ async def test_signed_device_rejects_forged_and_expired_callbacks_before_receipt
         else dict(device_code=device, command_code="unknown", finish_time=1, result="SUCCESS")
     ).encode()
 
-    def signed(stamp):
+    def signed(stamp, body=raw):
         digest = hmac.digest(
-            secret.encode(), f"peer\n{stamp}\n{path}\n".encode() + raw, "sha256"
+            secret.encode(), f"peer\n{stamp}\n{path}\n".encode() + body, "sha256"
         ).hex()
         return {"X-App-Id": "peer", "X-Timestamp": str(stamp), "X-Signature": digest}
 
@@ -44,6 +47,14 @@ async def test_signed_device_rejects_forged_and_expired_callbacks_before_receipt
         ({**signed(now), "X-App-Id": "wrong"}, raw),
     ):
         assert (await callback_client.post(path, content=body, headers=headers)).status_code == 403
+    other = raw.replace(b"SIGNED-TEST", b"OTHER")
+    assert (
+        await callback_client.post(path, content=other, headers=signed(now, other))
+    ).status_code == 403
+    headers = signed(now)
+    for name, value in headers.items():
+        duplicate = [*headers.items(), (name.lower(), value)]
+        assert (await callback_client.post(path, content=raw, headers=duplicate)).status_code == 403
     for _ in range(2):
         result = await callback_client.post(path, content=raw, headers=signed(now))
         assert result.status_code == (200 if route == "event" else 404)

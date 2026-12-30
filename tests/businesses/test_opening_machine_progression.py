@@ -12,7 +12,6 @@ from app.businesses.opening_machine.ecs_event.scan_completed import (
 from app.businesses.opening_machine.models import OpeningCarton
 from app.businesses.opening_machine.request.opening_machine_task_started_v1 import TaskStarted
 from app.businesses.opening_machine.service import OpeningMachineService
-from app.integrations.ecs_command import UnsupportedEcsCommand
 
 
 def _service(*args):
@@ -22,7 +21,6 @@ def _service(*args):
             "OPEN-LINE-01": LineContract(
                 completion_device="OP-BUFFER01",
                 pcs_per_board=2,
-                load_contract="OPEN_ONLY_THEN_LOAD_RESULT_AFTER_TRANSFER",
                 exception_notify=True,
             )
         },
@@ -35,11 +33,13 @@ class _Session:
         self.line = line or SimpleNamespace(
             line_code="OPEN-LINE-01", device_bindings={}, position_bindings={}
         )
+        self.line.id = 1
         self.line.device_bindings = {
             "ARM01": "OP-ARM01",
             "ARM02": "OP-ARM02",
             "CARTON_SCAN": "OP-STATION_SCAN1",
             "NG_BUFFER": "OP-NG",
+            "BEFORE_WORK": "OP-ROLL",
             "WORK": "OP-WORK01",
             "REMAINING_BUFFER": "OP-BUFFER01",
             **self.line.device_bindings,
@@ -61,8 +61,17 @@ class _Session:
         return self
 
     async def execute(self, query):
+        if query.column_descriptions[0]["name"] == "work_line_id":
+            rows = [(1, code, "http://ecs.test") for code in self.line.device_bindings.values()]
+            if query.column_descriptions[-1]["name"] == "device_bindings":
+                return [(*row, self.line.device_bindings) for row in rows]
+            return rows
         return SimpleNamespace(
-            all=lambda: [SimpleNamespace(id=self.task.task_id, workline_code="OPEN-LINE-01")]
+            all=lambda: [
+                SimpleNamespace(
+                    id=self.task.task_id, workline_code="OPEN-LINE-01", state=self.task.state
+                )
+            ]
         )
 
     async def scalars(self, query):
@@ -84,7 +93,33 @@ class _Session:
 
 
 @pytest.mark.asyncio
-async def test_scan_pending_selects_queued_task_and_sends_started_intent():
+async def test_scan_pending_selects_queued_task_and_sends_started_intent(monkeypatch):
+    from app.integrations import ecs_status
+
+    async def status(origin):
+        return SimpleNamespace(
+            devices=[
+                SimpleNamespace(
+                    device=SimpleNamespace(
+                        device_code=code,
+                        supported_commands=(
+                            "PICK_AND_PUT",
+                            "OPEN_CARTON",
+                            "MOVE_BACKWARD",
+                            "TASK_COMPLETED",
+                        ),
+                        supported_events=(
+                            "CARTON_ARRIVED",
+                            "SCAN_COMPLETED",
+                            "REJECTED_CARTON_REMOVED",
+                        ),
+                    )
+                )
+                for code in _Session(task).line.device_bindings.values()
+            ]
+        )
+
+    monkeypatch.setattr(ecs_status, "query", status)
     task = SimpleNamespace(
         task_id="OPEN-001",
         workline_code="OPEN-LINE-01",
@@ -196,7 +231,7 @@ async def test_scan_pending_reads_positions_into_pick_and_put_intent(follow_up):
     assert await service.scan_pending() == 1
     assert sent["device_code"] == "OP-ARM01"
     assert sent["source_event_receipt_id"] == 101
-    assert sent["trigger_result"] is None
+    assert "trigger_result" not in sent
     assert sent["command"].source.location_id == ("STATION_B" if follow_up else "STATION_A")
     assert sent["command"].target.location_id == "STATION_INPUT01"
     assert "carton_id" not in sent["command"].model_dump()
@@ -385,14 +420,15 @@ async def test_scan_pending_moves_cached_carton_after_work_position_is_empty():
         location="OP-BUFFER01",
         state="CACHED",
     )
-    cached.source_command_code = "load-cmd-1"
+    cached.source_command_code = "pick-cmd-1"
     owner = _progress_task(cached.task_id)
     owner.upper_processed_qty = 2
     load = SimpleNamespace(
         id="load-1",
         task_id=owner.task_id,
+        kind="OPEN_CARTON",
         state="APPLIED",
-        command_code=cached.source_command_code,
+        command_code="open-cmd-1",
         pending=False,
         request_data=dict(
             task_id=owner.task_id,
@@ -400,6 +436,8 @@ async def test_scan_pending_moves_cached_carton_after_work_position_is_empty():
             product_code=owner.product_code,
             cover_type=cached.cover_type,
             planned_qty=2,
+            source_command_code=cached.source_command_code,
+            settled=True,
         ),
     )
 
@@ -413,7 +451,7 @@ async def test_scan_pending_moves_cached_carton_after_work_position_is_empty():
 
     session = CacheSession(task, line, None, cached)
     result = SimpleNamespace(
-        task_type="CARTON_LOAD_REQUEST", needs_reconciliation=False, result={"result": "SUCCESS"}
+        task_type="OPEN_CARTON", needs_reconciliation=False, result={"result": "SUCCESS"}
     )
     created = {}
 
@@ -474,14 +512,12 @@ async def test_scan_pending_does_not_request_arm01_when_work_carton_is_available
     )
 
     assert await service.scan_pending() == 1
-    (request,) = created
-    assert request["device_code"] == "OP-ARM02"
-    assert request["command"].carton_id == "WORK-001"
-    assert task.upper_carton_id == "WORK-001"
+    assert created == []
+    assert task.upper_carton_id is None
 
 
 @pytest.mark.asyncio
-async def test_scan_pending_sends_carton_load_request_with_exact_plan():
+async def test_scan_pending_does_not_create_an_open_carton_for_existing_work_stock():
     task = _progress_task("OPEN-LOAD-001")
     task.upper_qty = 5
     task.upper_processed_qty = 0
@@ -517,22 +553,12 @@ async def test_scan_pending_sends_carton_load_request_with_exact_plan():
     )
 
     assert await service.scan_pending() == 1
-    assert created["device_code"] == "OP-ARM02"
-    assert created["command"].planned_qty == 5
-    assert created["command"].max_get_layers == 3
-    assert created["command"].source_command_code == "pick-cmd-1"
-    assert (
-        next(
-            value
-            for value in session.added
-            if getattr(value, "kind", None) == "CARTON_LOAD_REQUEST"
-        ).request_data["planned_qty"]
-        == 5
-    )
+    assert created == {}
+    assert not any(getattr(value, "kind", None) == "OPEN_CARTON" for value in session.added)
 
 
 @pytest.mark.asyncio
-async def test_carton_load_request_uses_next_sequence_for_repeated_loads():
+async def test_scan_pending_does_not_schedule_repeated_open_cartons():
     task = _progress_task("OPEN-LOAD-SEQUENCE")
     task.upper_qty = 10
     task.upper_processed_qty = 0
@@ -564,14 +590,11 @@ async def test_carton_load_request_uses_next_sequence_for_repeated_loads():
     )
 
     assert await service.scan_pending() == 1
-    action = next(
-        value for value in session.added if getattr(value, "kind", None) == "CARTON_LOAD_REQUEST"
-    )
-    assert action.sequence_no == 3
+    assert not any(getattr(value, "kind", None) == "OPEN_CARTON" for value in session.added)
 
 
 @pytest.mark.asyncio
-async def test_unsupported_load_cannot_reopen_an_already_open_carton():
+async def test_scan_pending_does_not_reopen_an_already_open_carton():
     task = _progress_task("OPEN-LOAD-LEGACY")
     task.upper_qty = 5
     line = _progress_line(task)
@@ -592,8 +615,6 @@ async def test_unsupported_load_cannot_reopen_an_already_open_carton():
 
     async def create(session, **kwargs):
         commands.append(kwargs["command"])
-        if len(commands) == 1:
-            raise UnsupportedEcsCommand("legacy route only accepts OPEN_CARTON")
         return SimpleNamespace(command_code="legacy-open-carton")
 
     service = _service(
@@ -606,166 +627,8 @@ async def test_unsupported_load_cannot_reopen_an_already_open_carton():
     )
 
     assert await service.scan_pending() == 1
-    assert [type(command).__name__ for command in commands] == ["CartonLoadRequest"]
-    assert task.wait_reason == "LOAD_COMMAND_UNSUPPORTED"
+    assert commands == []
     assert task.pending and not session.added
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("target,settled", [(5, 5), (2, 0)])
-async def test_carton_load_result_respects_remaining_demand(target, settled):
-    task = _progress_task("OPEN-LOAD-002")
-    task.upper_qty = target
-    task.upper_processed_qty = 0
-    carton = OpeningCarton(
-        id="carton-row-load-2",
-        carton_id="WORK-LOAD-002",
-        task_id=task.task_id,
-        product_code="548",
-        cover_type="UPPER",
-        barcode="BC-LOAD-002",
-        available_pcs=12,
-        location="OP-WORK01",
-        state="AT_WORK",
-    )
-    action = SimpleNamespace(
-        task_id=task.task_id,
-        kind="CARTON_LOAD_REQUEST",
-        state="SENT",
-        carton_id=carton.carton_id,
-        command_code="load-cmd-2",
-        sequence_no=1,
-        action_ref="OPEN-LOAD-002:CARTON_LOAD_REQUEST:WORK-LOAD-002:5",
-        device_code="OP-ARM02",
-        request_data={
-            "task_id": task.task_id,
-            "carton_id": carton.carton_id,
-            "product_code": "548",
-            "cover_type": "UPPER",
-            "planned_qty": 5,
-            "max_get_layers": 3,
-            "source_command_code": task.task_id,
-        },
-        pending=False,
-    )
-
-    class _LoadResultSession(_Session):
-        async def scalar(self, query):
-            self._scalar_calls += 1
-            if self._scalar_calls == 1:
-                return self.action
-            return carton
-
-    session = _LoadResultSession(task, line=_progress_line(task), action=action)
-
-    async def get_command(*args, **kwargs):
-        return SimpleNamespace(
-            task_type="CARTON_LOAD_REQUEST",
-            command_code=action.command_code,
-            applied_result_id="load-result-2",
-            result={"result": "SUCCESS"},
-        )
-
-    service = _service(
-        SimpleNamespace(
-            session_factory=lambda: session,
-            ecs=SimpleNamespace(get_command=get_command),
-            wms=SimpleNamespace(),
-        ),
-        TaskStarted,
-    )
-
-    assert await service.scan_pending() == 1
-    assert carton.available_pcs == 12 - settled
-    assert carton.state == "AT_WORK"
-    assert task.upper_processed_qty == settled
-    assert action.pending is (settled == 0)
-
-
-@pytest.mark.asyncio
-async def test_replayed_carton_load_result_does_not_decrement_again():
-    task = _progress_task("OPEN-LOAD-IDEMPOTENT")
-    task.upper_qty = 10
-    carton = OpeningCarton(
-        id="carton-row-idempotent",
-        carton_id="WORK-IDEMPOTENT",
-        task_id=task.task_id,
-        product_code="548",
-        cover_type="UPPER",
-        barcode="BC-IDEMPOTENT",
-        available_pcs=12,
-        location="OP-WORK01",
-        state="AT_WORK",
-    )
-    action = SimpleNamespace(
-        task_id=task.task_id,
-        kind="CARTON_LOAD_REQUEST",
-        state="SENT",
-        carton_id=carton.carton_id,
-        command_code="load-cmd-idempotent",
-        sequence_no=1,
-        action_ref="OPEN-LOAD-IDEMPOTENT:CARTON_LOAD_REQUEST:WORK-IDEMPOTENT:5",
-        device_code="OP-ARM02",
-        request_data={"cover_type": "UPPER", "planned_qty": 5},
-        pending=False,
-    )
-    line = _progress_line(task)
-    line.device_bindings["ARM02"] = "OP-ARM02"
-
-    class _ReplaySession(_CartonProgressSession):
-        def __init__(self):
-            super().__init__(task, line, first_carton=carton)
-            self.action = action
-
-        async def scalar(self, query):
-            self._scalar_calls += 1
-            if "max(" in str(query):
-                return 2
-            if self._scalar_calls == 1:
-                return self.action
-            if self._scalar_calls == 2:
-                return carton
-            return None
-
-    sessions = []
-
-    def session_factory():
-        session = _ReplaySession()
-        sessions.append(session)
-        return session
-
-    async def get_command(*args, **kwargs):
-        return SimpleNamespace(
-            task_type="CARTON_LOAD_REQUEST",
-            command_code=action.command_code,
-            applied_result_id="load-result-idempotent",
-            result={"result": "SUCCESS"},
-        )
-
-    async def create(session, **kwargs):
-        return SimpleNamespace(command_code="next-load")
-
-    service = _service(
-        SimpleNamespace(
-            session_factory=session_factory,
-            ecs=SimpleNamespace(get_command=get_command, create=create),
-            wms=SimpleNamespace(),
-        ),
-        TaskStarted,
-    )
-
-    assert await service.scan_pending() == 1
-    assert carton.available_pcs == 7
-    assert task.upper_processed_qty == 5
-    assert action.pending is False
-
-    # The replayed action is ignored and a new load action is scheduled for the
-    # remaining quantity. The old five pieces are never deducted again.
-    assert await service.scan_pending() == 1
-    assert carton.available_pcs == 7
-    assert task.upper_processed_qty == 5
-    assert len(sessions[-1].added) == 1
-    assert sessions[-1].added[0].sequence_no == 2
 
 
 @pytest.mark.asyncio
@@ -810,6 +673,267 @@ async def test_move_backward_result_waits_for_carton_arrived():
     assert created == []
     assert task.pending is True
     assert action.state == "APPLIED"
+
+
+@pytest.mark.parametrize("arrival_first", [True, False])
+async def test_move_backward_closes_cached_carton_without_recounting(arrival_first):
+    task = _progress_task("OPEN-MOVE-CLOSE-001")
+    task.upper_processed_qty = 0
+    task.lower_processed_qty = 0
+    line = _progress_line(task)
+    carton = OpeningCarton(
+        id="carton-row-move-close",
+        carton_id="CACHED-CLOSE-001",
+        task_id="OLD-TASK",
+        product_code="548",
+        cover_type="UPPER",
+        barcode="BC-CLOSE-001",
+        available_pcs=7,
+        location="OP-BUFFER01",
+        state="CACHED",
+        source_command_code="pick-command",
+    )
+    action = SimpleNamespace(
+        task_id=task.task_id,
+        kind="MOVE_BACKWARD",
+        state="SENT" if arrival_first else "APPLIED",
+        carton_id=carton.carton_id,
+        command_code="move-close-1",
+        sequence_no=0,
+        action_ref="OPEN-MOVE-CLOSE-001:MOVE_BACKWARD:CACHED-CLOSE-001",
+        device_code="OP-BUFFER01",
+        pending=not arrival_first,
+        request_data={"work_arrived": True},
+    )
+
+    class MoveSession(_CartonProgressSession):
+        async def scalar(self, query):
+            name = query.column_descriptions[0]["name"]
+            if name == "OpeningAction":
+                return action
+            if name == "OpeningCarton":
+                return carton
+            return await super().scalar(query)
+
+    session = MoveSession(task, line, first_carton=carton)
+
+    async def get_command(*args, **kwargs):
+        return SimpleNamespace(
+            command_code=action.command_code,
+            applied_result_id="move-close-result",
+            result={"result": "SUCCESS"},
+        )
+
+    service = _service(
+        SimpleNamespace(
+            session_factory=lambda: session,
+            ecs=SimpleNamespace(get_command=get_command),
+            wms=SimpleNamespace(),
+        ),
+        TaskStarted,
+    )
+
+    assert await service.scan_pending() == 1
+    assert (carton.location, carton.state, carton.available_pcs) == (
+        "OP-WORK01",
+        "AT_WORK",
+        7,
+    )
+    assert carton.source_command_code == "pick-command"
+    assert action.pending is False
+    assert task.upper_processed_qty == 0
+    assert task.upper_carton_id == carton.carton_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "kind,request_data,expected",
+    [
+        (
+            "OPEN_CARTON",
+            {
+                "settled": True,
+                "settled_qty": 4,
+                "planned_qty": 5,
+                "cover_type": "UPPER",
+            },
+            False,
+        ),
+        (
+            "MOVE_BACKWARD",
+            {"work_arrived": False},
+            False,
+        ),
+        (
+            "OPEN_CARTON",
+            {
+                "settled": True,
+                "settled_qty": 5,
+                "planned_qty": 5,
+                "cover_type": "UPPER",
+                "work_arrived": True,
+            },
+            True,
+        ),
+    ],
+)
+async def test_supply_confirmation_requires_final_carton_action_state(kind, request_data, expected):
+    task = _progress_task("OPEN-SUPPLY-CLOSE-001")
+    task.upper_processed_qty = 5
+    task.lower_processed_qty = 0
+    task.upper_qty = 5
+    task.lower_qty = 1
+    carton = OpeningCarton(
+        id="carton-supply-close",
+        carton_id="CARTON-SUPPLY-CLOSE",
+        task_id=task.task_id,
+        product_code=task.product_code,
+        cover_type="UPPER",
+        barcode="BC-SUPPLY-CLOSE",
+        available_pcs=5,
+        location="OP-WORK01",
+        state="AT_WORK",
+        source_command_code="command-supply-close",
+    )
+    action = SimpleNamespace(
+        id="action-supply-close",
+        task_id=task.task_id,
+        kind=kind,
+        state="APPLIED",
+        pending=False,
+        command_code="command-supply-close",
+        carton_id=carton.carton_id,
+        request_data=request_data,
+    )
+
+    class SupplySession:
+        def __init__(self):
+            self.calls = 0
+
+        async def scalar(self, query):
+            self.calls += 1
+            return None if self.calls == 1 else carton
+
+        async def scalars(self, query):
+            return [action]
+
+    async def get_command(*args, **kwargs):
+        return SimpleNamespace(
+            needs_reconciliation=False,
+            result={"result": "SUCCESS"},
+        )
+
+    service = _service(
+        SimpleNamespace(
+            session_factory=lambda: SupplySession(),
+            ecs=SimpleNamespace(get_command=get_command),
+            wms=SimpleNamespace(),
+        ),
+        TaskStarted,
+    )
+
+    assert await service._confirmed_supply(SupplySession(), task) is expected
+
+
+@pytest.mark.asyncio
+async def test_supply_confirmation_rejects_arrival_flag_without_carton_state():
+    task = _progress_task("OPEN-SUPPLY-CLOSE-STATE-001")
+    task.upper_qty = 5
+    task.upper_processed_qty = 5
+    task.lower_qty = 0
+    action = SimpleNamespace(
+        id="action-supply-state",
+        task_id=task.task_id,
+        kind="OPEN_CARTON",
+        state="APPLIED",
+        pending=False,
+        command_code="command-supply-state",
+        carton_id="CARTON-STATE-001",
+        request_data={
+            "settled": True,
+            "settled_qty": 5,
+            "planned_qty": 5,
+            "cover_type": "UPPER",
+            "work_arrived": True,
+        },
+    )
+
+    class SupplyStateSession:
+        async def scalar(self, query):
+            return None
+
+        async def scalars(self, query):
+            return [action]
+
+    async def get_command(*args, **kwargs):
+        return SimpleNamespace(
+            needs_reconciliation=False,
+            result={"result": "SUCCESS"},
+        )
+
+    service = _service(
+        SimpleNamespace(
+            session_factory=lambda: SupplyStateSession(),
+            ecs=SimpleNamespace(get_command=get_command),
+            wms=SimpleNamespace(),
+        ),
+        TaskStarted,
+    )
+
+    assert await service._confirmed_supply(SupplyStateSession(), task) is False
+
+
+@pytest.mark.asyncio
+async def test_supply_confirmation_rejects_move_without_work_position_state():
+    task = _progress_task("OPEN-SUPPLY-MOVE-STATE-001")
+    task.upper_qty = 0
+    task.lower_qty = 0
+    carton = OpeningCarton(
+        id="carton-move-state",
+        carton_id="CARTON-MOVE-STATE",
+        task_id="OLD-TASK",
+        product_code=task.product_code,
+        cover_type="UPPER",
+        barcode="BC-MOVE-STATE",
+        available_pcs=3,
+        location="OP-BUFFER01",
+        state="CACHED",
+        source_command_code="open-origin",
+    )
+    action = SimpleNamespace(
+        id="action-move-state",
+        task_id=task.task_id,
+        kind="MOVE_BACKWARD",
+        state="APPLIED",
+        pending=False,
+        command_code="move-state-command",
+        carton_id=carton.carton_id,
+        request_data={"work_arrived": True},
+    )
+
+    class MoveStateSession:
+        async def scalar(self, query):
+            return carton
+
+        async def scalars(self, query):
+            return [action]
+
+    async def get_command(*args, **kwargs):
+        return SimpleNamespace(
+            needs_reconciliation=False,
+            result={"result": "SUCCESS"},
+        )
+
+    service = _service(
+        SimpleNamespace(
+            session_factory=lambda: MoveStateSession(),
+            ecs=SimpleNamespace(get_command=get_command),
+            wms=SimpleNamespace(),
+        ),
+        TaskStarted,
+    )
+
+    assert await service._confirmed_supply(MoveStateSession(), task) is False
 
 
 @pytest.mark.asyncio
