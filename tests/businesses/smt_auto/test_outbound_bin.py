@@ -2,6 +2,252 @@
 from tests.businesses.smt_auto._outbound_support import *  # noqa: F401,F403
 
 
+async def test_bin_scan_correction_supersedes_consumed_wait(outbound_host):
+    host = outbound_host
+    async with host.factory.begin() as session:
+        work = await session.get(AutoBinWork, host.work_id)
+        await host.work_plans.start_bin(
+            session, work_line_id=1, arrival_id=work.arrival_id, now_ms=20
+        )
+    await host.settle(
+        "outbound.bin.work_plan@v1",
+        dict(
+            result="READY",
+            cell_id="C1",
+            cell_index=1,
+            bin_type=8,
+            reel_layer=2,
+            reel_thickness=15.3,
+            size_inch=7,
+            reel_diameter=179,
+        ),
+    )
+    async with host.factory.begin() as session:
+        work = await session.get(AutoBinWork, host.work_id)
+        await host.work_plans.consume_bin(
+            session, work_line_id=1, arrival_id=work.arrival_id, now_ms=30
+        )
+        plate = await session.scalar(select(AutoOutboundPlate))
+        await host.outbound.advance(session, work_line_id=1, plate_id=plate.id, now_ms=40)
+        pick_code = plate.pick_command_code
+
+    assert (await host.arm_result(pick_code)).status_code == 200
+    assert (await host.platform_scan(pick_code, thickness_mm=45)).status_code == 200
+    async with host.factory.begin() as session:
+        await host.outbound.advance(session, work_line_id=1, plate_id=plate.id, now_ms=50)
+
+    await host.settle(
+        "outbound.bin.material.decide@v1",
+        dict(result="WAIT", retry_after_ms=100),
+    )
+    async with host.factory.begin() as session:
+        await host.outbound.advance(session, work_line_id=1, plate_id=plate.id, now_ms=60)
+        old = (
+            await session.scalars(
+                select(AutoOutboundDecisionRound)
+                .where(AutoOutboundDecisionRound.plate_id == plate.id)
+                .order_by(AutoOutboundDecisionRound.id)
+            )
+        ).all()
+        assert len(old) == 1 and not old[0].unresolved
+
+    async with host.factory.begin() as session:
+        await host.outbound.advance(session, work_line_id=1, plate_id=plate.id, now_ms=160)
+    await host.settle(
+        "outbound.bin.material.decide@v1",
+        dict(result="WAIT", retry_after_ms=100),
+    )
+    async with host.factory.begin() as session:
+        await host.outbound.advance(session, work_line_id=1, plate_id=plate.id, now_ms=260)
+        old = (
+            await session.scalars(
+                select(AutoOutboundDecisionRound)
+                .where(AutoOutboundDecisionRound.plate_id == plate.id)
+                .order_by(AutoOutboundDecisionRound.id)
+            )
+        ).all()
+        assert len(old) == 2 and all(not item.unresolved for item in old)
+
+    assert (
+        await host.platform_scan(
+            pick_code, barcode="corrected", timestamp=301, scan_revision=2, thickness_mm=10
+        )
+    ).status_code == 200
+    async with host.factory.begin() as session:
+        await host.outbound.advance(session, work_line_id=1, plate_id=plate.id, now_ms=70)
+        rounds = (
+            await session.scalars(
+                select(AutoOutboundDecisionRound)
+                .where(AutoOutboundDecisionRound.plate_id == plate.id)
+                .order_by(AutoOutboundDecisionRound.id)
+            )
+        ).all()
+        assert [item.stage_key for item in rounds] == [
+            f"plate:{plate.id}:material",
+            f"plate:{plate.id}:material",
+            f"plate:{plate.id}:material:scan:2",
+        ]
+        assert [item.round_no for item in rounds] == [1, 2, 1]
+        assert [item.request_data["thickness_mm"] for item in rounds] == [45, 45, 10]
+        assert rounds[0].unresolved is False
+        assert rounds[1].unresolved is False
+        assert rounds[2].unresolved is True
+        current_plate = await session.get(AutoOutboundPlate, plate.id)
+        assert current_plate.source_arrival_snapshot["pick_command"]["platform_scan_revision"] == 2
+        assert (
+            current_plate.source_arrival_snapshot["pick_command"]["platform_scan_thickness_mm"]
+            == 10
+        )
+
+    # A round created before the snapshot fix can still have the old thickness.
+    async with host.factory.begin() as session:
+        current_plate = await session.get(AutoOutboundPlate, plate.id)
+        snapshot = current_plate.source_arrival_snapshot
+        current_plate.source_arrival_snapshot = {
+            **snapshot,
+            "pick_command": {
+                **snapshot["pick_command"],
+                "platform_scan_thickness_mm": 45,
+            },
+        }
+
+    await host.settle(
+        "outbound.bin.material.decide@v1",
+        dict(
+            result="ACCEPT",
+            target_locator=dict(
+                type="RACK_SLOT",
+                rack_id="target",
+                rack_face="A",
+                slot_id="S1",
+                rack_layer=3,
+                rack_column=4,
+            ),
+        ),
+    )
+    async with host.factory.begin() as session:
+        current_plate = await host.outbound.advance(
+            session, work_line_id=1, plate_id=plate.id, now_ms=200
+        )
+        assert current_plate.final_decision_round_id == rounds[2].id
+        assert current_plate.put_command_code
+        command = await session.scalar(
+            select(EcsCommand).where(EcsCommand.command_code == current_plate.put_command_code)
+        )
+        line = await session.get(WorkLine, 1)
+        assert command.device_code == line.device_bindings["RACK_ARM"]
+        assert command.task_type == "PICK_AND_PUT"
+        raw = json.loads(command.request_wire)
+        assert raw["params"]["source"]["location_type"] == "SCAN_PLATFORM"
+        assert raw["params"]["target"]["location_type"] == "FIVE_LAYER_RACK"
+
+    rejected = await host.platform_scan(
+        pick_code, barcode="late-correction", timestamp=401, scan_revision=3, thickness_mm=12
+    )
+    assert rejected.status_code == 200
+    assert rejected.diagnostic[0]["reason_code"] == "PLATFORM_SCAN_AFTER_PUT_MISMATCH"
+    async with host.factory.begin() as session:
+        rounds_after = (
+            await session.scalars(
+                select(AutoOutboundDecisionRound)
+                .where(AutoOutboundDecisionRound.plate_id == plate.id)
+                .order_by(AutoOutboundDecisionRound.id)
+            )
+        ).all()
+        current_plate = await session.get(AutoOutboundPlate, plate.id)
+        assert len(rounds_after) == 3
+        assert current_plate.put_command_code == command.command_code
+
+
+async def test_bin_scan_revision_ignores_previous_unresolved_round(outbound_host):
+    host = outbound_host
+    async with host.factory.begin() as session:
+        work = await session.get(AutoBinWork, host.work_id)
+        await host.work_plans.start_bin(
+            session, work_line_id=1, arrival_id=work.arrival_id, now_ms=20
+        )
+    await host.settle(
+        "outbound.bin.work_plan@v1",
+        dict(
+            result="READY",
+            cell_id="C1",
+            cell_index=1,
+            bin_type=8,
+            reel_layer=2,
+            reel_thickness=15.3,
+            size_inch=7,
+            reel_diameter=179,
+        ),
+    )
+    async with host.factory.begin() as session:
+        work = await session.get(AutoBinWork, host.work_id)
+        await host.work_plans.consume_bin(
+            session, work_line_id=1, arrival_id=work.arrival_id, now_ms=30
+        )
+        plate = await session.scalar(select(AutoOutboundPlate))
+        await host.outbound.advance(session, work_line_id=1, plate_id=plate.id, now_ms=40)
+        pick_code = plate.pick_command_code
+
+    assert (await host.arm_result(pick_code)).status_code == 200
+    assert (await host.platform_scan(pick_code, thickness_mm=45)).status_code == 200
+    async with host.factory.begin() as session:
+        await host.outbound.advance(session, work_line_id=1, plate_id=plate.id, now_ms=50)
+        old = (
+            await session.scalars(
+                select(AutoOutboundDecisionRound)
+                .where(AutoOutboundDecisionRound.plate_id == plate.id)
+                .order_by(AutoOutboundDecisionRound.id)
+            )
+        ).one()
+        old_message = await session.get(ReliableMessage, old.message_id)
+        assert old.unresolved
+        assert old_message.pause_reason is None
+        assert old_message.status == MessageStatus.PENDING
+
+    assert (
+        await host.platform_scan(
+            pick_code, barcode="corrected", timestamp=101, scan_revision=2, thickness_mm=10
+        )
+    ).status_code == 200
+    async with host.factory.begin() as session:
+        await host.outbound.advance(session, work_line_id=1, plate_id=plate.id, now_ms=110)
+        rounds = (
+            await session.scalars(
+                select(AutoOutboundDecisionRound)
+                .where(AutoOutboundDecisionRound.plate_id == plate.id)
+                .order_by(AutoOutboundDecisionRound.id)
+            )
+        ).all()
+        assert [item.stage_key for item in rounds] == [
+            f"plate:{plate.id}:material",
+            f"plate:{plate.id}:material:scan:2",
+        ]
+        assert all(item.unresolved for item in rounds)
+        new = rounds[-1]
+
+    await host.settle(
+        "outbound.bin.material.decide@v1",
+        dict(
+            result="ACCEPT",
+            target_locator=dict(
+                type="RACK_SLOT",
+                rack_id="target",
+                rack_face="A",
+                slot_id="S1",
+                rack_layer=3,
+                rack_column=4,
+            ),
+        ),
+        operation_id=new.operation_id,
+    )
+    async with host.factory.begin() as session:
+        current = await host.outbound.advance(
+            session, work_line_id=1, plate_id=plate.id, now_ms=120
+        )
+        assert current.final_decision_round_id == new.id
+        assert current.put_command_code
+
+
 @pytest.mark.parametrize(
     "wait,disabled,cancel",
     [(False, False, False), (True, False, False), (False, True, False), (False, False, True)],

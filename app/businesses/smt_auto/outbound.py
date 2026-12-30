@@ -194,6 +194,9 @@ class Outbound:
             ):
                 ctx.note("PLATFORM_SCAN_REVISION_MISMATCH")
                 return
+            if plate.put_command_code is not None:
+                ctx.note("PLATFORM_SCAN_AFTER_PUT_MISMATCH")
+                return
             pending = snapshot.get("pending_platform_scan")
             if _is_no_read(payload.barcode):
                 if (
@@ -240,16 +243,6 @@ class Outbound:
                     thickness_mm=payload.thickness_mm,
                 )
                 plate.source_arrival_snapshot = {**snapshot, "pending_platform_scan": pending}
-                if plate.put_command_code is None and plate.final_decision_round_id is None:
-                    rounds = await self._material_rounds(ctx.session, plate)
-                    if len(rounds) == 1 and rounds[0].unresolved:
-                        original = rounds[0]
-                        await self.requests.fence_replacement(
-                            ctx.session,
-                            message_id=original.message_id,
-                            operation=original.operation,
-                            operation_id=original.operation_id,
-                        )
             ctx.bind_application(
                 EventApplicationRef(
                     "AUTO_OUTBOUND_PLATE",
@@ -308,10 +301,7 @@ class Outbound:
             )
         )
 
-    async def _apply_platform_scan_correction(self, session, plate, pending, context, rounds):
-        if plate.final_decision_round_id is not None or len(rounds) > 1:
-            return
-        original = rounds[0] if rounds else None
+    async def _apply_platform_scan_correction(self, session, plate, pending, context):
         data = {
             **context,
             "barcode": pending["barcode"],
@@ -323,41 +313,15 @@ class Outbound:
             operation, request = "outbound.bin.material.decide@v1", BinDecide(**data)
         else:
             operation, request = "outbound.rackslot.material.decide@v1", RackDecide(**data)
-        if original is None:
-            ref = await self.requests.send(session, request, operation_id=identity)
-        else:
-            if (
-                not original.unresolved
-                or original.round_no != 1
-                or original.previous_round_id is not None
-                or original.task_id != plate.task_id
-                or original.operation != operation
-                or original.request_data != context
-            ):
-                return
-            ref = await self.requests.replace_unaccepted(
-                session,
-                request,
-                message_id=original.message_id,
-                operation=original.operation,
-                operation_id=original.operation_id,
-                replacement_operation_id=identity,
-            )
-            if ref is None:
-                return
-            original.unresolved = False
+        ref = await self.requests.send(session, request, operation_id=identity)
         snapshot = {**plate.source_arrival_snapshot}
         del snapshot["pending_platform_scan"]
         snapshot["pick_command"] = {
             **snapshot["pick_command"],
             "platform_scan_event_id": pending["event_id"],
             "platform_scan_revision": pending["revision"],
+            "platform_scan_thickness_mm": pending["thickness_mm"],
         }
-        if original is not None:
-            snapshot["pick_command"]["superseded_material_round_ids"] = [
-                *snapshot["pick_command"].get("superseded_material_round_ids", ()),
-                original.id,
-            ]
         plate.source_arrival_snapshot = snapshot
         plate.barcode, plate.scanned_at_ms = pending["barcode"], pending["timestamp"]
         session.add(
@@ -866,6 +830,28 @@ class Outbound:
             else "outbound.rackslot.material.decide@v1"
         )
         rounds = await self._material_rounds(session, plate)
+        revision = plate.source_arrival_snapshot["pick_command"].get("platform_scan_revision", 1)
+        if rounds and revision > 1:
+            latest = rounds[-1]
+            requested = latest.request_data or {}
+            if (
+                latest.task_id == task.task_id
+                and latest.operation == operation
+                and all(
+                    requested.get(key) == value
+                    for key, value in context.items()
+                    if key != "thickness_mm"
+                )
+                and requested.get("thickness_mm") is not None
+                and requested.get("thickness_mm") != context["thickness_mm"]
+            ):
+                context["thickness_mm"] = requested["thickness_mm"]
+                snapshot = {**plate.source_arrival_snapshot}
+                snapshot["pick_command"] = {
+                    **snapshot["pick_command"],
+                    "platform_scan_thickness_mm": requested["thickness_mm"],
+                }
+                plate.source_arrival_snapshot = snapshot
         current = rounds[-1] if rounds else None
         if current is not None and timing is not None:
             timing["message_id"] = current.message_id
@@ -910,9 +896,7 @@ class Outbound:
             and plate.put_command_code is None
             and (data is None or data.get("result") != "REJECT")
         ):
-            await self._apply_platform_scan_correction(
-                session, plate, pending_scan, context, rounds
-            )
+            await self._apply_platform_scan_correction(session, plate, pending_scan, context)
             return plate
         retry = False
         if current:
@@ -1660,6 +1644,11 @@ class Outbound:
         if len(pending) != 1 or (replay and not self._manual_plate(work, pending[0])):
             raise ValueError("必须有且仅有一盘待处理的 NG 报告")
         plate = pending[0]
+        current_material_unresolved = False
+        for subject in plates:
+            if any(round_.unresolved for round_ in await self._material_rounds(session, subject)):
+                current_material_unresolved = True
+                break
         expected = await self._expected_report(session, plate)
         if (
             not expected
@@ -1673,12 +1662,7 @@ class Outbound:
                 not replay
                 and (not plate.pending or plate.direct_obligations_closed_at_ms is not None)
             )
-            or await session.scalar(
-                select(AutoOutboundDecisionRound.id).where(
-                    AutoOutboundDecisionRound.bin_work_id == work.id,
-                    AutoOutboundDecisionRound.unresolved,
-                )
-            )
+            or current_material_unresolved
         ):
             raise ValueError("缺少原始投 NG 成功证据或存在未完成计划")
         report = await self.requests.stop_rejected_fact(
@@ -1960,12 +1944,13 @@ class Outbound:
             if proof is not None and await self.target_clear(session, job_id=job.id):
                 return "NONE"
         plate_ids = {p.id for p in plates}
-        superseded_rounds = {
-            (plate.id, round_id)
-            for plate in plates
-            for round_id in plate.source_arrival_snapshot.get("pick_command", {}).get(
-                "superseded_material_round_ids", ()
-            )
+        plates_by_id = {plate.id: plate for plate in plates}
+        current_material_round_ids = {
+            round_.id
+            for round_ in rounds
+            if round_.purpose == "MATERIAL_DECIDE"
+            and round_.plate_id in plate_ids
+            and round_.stage_key == self._material_stage(plates_by_id[round_.plate_id])
         }
         bin_ids = {b.id for b in bins}
         face_actions = {m.preparation_action_id for m in members if m.preparation_action_id}
@@ -2007,22 +1992,12 @@ class Outbound:
             and await self._grant(session, p)
         }
         if any(
-            (
-                r.id not in replacement_rounds
-                and (
-                    r.unresolved
-                    or (
-                        r.consumed_at_ms is None
-                        and not (
-                            (r.plate_id, r.id) in superseded_rounds
-                            and r.purpose == "MATERIAL_DECIDE"
-                            and r.response_snapshot is None
-                        )
-                    )
-                )
+            (r.purpose != "MATERIAL_DECIDE" or r.id in current_material_round_ids)
+            and (
+                (r.id not in replacement_rounds and (r.unresolved or r.consumed_at_ms is None))
+                or (r.plate_id is not None and r.plate_id not in plate_ids)
+                or (r.purpose == "WORK_PLAN" and r.id not in source_plan_ids)
             )
-            or (r.plate_id is not None and r.plate_id not in plate_ids)
-            or (r.purpose == "WORK_PLAN" and r.id not in source_plan_ids)
             for r in rounds
         ):
             return "CONTINUE"
