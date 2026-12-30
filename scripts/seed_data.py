@@ -36,6 +36,7 @@ INITIAL_PERMISSIONS = {
     "admin:audit:read_archive": "查看归档审计日志",
     "admin:maintenance:archive_audit": "触发审计日志归档",
     "sorting:task:force_close": "强制关闭 SORTING 任务",
+    "sorting:bin:force_ng_and_resume": "SMT-AUTO 料箱强制进入 NG 并恢复流程",
     "admin:menu:read": "查看菜单",
     "admin:menu:create": "创建菜单",
     "admin:menu:update": "修改菜单",

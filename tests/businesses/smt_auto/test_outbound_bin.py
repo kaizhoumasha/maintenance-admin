@@ -177,3 +177,137 @@ async def test_original_bin_pick_put_report_survives_wait_and_disable(
         assert await host.outbound.bin_closed(session, work)
         await host.outbound.advance(session, work_line_id=1, plate_id=plate_id, now_ms=200)
         assert await session.scalar(select(func.count()).select_from(EcsCommand)) == 2
+
+
+@pytest.mark.parametrize("case", ["rejected", "mismatch", "recorded", "in_flight", "rollback"])
+async def test_rejected_ng_report_can_be_manually_overridden_to_resume(decided_outbound, case):
+    from app.businesses.smt_auto.service import SmtAutoService
+    from app.businesses.smt_auto.task_flow import TaskFlow
+
+    host = decided_outbound
+    flow = TaskFlow(host.requests, roller=host.roller, outbound=host.outbound)
+    service = SimpleNamespace(
+        outbound=host.outbound, task_flow=flow, dispatch=host.dispatch, roller=host.roller
+    )
+
+    async def recover(session):
+        return await SmtAutoService.force_ng_and_resume(
+            service,
+            session,
+            task_id="t",
+            bin_work_id=host.work_id,
+            operator=1,
+            reason="WMS rejected NG",
+            now_ms=80,
+        )
+
+    await host.settle(
+        "outbound.bin.material.decide@v1",
+        dict(
+            result="REJECT",
+            source_disposition="CONTINUE",
+            business_exception_code="BARCODE_INVALID",
+            ng_locator=dict(type="NG_ZONE", zone_code="MATERIAL_NG_01"),
+        ),
+    )
+    async with host.factory.begin() as session:
+        plate = await host.outbound.advance(
+            session, work_line_id=1, plate_id=host.plate_id, now_ms=60
+        )
+        code = plate.put_command_code
+    await host.arm_result(code)
+    async with host.factory.begin() as session:
+        plate = await host.outbound.advance(
+            session, work_line_id=1, plate_id=host.plate_id, now_ms=70
+        )
+        assert plate.report_data["to_locator"]["type"] == "NG_ZONE"
+        mid = plate.report_message_id
+    with pytest.raises(ValueError):
+        async with host.factory.begin() as session:
+            await recover(session)
+    store = MessageStore(host.factory, records=history_records)
+    (claim,) = await store.claim(1, host.requests.outbox.targets)
+    assert claim.message_id == mid
+    if case == "recorded":
+        wire = json.dumps(
+            dict(operation_id=plate.report_operation_id, code="RECORDED", timestamp=76, data={})
+        ).encode()
+        reply = HttpResult(DeliveryState.HTTP_RESPONSE_COMPLETE, None, 200, (), wire)
+        verdict = ADAPTERS[FACTS_PROTOCOL].classify_response(claim.message, reply)
+        assert await store.finish(
+            claim, AttemptOutcome(MessageStatus.DONE, result=reply, verdict=verdict)
+        )
+        with pytest.raises(ValueError):
+            async with host.factory.begin() as session:
+                await recover(session)
+        return
+    wire = json.dumps(
+        dict(
+            operation_id="wrong" if case == "mismatch" else plate.report_operation_id,
+            timestamp=76,
+            code="REJECTED",
+            data=dict(reason_code="BUSINESS_REJECTED"),
+        )
+    ).encode()
+    reply = HttpResult(DeliveryState.HTTP_RESPONSE_COMPLETE, None, 422, (), wire)
+    verdict = ADAPTERS[FACTS_PROTOCOL].classify_response(claim.message, reply)
+    assert await store.finish(
+        claim,
+        AttemptOutcome(
+            MessageStatus.PENDING,
+            result=reply,
+            verdict=verdict,
+            next_attempt_at=host.requests.clock(),
+            delivery_uncertain=True,
+        ),
+    )
+    if case == "in_flight":
+        assert await store.claim(1, host.requests.outbox.targets)
+    if case in ("mismatch", "in_flight"):
+        with pytest.raises(ValueError):
+            async with host.factory.begin() as session:
+                await recover(session)
+        return
+    if case == "rollback":
+        with pytest.raises(RuntimeError, match="abort"):
+            async with host.factory.begin() as session:
+                await recover(session)
+                raise RuntimeError("abort")
+        async with host.factory() as session:
+            assert (await session.get(ReliableMessage, mid)).status == "PENDING"
+            assert (await session.get(AutoBinWork, host.work_id)).release_command_code is None
+            assert (await session.get(AutoOutboundPlate, host.plate_id)).pending
+        return
+    async with host.factory.begin() as session:
+        plate = await host.outbound.advance_report(session, plate_id=host.plate_id, now_ms=79)
+        assert plate.pending and not await host.outbound.closed(session, plate)
+        result = await recover(session)
+        assert not result["idempotent"] and result["release_state"] == "RELEASING"
+        work = await session.get(AutoBinWork, host.work_id)
+        command = work.release_command_code
+        assert command and work.pending
+        passage = await host.roller.original_record(session, "bin_passage", work.arrival_id)
+        assert passage["bin_route"] == "NG"
+        assert not plate.pending and plate.report_response is None
+        assert work.terminal_basis["reports"][0]["http_status"] == 422
+    async with host.factory.begin() as session:
+        assert (await recover(session))["idempotent"]
+        assert (await session.get(AutoBinWork, host.work_id)).release_command_code == command
+        msg = await session.get(ReliableMessage, mid)
+        assert msg.status == "ABANDONED" and msg.last_response_wire == wire
+    await host.result(command)
+    async with host.factory.begin() as session:
+        assert (
+            await flow.consume_release(
+                session, work_line_id=1, arrival_id=work.arrival_id, now_ms=110
+            )
+            == "RELEASED"
+        )
+        assert (await recover(session))["release_state"] == "RELEASED"
+        assert (await session.get(AutoTask, "t")).status == "EXECUTING"
+    other = await host.scan(timestamp=120, bin_code="A000000002-C")
+    async with host.factory.begin() as session:
+        plan = await host.work_plans.start_bin(
+            session, work_line_id=1, arrival_id=other.arrival_id, now_ms=125
+        )
+        assert plan.request_data["bin_code"] == "A000000002"

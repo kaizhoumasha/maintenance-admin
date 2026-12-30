@@ -21,7 +21,7 @@ from app.integrations.ecs_command import (
 from app.integrations.ecs_command.contracts import ErrorDetail
 from app.integrations.ecs_command.dev import DevEcsRoutes, LocalEcsRoutes, configure_local_ecs
 from app.integrations.ecs_command.result import receive_ecs_result
-from app.models import EcsCommand, ReliableMessage
+from app.models import CallbackReceipt, EcsCommand, ReliableMessage
 from tests.helpers import ecs_binding
 
 
@@ -526,8 +526,11 @@ async def test_restart_keeps_original_result_contract_after_current_route_change
         )
     ).encode()
     async with ecs.factory.begin() as session:
-        assert (await receive_ecs_result(session, raw, service)).status_code == 200
-        assert (await receive_ecs_result(session, raw, service)).status_code == 200
+        first = await receive_ecs_result(session, raw, service)
+        replay = await receive_ecs_result(session, raw, service)
+        assert first.status_code == replay.status_code == 200
+        assert replay.receipt_id == first.receipt_id
+        assert replay.prepared_body == first.prepared_body
         conflicting = json.loads(raw) | {"data": {"qty": 8}}
         assert (
             await receive_ecs_result(session, json.dumps(conflicting).encode(), service)
@@ -546,7 +549,10 @@ async def test_restart_keeps_original_result_contract_after_current_route_change
             row.delivery_snapshot,
             row.expires_at,
         ) == frozen
-        assert row.ack_record_id is None
+        receipt = await session.get(CallbackReceipt, first.receipt_id)
+        assert receipt is not None and receipt.operation_id == first.digest
+        assert row.ack_record_id == receipt.id
+        assert row.ack_wire == first.prepared_body
 
 
 @pytest.mark.parametrize("routes", ["ordinary", "debug", "local-ordinary"])

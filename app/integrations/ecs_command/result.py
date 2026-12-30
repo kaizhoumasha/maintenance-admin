@@ -15,7 +15,7 @@ from app.integrations.callback_receipts import insert_receipt
 from app.integrations.ecs_callback.envelope import issues_from
 from app.integrations.ecs_callback.receiver import EcsResponse
 from app.integrations.http_exchanges import operation_uuid
-from app.models import EcsCommand, EcsResultEvidence, ReliableMessage
+from app.models import CallbackReceipt, EcsCommand, EcsResultEvidence, ReliableMessage
 from app.reliable import Outbox
 from app.reliable.lifecycle import transaction_limits
 from app.transactions import after_commit
@@ -102,6 +102,11 @@ async def receive_ecs_result(
     if evidence:
         if evidence.effective_payload != core:
             raise ValueError("result digest collision")
+        if command.ack_record_id is None and evidence.receipt_id is not None:
+            command.ack_record_id = await session.scalar(
+                select(CallbackReceipt.id).where(CallbackReceipt.receipt_id == evidence.receipt_id)
+            )
+            command.ack_wire = evidence.response_wire
         wire = evidence.response_wire
         if sha256(wire).hexdigest() != evidence.response_sha256:
             raise history_records.EvidenceIntegrityError("original result reply integrity mismatch")
@@ -264,6 +269,11 @@ async def receive_ecs_result(
             receipt_id=receipt_id,
         )
     )
+    if applied:
+        command.ack_record_id = await session.scalar(
+            select(CallbackReceipt.id).where(CallbackReceipt.receipt_id == receipt_id)
+        )
+        command.ack_wire = response.prepared_body
     if applied and on_result is not None:
         after_commit(session, partial(on_result, command.owner_domain))
     return replace(

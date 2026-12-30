@@ -117,6 +117,45 @@ class SmtAutoService(AutoTaskService):
         }
         self.rack_flows = {}
 
+    async def force_ng_and_resume(self, session, *, task_id, bin_work_id, operator, reason, now_ms):
+        line_id = await session.scalar(
+            select(AutoBinWork.work_line_id).where(
+                AutoBinWork.id == bin_work_id, AutoBinWork.task_id == task_id
+            )
+        )
+        if line_id is None:
+            raise ValueError("未找到任务关联的料箱")
+        await lock_line(session, self.dispatch, line_id, roller=self.roller, task_id=task_id)
+        work = await session.get(AutoBinWork, bin_work_id, populate_existing=True)
+        task = await session.get(AutoTask, task_id, populate_existing=True)
+        if (
+            not work
+            or not task
+            or work.task_id != task_id
+            or work.association != "TASK"
+            or task.work_line_id != line_id
+            or work.work_line_id != line_id
+            or task.business_type != "outbound"
+            or work.business_type != "outbound"
+        ):
+            raise ValueError("料箱与任务不匹配")
+        if work.release_command_code is None:
+            current = await RollerPorts().read_current_task(session, work_line_id=line_id)
+            if task.status != "EXECUTING" or not current.is_valid or current.task_id != task_id:
+                raise ValueError("任务不在当前工作线执行")
+        result = await self.outbound.force_ng_and_resume(
+            session, work=work, operator=operator, reason=reason, now_ms=now_ms
+        )
+        if work.release_consumed_at_ms is not None:
+            state = "RELEASED"
+        else:
+            state = await self.task_flow.start_release(
+                session, work_line_id=line_id, arrival_id=work.arrival_id, now_ms=now_ms
+            )
+            if state != "RELEASING" or not work.release_command_code:
+                raise ValueError("料箱当前不可释放")
+        return dict(**result, release_state=state, release_command_code=work.release_command_code)
+
     async def allows_task_entry(self, session, *, work_line_id, task_id):
         current = await self.ports.read_current_task(session, work_line_id=work_line_id)
         return (

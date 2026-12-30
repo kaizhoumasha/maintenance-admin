@@ -139,11 +139,27 @@ class EcsLifecycle:
             raise
 
     def may_reclaim_unstarted(self, command):
+        if command.owner_domain == "smt_auto":
+            return (
+                command.status in {"QUEUED", "RECONCILING"}
+                and not command.blocked
+                and not command.needs_reconciliation
+                and command.hold_reason in (None, "LEASE_INTERRUPTED")
+            )
         return command.status == "QUEUED" and (
             command.owner_domain == "coarse_sorting"
             or command.owner_domain == "xray"
             and command.task_type == "PUT_TO_RACK"
         )
+
+    def reclaim_unstarted(self, command):
+        if not self.may_reclaim_unstarted(command):
+            return False
+        if command.status == "RECONCILING":
+            command.status = "QUEUED"
+            command.delivery_status = "PENDING"
+            command.hold_reason = None
+        return True
 
     @staticmethod
     def _retry_expiry(command, now):
