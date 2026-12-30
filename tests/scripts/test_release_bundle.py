@@ -587,6 +587,13 @@ def test_prepare_rejects_unsafe_source_or_unpinned_infrastructure(
     assert bool(builds) is (failure in {"source-drift", "heads", "digest"})
 
 
+def test_nginx_exposes_local_api_documentation_without_static_frontend():
+    nginx = (SCRIPT.parents[1] / "deploy/nginx/default.conf").read_text()
+    assert "location = /docs" in nginx
+    assert "location = /openapi.json" in nginx
+    assert "proxy_pass $api;" in nginx
+
+
 @pytest.mark.parametrize("source", [None, "127.0.0.1", "192.0.2.10"])
 def test_gateway_restricts_callback_sources(tmp_path, source):
     nginx = (SCRIPT.parents[1] / "deploy/nginx/default.conf").read_text()

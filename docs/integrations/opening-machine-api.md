@@ -2,21 +2,21 @@
 
 本稿按 2026-11-13 工程评审 D1–D52 更新，单一产品 MVP 按开箱机工作线现场约定的产品投用，支持该产品连续下单。WES 负责工单、选源、设备授权和结算。WMS、ECS、PLC、Buffer 和 AGV 提供决定或执行事实。 [概要设计](opening-machine-overview-design.md) · [历史配对算法推演](opening-machine-pairing-algorithm-design.md)
 
-本文沿用现有 WES 通用接口。后续章节保留了历史 ARM03/ARM04 评审内容和供应商 PDF 对照，现场人工工位联调应以“当前人工工位合同冻结”一节及对应 SPEC、MOCK 测试为准。供应商仍需确认真实 URL、设备编码、信封字段和 Result 载荷。
+现场人工工位以[已确认的 ECS v1.19 说明书](开箱机ECS%20API接口调用说明书.md)和本节为准。后文保留历史自动取料方案，不能用作当前南向接口或配置依据。
 
 ## 当前人工工位合同冻结
 
 本节是 ARM03、ARM04 移除后的现场联调合同，优先于本文后续保留的历史机械臂章节。当前流程由人工完成开箱后的取料，WES 不接收逐片、逐层或载板编号记录。
 
-- 供应商纸箱到位事件统一使用 `CARTON_ARRIVED`。开箱机没有 `BIN_ARRIVED` 事件，`BIN` 只表示仓库料箱或来源位置。
-- `OPEN_CARTON` 由 ARM02 执行。成功 Result 立即形成整箱出库事实，Result 可以是空对象。WMS 不等待人工取料确认。
-- `CARTON_LOAD_REQUEST` 由 ARM02 执行，用于人工取料计划结算。请求必须携带 `task_id`、`carton_id`、`product_code`、`cover_type`、`planned_qty`、`max_get_layers` 和 `source_command_code`。Result 如果带 `data.actual_qty`，必须等于 `planned_qty`。
-- `CARTON_ARRIVED` 工作位使用 `location=OP-WORK01`，缓存位使用 `location=OP-BUFFER01` 和 `buffer_no=1`。`OP-BUFFER_BEFORE_WORK` 只由 ECS/滚筒线内部使用，WES 不把它作为业务缓存位。
+- 正式命令仅有 `PICK_AND_PUT`、`OPEN_CARTON`、`MOVE_BACKWARD` 和 `TASK_COMPLETED`。`EXCEPTION_NOTIFY` 是默认关闭的可选扩展，启用后仍需目标设备声明支持。NG 是关联原取箱命令的决策，报文仅含 `source_command_code` 和 `decision=NG`。
+- 启动前按当前设备路由查询 ECS Status，核对绑定设备、四条正式命令和扫码、到位、退箱事件能力。缺少能力时保持 `QUEUED`，不提交 `task.started`。发送命令前另查目标设备在线、空闲及命令能力。
+- `planned_qty` 仅在 WES 内部使用。新箱按 `ceil(planned_qty / pcs_per_board)` 计算 `OPEN_CARTON.max_get_layers`，携带原 ARM01 的 `source_command_code`。开箱成功 Result 既确认整箱出库，也按本次计划数量结算一次。
+- `CARTON_ARRIVED` 工作位为 `OP-WORK01`，缓存位为 `OP-BUFFER01`，缓存编号为 1～4。`OP-BUFFER_BEFORE_WORK` 只作过渡，不能计入库存。
 - 当前缓存恢复合同使用 `MOVE_BACKWARD` 表示 `OP-BUFFER01 → OP-WORK01`。请求只携带 `source={location_id: "OP-BUFFER01", location_type: "WORK_PLATFORM"}`。移动 Result 不能单独证明纸箱已经到达工作位，WES 仍等待匹配的 `CARTON_ARRIVED`。
 - `TASK_COMPLETED` 由配置的 `COMPLETION` 或 `REMAINING_BUFFER` 设备接收。成功 Result 即确认 ECS 收尾成功并释放工作线，Result 可以是空对象。WES 不使用 `ready_for_next_task` 作为更正协议。
 - 所有命令和事件保留原始 `command_code`、`source_command_code` 和回调身份。重复回调只能重放原结果，不得重复出库、扣减或释放工作线。
 
-现场必须确认真实 URL、设备编码、信封字段、Result 字段和签名方式。本文冻结的是 WES/MOCK 可执行合同，不能替代供应商对现场 ECS v1.19 的最终确认。
+上线前核对实际路由、能力与回调验签配置。详见[联调说明](../testing/opening-machine-mock.md)和[人工工位验收单](../testing/opening-machine-manual-acceptance.md)。
 
 ## 目录
 

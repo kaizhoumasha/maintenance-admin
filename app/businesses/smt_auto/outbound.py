@@ -1536,6 +1536,9 @@ class Outbound:
 
     async def closed(self, session, plate):
         task = await session.get(AutoTask, plate.task_id)
+        if (plate.physical_closure_basis or {}).get("kind") == "MANUAL_NG_OVERRIDE":
+            work = await session.get(AutoBinWork, plate.bin_work_id)
+            return bool(work and self._manual_plate(work, plate))
         if (
             task is not None
             and task.status == "CANCELLED"
@@ -1611,6 +1614,106 @@ class Outbound:
                 plate.source_closed_basis = dict(kind="NG_CLOSE", round_id=final.id)
         return plate
 
+    @staticmethod
+    def _manual_plate(work, plate):
+        basis = work.terminal_basis or {}
+        reports = basis.get("reports") or []
+        return (
+            basis.get("kind") == "MANUAL_NG_OVERRIDE"
+            and basis.get("bin_route") == "NG"
+            and work.business_type == "outbound"
+            and plate.task_id == work.task_id
+            and plate.bin_work_id == work.id
+            and plate.source_locator.get("bin_code") == work.bin_code
+            and not plate.pending
+            and plate.put_consumed_at_ms is not None
+            and work.terminal_at_ms is not None
+            and plate.direct_obligations_closed_at_ms == work.terminal_at_ms == basis.get("at_ms")
+            and plate.physical_closure_basis == {k: v for k, v in basis.items() if k != "bin_route"}
+            and len(reports) == 1
+            and reports[0].get("plate_id") == plate.id
+            and reports[0].get("operation_id") == plate.report_operation_id
+            and reports[0].get("response_code") == "REJECTED"
+            and (plate.report_data or {}).get("to_locator", {}).get("type") == "NG_ZONE"
+        )
+
+    async def force_ng_and_resume(self, session, *, work, operator, reason, now_ms):
+        existing = work.terminal_basis or {}
+        replay = existing.get("kind") == "MANUAL_NG_OVERRIDE"
+        if not replay and (
+            work.terminal_basis is not None
+            or not work.pending
+            or work.release_command_code
+            or work.release_consumed_at_ms is not None
+            or work.production_hold_reason
+            or work.normal_plan_due
+            or not await arrival_is_open(self.roller, session, work)
+        ):
+            raise ValueError("料箱已释放或当前不可恢复")
+        plates = await self._subject_plates(session, bin_work_id=work.id)
+        pending = []
+        for plate in plates:
+            if plate.task_id != work.task_id:
+                raise ValueError("料盘任务不匹配")
+            if self._manual_plate(work, plate) or not await self.closed(session, plate):
+                pending.append(plate)
+        if len(pending) != 1 or (replay and not self._manual_plate(work, pending[0])):
+            raise ValueError("必须有且仅有一盘待处理的 NG 报告")
+        plate = pending[0]
+        expected = await self._expected_report(session, plate)
+        if (
+            not expected
+            or expected != plate.report_data
+            or expected["to_locator"]["type"] != "NG_ZONE"
+            or not plate.report_message_id
+            or not plate.report_operation_id
+            or plate.put_consumed_at_ms is None
+            or plate.report_consumed_at_ms is not None
+            or (
+                not replay
+                and (not plate.pending or plate.direct_obligations_closed_at_ms is not None)
+            )
+            or await session.scalar(
+                select(AutoOutboundDecisionRound.id).where(
+                    AutoOutboundDecisionRound.bin_work_id == work.id,
+                    AutoOutboundDecisionRound.unresolved,
+                )
+            )
+        ):
+            raise ValueError("缺少原始投 NG 成功证据或存在未完成计划")
+        report = await self.requests.stop_rejected_fact(
+            session,
+            message_id=plate.report_message_id,
+            operation=REPORT,
+            operation_id=plate.report_operation_id,
+            data=expected,
+        )
+        if not report:
+            raise ValueError("未确认 WMS 拒绝或报告仍在发送")
+        if not replay:
+            evidence = dict(
+                kind="MANUAL_NG_OVERRIDE",
+                operator=str(operator),
+                reason=reason,
+                at_ms=now_ms,
+                reports=[dict(plate_id=plate.id, **report)],
+            )
+            work.terminal_basis = dict(bin_route="NG", **evidence)
+            work.terminal_at_ms = now_ms
+            plate.physical_closure_basis = evidence
+            plate.direct_obligations_closed_at_ms = now_ms
+            plate.pending = False
+            await session.flush()
+        return dict(
+            task_id=work.task_id,
+            bin_work_id=work.id,
+            bin_code=work.bin_code,
+            cell_id=plate.source_locator["cell_id"],
+            plate_id=plate.id,
+            idempotent=replay,
+            report=report,
+        )
+
     async def _subject_plates(self, session, *, bin_work_id=None, member_id=None):
         query = (
             select(AutoOutboundPlate).where(AutoOutboundPlate.bin_work_id == bin_work_id)
@@ -1630,6 +1733,10 @@ class Outbound:
         )
         if subject is None or subject.normal_plan_due:
             return False
+        if bin_work_id and (subject.terminal_basis or {}).get("kind") == "MANUAL_NG_OVERRIDE":
+            return sum(self._manual_plate(subject, p) for p in plates) == 1 and all(
+                [p.task_id == subject.task_id and await self.closed(session, p) for p in plates]
+            )
         terminal = await self._subject_no_work(session, subject)
         if terminal is None:
             return False

@@ -23,6 +23,7 @@ from app.reliable.types import MessageStatus, VerdictKind
 from app.transactions import after_commit
 
 from .contracts import PauseReason
+from .protocol import NG_DECISION
 from .routing import RouteAuthorization
 
 
@@ -204,7 +205,7 @@ class EcsLifecycle:
             reason = await self.authorize(session, command)
             if reason:
                 return AttemptOutcome(MessageStatus.HELD, pause_reason=reason)
-            if command.owner_domain != "coarse_sorting":
+            if command.owner_domain not in {"coarse_sorting", "opening_machine"}:
                 return None
 
         # No database locks across the Status request. The send gate rechecks the route and lease.
@@ -219,9 +220,21 @@ class EcsLifecycle:
         except ValueError:
             reason = "DEVICE_STATUS_UNAVAILABLE"
         else:
-            if result.devices and result.devices[0].state.status == "IDLE":
+            device = result.devices[0] if result.devices else None
+            opening = command.owner_domain == "opening_machine"
+            if device is None:
+                reason = "DEVICE_STATUS_UNAVAILABLE"
+            elif device.state.status != "IDLE" or (opening and not device.state.is_online):
+                reason = "DEVICE_NOT_IDLE"
+            elif (
+                opening
+                # NG is a decision on the original pick, not a device task type.
+                and command.task_type != NG_DECISION
+                and command.task_type not in (device.device.supported_commands or ())
+            ):
+                reason = "DEVICE_COMMAND_UNSUPPORTED"
+            else:
                 return None
-            reason = "DEVICE_NOT_IDLE" if result.devices else "DEVICE_STATUS_UNAVAILABLE"
         now = clock()
         next_check = now + timedelta(seconds=5)
         if retry_after is not None:
@@ -331,7 +344,7 @@ class EcsLifecycle:
                 command.needs_reconciliation = True
         else:
             command.status = {
-                "DONE": "WAITING_RESULT",
+                "DONE": "ACKED" if command.task_type == NG_DECISION else "WAITING_RESULT",
                 "FAILED": "REJECTED",
                 "EXPIRED": "EXPIRED",
             }.get(outcome.status, "QUEUED")

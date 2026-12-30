@@ -1,6 +1,6 @@
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class SortingTaskForceCloseIn(BaseModel):
@@ -13,3 +13,17 @@ class SortingTaskForceCloseOut(BaseModel):
     task_id: str
     status: str
     idempotent: bool
+
+
+class SortingTaskForceNgAndResumeIn(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+    reason: str = Field(min_length=1, max_length=200)
+
+
+class SortingTaskForceNgAndResumeOut(BaseModel):
+    task_id: str
+    bin_work_id: int
+    idempotent: bool
+    release_state: str
+    release_command_code: str
+    bin_code: str

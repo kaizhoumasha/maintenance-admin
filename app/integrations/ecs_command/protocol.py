@@ -8,6 +8,8 @@ from app.reliable.types import FailReason, Verdict, VerdictKind
 
 PROTOCOL = "ecs-command"
 OPERATION = "ecs.command"
+# Internal delivery discriminator only. A carton decision has no wire task_type or Result.
+NG_DECISION = "opening_machine.ng_decision"
 
 
 def retry_after(headers: tuple[tuple[str, str], ...], now: datetime) -> int | float | None:
