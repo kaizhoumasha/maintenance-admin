@@ -1,8 +1,5 @@
 {
-  "pr": "200",
-  "holder": "Mac.lan:39968",
-  "started_at": "2026-12-30T02:44:33.261Z",
-  "phase": "stamping",
-  "journal": ".gstack/tmp/ship-queue/land/200.json",
-  "phase_at": "2026-12-30T02:44:33.262Z"
+  "released": true,
+  "by": "Mac.lan:39968",
+  "at": "2026-12-30T02:44:38.076Z"
 }
