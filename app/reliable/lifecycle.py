@@ -520,7 +520,7 @@ class SnapshotTransactions:
                             select(ReliableMessage.id)
                             .where(
                                 ReliableMessage.delivery_snapshot.is_not(None),
-                                ReliableMessage.status.in_(("PENDING", "SENDING")),
+                                ReliableMessage.status.in_(("PENDING", "SENDING", "HELD")),
                                 ReliableMessage.id > self.cursor,
                             )
                             .order_by(ReliableMessage.id)
@@ -580,7 +580,25 @@ class SnapshotTransactions:
                                 .execution_options(populate_existing=True)
                             )
                             now = self.store.clock()
-                            if row is None or row.status not in ("PENDING", "SENDING"):
+                            if row is None or row.status not in ("PENDING", "SENDING", "HELD"):
+                                continue
+                            if row.status == "HELD":
+                                if not (
+                                    row.pause_reason == "LEASE_INTERRUPTED"
+                                    and row.lease_not_started is True
+                                    and row.dispatch_started_at is None
+                                    and not row.delivery_uncertain
+                                    and port.may_reclaim_unstarted(context)
+                                ):
+                                    continue
+                                reclaim = getattr(port, "reclaim_unstarted", None)
+                                if reclaim is None or not reclaim(context):
+                                    continue
+                                row.status = MessageStatus.PENDING
+                                row.pause_reason = None
+                                row.next_attempt_at = now
+                                row.updated_at = now
+                                count += 1
                                 continue
                             if (
                                 row.status == "SENDING"
