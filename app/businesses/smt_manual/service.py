@@ -267,7 +267,12 @@ class SmtManualService(SmtManualTaskFlow):
             )
         if kind == "MANUAL_RACK":
             await self.manual_racks.reconcile_task(session, task_id=task_id)
-            return await self.manual_racks.advance_rack(session, rack_work_id=record_id)
+            state = await self.manual_racks.advance_rack(session, rack_work_id=record_id)
+            job = await self.rack_dispatch.progress(session, job_id=record_id)
+            if job is not None and not job.pending:
+                await self.manual_racks.reconcile_task(session, task_id=task_id)
+                return await self.advance_task(session, task_id=task_id, locked=True)
+            return state
         if kind == "SCAN2_RELEASE":
             located = await self.roller.original_record(session, "bin_passage", record_id)
             await self.repository.lock_line(session, located["work_line_id"])
