@@ -32,6 +32,19 @@ MOCK 启动时只准备 OPEN-MOCK-01 和八台 MOCK 设备。已有绑定冲突�
 通过 nginx 登录后使用具有 dev:ecs:send_real 权限的令牌。ECS 回调经回环直达 API，
 nginx 对外的回调访问限制保持原样。
 
+## 现场 Status 只读探针
+
+MOCK 的 API 与 ECS 模拟器共享 internal 网络，不能用 API 容器代查现场地址。
+现场 Status 验证在联调主机执行，只发送 `GET /api/v1/device/status`，不发送业务命令，
+也不修改数据库中的现场 ECS 路由。
+
+```bash
+curl --noproxy '*' --fail --max-time 8 \
+  http://10.24.209.31:8080/api/v1/device/status
+```
+
+返回 HTTP 200 且按 v1.19 合同核对设备清单和能力声明后，才记录为现场 Status 可达。
+MOCK API 入口仍使用 `http://127.0.0.1:18081`，不能把容器网络中的 502 当作现场设备不可达.
 ## 重启验收
 
 以下命令假定新建联调库。先设置 ERROR，再通过 nginx 提交一张测试单。
