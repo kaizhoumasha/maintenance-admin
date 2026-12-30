@@ -471,7 +471,7 @@ async def test_first_result_before_http_response_applies_once(ecs):
         view = await ecs.service.get_command(
             session, owner=ecs.owner, command_code=command.command_code
         )
-        assert view.status == "SUCCEEDED" and not view.ack_received
+        assert view.status == "SUCCEEDED" and view.ack_received
         row = await session.scalar(select(ReliableMessage))
         assert row.status == "DONE" and row.terminal_response_record_id is None
 
@@ -1080,7 +1080,7 @@ async def test_http_commit_failure_rolls_back_result_receipt_and_settlement(ecs)
         assert (await session.scalar(select(command_table))).status == "DISPATCHING"
 
 
-async def test_failed_device_result_is_applied_and_queryable_without_ack(ecs):
+async def test_failed_device_result_is_applied_and_queryable_without_http_ack(ecs):
     from app.integrations.ecs_command.result import receive_ecs_result
 
     command = await prepare(ecs)
@@ -1106,7 +1106,7 @@ async def test_failed_device_result_is_applied_and_queryable_without_ack(ecs):
             session, owner=ecs.owner, command_code=command.command_code
         )
         assert view.status == "FAILED" and view.result == core
-        assert view.delivery_status == "DONE" and not view.ack_received
+        assert view.delivery_status == "DONE" and view.ack_received
         message = await session.scalar(select(ReliableMessage))
         assert message.status == "DONE" and message.terminal_response_record_id is None
 
