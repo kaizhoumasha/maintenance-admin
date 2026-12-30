@@ -271,7 +271,8 @@ class SmtManualService(SmtManualTaskFlow):
             job = await self.rack_dispatch.progress(session, job_id=record_id)
             if job is not None and not job.pending:
                 await self.manual_racks.reconcile_task(session, task_id=task_id)
-                return await self.advance_task(session, task_id=task_id, locked=True)
+                task_state = await self.advance_task(session, task_id=task_id, locked=True)
+                return task_state if task_state in {"COMPLETED", "CANCELLED"} else state
             return state
         if kind == "SCAN2_RELEASE":
             located = await self.roller.original_record(session, "bin_passage", record_id)
