@@ -274,7 +274,7 @@ class SmtManualService(SmtManualTaskFlow):
                 task_state = await self.advance_task(session, task_id=task_id, locked=True)
                 pending_jobs = await self.rack_dispatch.jobs(
                     session,
-                    work_line_id=job.work_line_id,
+                    work_line_id=job.origin.work_line_id,
                     source_kinds=MANUAL_SOURCES,
                     task_id=task_id,
                     pending=True,
