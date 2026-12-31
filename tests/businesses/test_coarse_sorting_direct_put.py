@@ -170,6 +170,8 @@ async def test_wait_expiry_opens_one_round_for_original_binding(direct):
     assert await flow.service.advance(scan_id) == "NO_AVAILABLE_RACK"
     original = (await flow.rows())[0]["next_check_at"]
     assert original.replace(tzinfo=UTC) == flow.now + timedelta(seconds=5)
+    assert await flow.service.scan_pending() == 0
+    assert await flow.service.periodic_terminal() is False
     flow.now += timedelta(milliseconds=4999)
     flow.rebuild()
     assert await flow.service.advance(scan_id) == "NO_AVAILABLE_RACK"
