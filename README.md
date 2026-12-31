@@ -181,7 +181,7 @@ WES → WMS 的 `decisions` / `facts` 出站端点已实现，当前已登记粗
 
 首次接入先看[业务开发快速开始](docs/integrations/business-development-quickstart.md)，其中包括启动应用前的独立合同检查命令；受理、推进及恢复见[事务配方](docs/integrations/business-transaction-recipes.md)。工作线业务按[业务包开发指南](docs/integrations/business-packages.md)在 `app/businesses/<业务>/` 声明角色、位置和初始入口，由显式清单及简单工厂复用 WMS、Transport、ECS 和 Outbox。启动先加载正式入口并交叉校验合同，再加载 local 入口和构造服务；受理使用原收据事务，需要结果消费的推进另开 REPEATABLE READ 事务，整组重读并原子提交消费依据与下一意图。
 
-管理员通过 `GET /api/v1/businesses` 读取已部署业务选项，新建工作线必选业务，旧线保留空值，首次选择后不可切换或清空。当前正式清单提供 coarse_sorting 扫码 → WMS 验证 → MOVE_FORWARD → 原 Result 消费，必需设备角色为 INPUT_ARM 和 CONVEYOR，另声明可选的 OUTPUT_ARM。扫码事实、原 WMS 决策和新 ECS Result 提交后按业务唤醒，统一 `business.advance_pending(business_code)` 任务调用声明的待办入口，Beat 每 5 秒调用同一任务兜底；推进使用自己的会话工厂，原 Sender 发送；成功后停在待箱格分配，WMS 业务 NG 停在待 NG 搬运。粗分直分入箱、NG、补换架和仅退架的隔离实现及启用边界见[实施计划](docs/superpowers/plans/2026-11-06-coarse-sorting-staged-implementation.md)。手工业务按上述独立 `smt_manual` 宿主交付，正式登记与内部验证不代表真实对端或现场验收。
+管理员通过 `GET /api/v1/businesses` 读取已部署业务选项，新建工作线必选业务，旧线保留空值，首次选择后不可切换或清空。当前正式清单提供 coarse_sorting 扫码 → WMS 验证 → MOVE_FORWARD → 原 Result 消费，必需设备角色为 INPUT_ARM 和 CONVEYOR，另声明可选的 OUTPUT_ARM。扫码事实、原 WMS 决策和新 ECS Result 提交后按业务唤醒，统一 `business.advance_pending(business_code)` 任务调用声明的待办入口，Beat 每 5 秒尝试投递同一任务兜底，同业务周期租约有效时跳过；推进使用自己的会话工厂，原 Sender 发送；成功后停在待箱格分配，WMS 业务 NG 停在待 NG 搬运。粗分直分入箱、NG、补换架和仅退架的隔离实现及启用边界见[实施计划](docs/superpowers/plans/2026-11-06-coarse-sorting-staged-implementation.md)。手工业务按上述独立 `smt_manual` 宿主交付，正式登记与内部验证不代表真实对端或现场验收。
 
 共享联调环境可显式启用粗分尾段，API、worker 和 Beat 共用同一份配置。配置和启用检查见 [WES 联调装配](docs/superpowers/plans/2026-11-06-coarse-sorting-staged-implementation.md#wes-联调装配)。
 

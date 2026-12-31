@@ -310,7 +310,8 @@ async def test_scan_completed_requires_active_action_from_bound_arm01(state, arm
 
 
 @pytest.mark.asyncio
-async def test_scan_pending_waits_for_pick_result_before_next_cover():
+@pytest.mark.parametrize("wait_reason", [None, "ECS_AUTH_UNCONFIGURED"])
+async def test_scan_pending_waits_for_pick_result_before_next_cover(wait_reason):
     task = SimpleNamespace(
         task_id="OPEN-003",
         workline_code="OPEN-LINE-01",
@@ -320,6 +321,7 @@ async def test_scan_pending_waits_for_pick_result_before_next_cover():
         execution_target_sets=2,
         state="STARTED",
         pending=True,
+        wait_reason=wait_reason,
         started_operation_id="start-op",
         started_message_id=42,
         upper_carton_id=None,
@@ -350,6 +352,8 @@ async def test_scan_pending_waits_for_pick_result_before_next_cover():
 
     assert await service.scan_pending() == 1
     assert task.pending is True
+    assert task.wait_reason is None
+    assert not session.added
 
 
 class _CartonProgressSession(_Session):

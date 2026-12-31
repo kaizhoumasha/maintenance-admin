@@ -6,6 +6,7 @@ from app.core import get_settings
 from app.integrations.discovery import load_runtime_contracts
 from app.tasks._db import check_worker_database
 from app.tasks.diagnostics import install_celery_diagnostics
+from app.tasks.periodic_wakeup import PeriodicWakeupScheduler
 from app.xray_dispatch_trace import SOURCE
 
 install_celery_diagnostics()
@@ -41,6 +42,7 @@ celery_app.conf.update(
     timezone=settings.APP_TIMEZONE,
     enable_utc=True,
     task_track_started=True,
+    beat_scheduler=PeriodicWakeupScheduler,
     # crontab 按 APP_TIMEZONE 解释；协议和数据库仍用 UTC
     beat_schedule={
         **{
