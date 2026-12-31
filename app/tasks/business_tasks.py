@@ -1,11 +1,15 @@
 """Assemble task resources and delegate to the catalog-owned business pending entry."""
 
 import logging
+from collections.abc import Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from functools import partial
 
 from redis.exceptions import RedisError
+from sqlalchemy import text
 
+from app.business_wakeups import finish_immediate
 from app.businesses import catalog
 from app.businesses.runtime import build_runtime
 from app.core import get_settings
@@ -22,6 +26,8 @@ from app.tasks._db import run_with_factory
 from app.tasks.celery_app import celery_app
 from app.tasks.periodic_wakeup import (
     BUSINESS_HEADER,
+    IMMEDIATE_TOKEN_HEADER,
+    IMMEDIATE_TRIGGER_KIND,
     LEASE_TOKEN_HEADER,
     PERIODIC_TRIGGER_KIND,
     RECHECK_TASK,
@@ -66,6 +72,38 @@ def _runtime(factory, business: str | None):
     )
 
 
+@asynccontextmanager
+async def _scan_guard(factory, business: str, yield_if_busy: Callable[[], bool] | None):
+    # Hold only a session lock, never a business transaction, across the scan.
+    # PostgreSQL queues contenders, so even exact notifications keep their identity.
+    async with factory() as guard:
+        if guard.get_bind().dialect.name != "postgresql":
+            yield True
+            return
+        await guard.connection(execution_options={"isolation_level": "AUTOCOMMIT"})
+        try:
+            keys = "hashtext('business.advance_pending'), hashtext(:code)"
+            params = {"code": business}
+            if yield_if_busy is not None:
+                acquired = await guard.scalar(text(f"SELECT pg_try_advisory_lock({keys})"), params)
+                if acquired:
+                    yield True
+                    return
+                try:
+                    skip = yield_if_busy()
+                except RedisError:
+                    # If the yield count is unknown, queue for a full scan.
+                    skip = False
+                if skip:
+                    yield False
+                    return
+            await guard.execute(text(f"SELECT pg_advisory_lock({keys})"), params)
+            yield True
+        finally:
+            # A session lock must never return to the pool, even on cancellation.
+            await guard.invalidate()
+
+
 async def advance_pending(
     factory,
     business: str,
@@ -73,21 +111,26 @@ async def advance_pending(
     operation_id=None,
     notified_at_ms=None,
     evaluate_terminal: bool = False,
+    yield_if_busy: Callable[[], bool] | None = None,
 ) -> int | PendingAdvanceResult:
-    runtime = _runtime(factory, business)
-    if operation is not None:
-        result = await runtime.progressions[business](
-            operation=operation, operation_id=operation_id, notified_at_ms=notified_at_ms
+    async with _scan_guard(factory, business, yield_if_busy) as acquired:
+        if not acquired:
+            logger.info("Periodic scan yielded to active scan", extra={"business": business})
+            return 0
+        runtime = _runtime(factory, business)
+        if operation is not None:
+            result = await runtime.progressions[business](
+                operation=operation, operation_id=operation_id, notified_at_ms=notified_at_ms
+            )
+        else:
+            result = await runtime.progressions[business]()
+        if not evaluate_terminal:
+            return result
+        checker = runtime.periodic_terminals.get(business)
+        return PendingAdvanceResult(
+            progressed=result,
+            terminal=await checker() if checker is not None else False,
         )
-    else:
-        result = await runtime.progressions[business]()
-    if not evaluate_terminal:
-        return result
-    checker = runtime.periodic_terminals.get(business)
-    return PendingAdvanceResult(
-        progressed=result,
-        terminal=await checker() if checker is not None else False,
-    )
 
 
 def has_pending_work(business: str) -> bool:
@@ -141,8 +184,10 @@ def advance_business_pending(
     request = self.request
     headers = request.headers or {}
     periodic = headers.get(TRIGGER_KIND_HEADER) == PERIODIC_TRIGGER_KIND
+    immediate_token = headers.get(IMMEDIATE_TOKEN_HEADER)
     lease = None
     heartbeat = None
+    yield_if_busy = None
     if periodic:
         lease_token = headers.get(LEASE_TOKEN_HEADER)
         if headers.get(BUSINESS_HEADER) != business or not isinstance(lease_token, str):
@@ -155,7 +200,26 @@ def advance_business_pending(
         if not execution_token:
             return 0
         heartbeat = lease.heartbeat(business, execution_token)
+        if operation is None and operation_id is None:
+            yield_if_busy = partial(lease.should_yield, business, execution_token)
+    elif (
+        headers.get(TRIGGER_KIND_HEADER) == IMMEDIATE_TRIGGER_KIND
+        and operation is None
+        and isinstance(immediate_token, str)
+    ):
+        try:
+            lease = get_periodic_wakeup_lease()
+            execution_token = lease.claim_immediate(business, immediate_token)
+        except RedisError:
+            # The notification is already delivered. Keep the original scan available.
+            lease = None
+            logger.warning("Immediate wakeup claim unavailable", extra={"business": business})
+        else:
+            if not execution_token:
+                return 0
+            heartbeat = lease.immediate_heartbeat(business, execution_token)
     terminal = False
+    scanned = False
     trace = DispatchTrace.read(request.id, request.headers) if business == "xray" else None
     try:
         with track_worker(trace):
@@ -168,17 +232,21 @@ def advance_business_pending(
                     operation_id=operation_id,
                     notified_at_ms=notified_at_ms,
                     evaluate_terminal=periodic,
+                    yield_if_busy=yield_if_busy,
                 ),
             )
         if isinstance(outcome, PendingAdvanceResult):
+            scanned = yield_if_busy is not None
             terminal = outcome.terminal
             return outcome.progressed
         return outcome
     finally:
         if heartbeat is not None:
             heartbeat.close()
-        if lease is not None:
+        if lease is not None and not periodic:
+            finish_immediate(lease, business, execution_token)
+        elif lease is not None:
             try:
-                lease.release(business, execution_token, terminal=terminal)
+                lease.release(business, execution_token, terminal=terminal, scanned=scanned)
             except RedisError:
                 pass

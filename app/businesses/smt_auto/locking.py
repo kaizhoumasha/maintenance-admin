@@ -3,9 +3,11 @@
 from time import perf_counter
 
 from sqlalchemy import select
+from sqlalchemy.exc import DBAPIError
 
 from app.businesses._components.bin_roller.service import RackLockSetChanged
 from app.models import Device, WorkLine
+from app.reliable.lifecycle import database_failure_code
 from app.services.device_bindings import resolve_binding
 
 from .models import (
@@ -23,14 +25,37 @@ from .models import (
 )
 
 
+class WorkLineBusy(RuntimeError):
+    def __init__(self, work_line_id):
+        self.work_line_id = work_line_id
+        super().__init__(f"work line {work_line_id} is busy")
+
+
+async def lock_workline(session, work_line_id, *, nowait=False):
+    try:
+        return await session.scalar(
+            select(WorkLine.id).where(WorkLine.id == work_line_id).with_for_update(nowait=nowait)
+        )
+    except DBAPIError as error:
+        if nowait and database_failure_code(error) == "55P03":
+            raise WorkLineBusy(work_line_id) from error
+        raise
+
+
 async def lock_line(
-    session, dispatch, work_line_id, *, include_job_ids=(), roller=None, timing=None, task_id=None
+    session,
+    dispatch,
+    work_line_id,
+    *,
+    include_job_ids=(),
+    roller=None,
+    timing=None,
+    task_id=None,
+    nowait=False,
 ):
     started = perf_counter() if timing is not None else 0.0
     try:
-        await session.execute(
-            select(WorkLine.id).where(WorkLine.id == work_line_id).with_for_update()
-        )
+        await lock_workline(session, work_line_id, nowait=nowait)
     finally:
         if timing is not None:
             timing["workline_lock_ms"] += (perf_counter() - started) * 1000

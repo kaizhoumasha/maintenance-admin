@@ -62,12 +62,22 @@ services:
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:8000/ready')"]
       interval: 10s
-  worker:
+  worker: &worker
     <<: *app
-    command: celery -A app.tasks.celery_app worker -l info
+    command: celery -A app.tasks.celery_app worker -l info -Q celery -c 1 --disable-prefetch
+    stop_grace_period: 5m
     depends_on:
       migrate: {condition: service_completed_successfully}
       redis: {condition: service_healthy}
+  worker-immediate:
+    <<: *worker
+    command: celery -A app.tasks.celery_app worker -l info -Q business.immediate -c 1 --disable-prefetch
+  worker-periodic:
+    <<: *worker
+    command: celery -A app.tasks.celery_app worker -l info -Q business.periodic -c 1 --disable-prefetch
+  worker-recovery:
+    <<: *worker
+    command: celery -A app.tasks.celery_app worker -l info -Q business.recovery -c 1 --disable-prefetch
   # 只能起一个实例,否则定时任务会重复触发;调度文件写 /tmp(应用目录对非 root 用户只读)
   beat:
     <<: *app

@@ -276,7 +276,8 @@ def isolate_periodic_wakeup(request, monkeypatch):
     from app import business_wakeups
 
     if "real_redis" not in request.fixturenames:
-        lease = Mock(spec_set=["resume"])
+        lease = Mock(spec_set=["resume", "reserve_immediate"])
+        lease.reserve_immediate.return_value = (None, True)
         monkeypatch.setattr(business_wakeups, "get_periodic_wakeup_lease", lambda: lease)
 
 

@@ -368,3 +368,68 @@ async def test_readable_no_task_arrival_releases_without_rebinding_to_later_task
             == "RELEASED"
         )
         assert await flow.original_inprocess(session, work_line_id=1, bin_code=work.bin_code) == ()
+
+
+async def test_scan_wait_does_not_hide_result_on_later_page(s5_roller, monkeypatch):
+    from app.businesses._components.bin_roller.models import BinPassage
+    from app.businesses.smt_auto.service import SmtAutoService
+    from app.integrations.ecs_command.contracts import CommandView
+
+    host = s5_roller
+    service = SmtAutoService(host.roller.capabilities)
+    async with host.factory.begin() as session:
+        await session.delete(await session.scalar(select(AutoBinWork)))
+        (await session.get(AutoTask, "t")).status = "COMPLETED"
+        for index in (1, 2):
+            session.add(
+                BinPassage(
+                    id=str(index),
+                    scope_id="run",
+                    scope_kind="LINE",
+                    owner_domain="smt_auto",
+                    work_line_id=1,
+                    scan1_event_id=index,
+                    scan1_visit_key=str(index),
+                    scan1_command_code=str(index),
+                )
+            )
+    read = service.roller.pending_snapshot_ids
+
+    async def page(session, *, kind, after_id, limit=1):
+        return await read(session, kind=kind, after_id=after_id, limit=1)
+
+    results = {}
+
+    async def command(session, *, owner, command_code):
+        assert owner.domain == "smt_auto"
+        return CommandView(
+            command_code,
+            "WAITING_RESULT",
+            "DONE",
+            True,
+            results.get(command_code),
+            None,
+            False,
+            task_type="MOVE_FORWARD",
+        )
+
+    monkeypatch.setattr(service.roller, "pending_snapshot_ids", page)
+    monkeypatch.setattr(service.capabilities.ecs, "get_command", command)
+    assert await service.periodic_terminal()
+    results["2"] = {"result": "SUCCESS"}
+    assert not await service.periodic_terminal()
+
+
+async def test_future_inbound_archive_retains_sweep_without_cleaning_early(s5_roller):
+    from app.businesses.smt_auto.service import SmtAutoService
+    from app.core.clock import unix_ms
+
+    host = s5_roller
+    service = SmtAutoService(host.roller.capabilities)
+    async with host.factory.begin() as session:
+        await session.delete(await session.scalar(select(AutoBinWork)))
+        task = await session.get(AutoTask, "t")
+        task.status, task.business_type, task.pending = "COMPLETED", "inbound", False
+        task.closed_at_ms = unix_ms(host.requests.clock())
+    assert not await service.periodic_terminal()
+    assert await service.scan_pending() == 0

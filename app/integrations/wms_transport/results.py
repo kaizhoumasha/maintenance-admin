@@ -119,6 +119,48 @@ class TransportTaskResult:
         )
 
 
+async def get_retained_submission_rejection(
+    session: AsyncSession, result: TransportTaskResult
+) -> dict | None:
+    """Read the original attempt only. This does not change terminal response classification."""
+    if result.availability != "FOUND" or result.submission_state != "AVAILABLE":
+        return None
+    row = (
+        await session.execute(
+            select(ReliableMessage.last_http_status, ReliableMessage.last_response_wire).where(
+                ReliableMessage.id == result.submission_message_id,
+                ReliableMessage.target == result.submission_target,
+                ReliableMessage.operation == OPERATION,
+                ReliableMessage.operation_id == result.operation_id,
+                ReliableMessage.business_key == result.transport_task_id,
+                ReliableMessage.last_http_status.in_((409, 422)),
+            )
+        )
+    ).one_or_none()
+    if not row or not row.last_response_wire:
+        return None
+    response = json_object(row.last_response_wire)
+    if not response or response.get("operation_id") != result.operation_id:
+        return None
+    data = response.get("data")
+    if (
+        (row.last_http_status, response.get("code")) not in ((409, "CONFLICT"), (422, "REJECTED"))
+        or not isinstance(data, dict)
+        or data.get("transport_task_id") != result.transport_task_id
+    ):
+        return None
+    return dict(
+        transport_task_id=result.transport_task_id,
+        submission_message_id=result.submission_message_id,
+        submission_target=result.submission_target,
+        operation_id=result.operation_id,
+        http_status=row.last_http_status,
+        response_code=response["code"],
+        response_data=data,
+        retained_response=True,
+    )
+
+
 async def read_rows(
     session: AsyncSession, ids: tuple[str, ...], *, check_conflicts: bool = False
 ) -> dict:

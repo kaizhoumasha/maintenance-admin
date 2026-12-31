@@ -40,13 +40,102 @@ async def test_task_candidates_fill_capacity_and_bound_waiter_reenters_manual_pe
     assert len(entries) == 3
     submitted = {a["rack_work_id"] for a in entries}
     waiter = next(j for j in jobs if j["id"] not in submitted and j["rack_id"] == "D3")
+    assert await flow.host.periodic_terminal()
     async with flow.factory.begin() as session:
         await set_position_capacity(session, flow.lines[0], 4, role="RETURN_RACK")
+    assert not await flow.host.periodic_terminal()
     await flow.host.advance("MANUAL_RACK", waiter["id"])
     after = [a for a in await flow.rows("rack_action") if a["kind"] == "ENTER"]
     assert len(after) == 4
     assert set(a["id"] for a in entries) <= set(a["id"] for a in after)
     assert len([p for p in await flow.rows("plan")]) == 1
+    assert await flow.host.periodic_terminal()
+
+
+@pytest.mark.parametrize("new_capacity", [2, None])
+async def test_full_supply_point_rechecks_both_faces_after_missed_capacity_wakeup(
+    formal_manual, monkeypatch, new_capacity
+):
+    from app import business_wakeups
+    from app.tasks.business_tasks import advance_pending
+
+    flow = formal_manual
+    monkeypatch.setattr(business_wakeups, "enqueue_business", flow.notices.append)
+    task = flow.prefix + "-supply"
+    async with flow.factory.begin() as session:
+        await set_position_capacity(session, flow.lines[0], 1)
+    assert (await flow.issue(task, direction="outbound")).status_code == 202
+    await flow.host.advance("TASK", task)
+    await flow.dispatch()
+    await flow.host.advance("TASK", task)
+    for revision, faces in enumerate((["A"], ["A", "B"]), 1):
+        data = dict(
+            task_id=task,
+            plan_revision=revision,
+            added_bin_source_racks=[dict(rack_id=f"R-{revision}", rack_face=faces)],
+        )
+        assert (await flow.callback("sorting.task.plan_delta@v1", data)).status_code == 202
+        await flow.host.scan_pending()
+        await flow.dispatch()
+    (original,) = await flow.rows("rack_action", roller=True)
+    waiting = [
+        face for face in await flow.rows("face_work", roller=True) if face["rack_id"] == "R-2"
+    ]
+    assert {face["rack_face"] for face in waiting} == {"A", "B"}
+    assert all(face["phase"] == "WAIT_RACK" for face in waiting)
+    check = flow.runtime.periodic_terminals["smt_manual"]
+    assert await check()
+    flow.notices.clear()
+    async with flow.factory.begin() as session:
+        await set_position_capacity(session, flow.lines[0], new_capacity)
+    # The shared recheck must see the slot before any new callback or advancement.
+    assert not await check()
+    assert await flow.rows("rack_action", roller=True) == [original]
+    result = await advance_pending(flow.factory, "smt_manual", evaluate_terminal=True)
+    assert result.terminal
+    entries = await flow.rows("rack_action", roller=True)
+    assert len(entries) == 2
+    assert original in entries
+    assert len({entry["transport_task_id"] for entry in entries}) == 2
+
+
+async def test_full_point_retains_expired_entry_and_does_not_hide_timed_start(manual_host):
+    from app.models import ReliableMessage
+
+    flow = manual_host
+    await flow.ready()
+    await direct_plan(flow, 2)
+    await flow.host.advance("TASK", "T1")
+    (entry,) = await flow.rows("rack_action")
+    async with flow.factory.begin() as session:
+        message = await session.get(ReliableMessage, entry["submit_message_id"])
+        message.status, message.delivery_uncertain = "EXPIRED", True
+    assert await flow.host.periodic_terminal()
+    assert await flow.rows("rack_action") == [entry]
+    async with flow.factory() as session:
+        message = await session.get(ReliableMessage, entry["submit_message_id"])
+        assert message.status == "EXPIRED" and message.delivery_uncertain
+    await flow.issue("later", line=2, not_before=9999999999999)
+    assert not await flow.host.periodic_terminal()
+
+
+async def test_full_point_does_not_hide_cancelled_waiter(manual_host):
+    flow = manual_host
+    await flow.ready()
+    await direct_plan(flow, 2)
+    await flow.host.advance("TASK", "T1")
+    (entry,) = await flow.rows("rack_action")
+    assert await flow.host.periodic_terminal()
+    cancel = dict(
+        task_id="T1",
+        cancel_scope="PLAN_MEMBERS",
+        direct_pick_sources=[dict(plan_revision=1, rack_id="D1", rack_face="A")],
+    )
+    assert (await flow.deliver(flow.message("cancel", cancel))).status_code == 202
+    assert not await flow.host.periodic_terminal()
+    await flow.host.scan_pending()
+    assert await flow.host.periodic_terminal()
+    assert await flow.rows("rack_action") == [entry]
 
 
 async def test_transfer_capacity_never_prepares_or_borrows_from_next_task(manual_host):
@@ -172,7 +261,9 @@ async def test_original_departure_acceptance_refills_one_bound_manual_candidate(
     await flow.host.advance("TASK", "T1")
     head = next(j for j in await flow.rows("rack") if j["rack_id"] == "D0")
     entry = next(a for a in await flow.rows("rack_action") if a["rack_work_id"] == head["id"])
+    assert await flow.host.periodic_terminal()
     await flow.rack_outcome(entry, face="A")
+    assert not await flow.host.periodic_terminal()
     await flow.host.advance("MANUAL_RACK", head["id"])
     await flow.deliver(flow.notification(rack_id="D0"))
     await flow.host.advance("MANUAL_RACK", head["id"])
@@ -183,7 +274,11 @@ async def test_original_departure_acceptance_refills_one_bound_manual_candidate(
     await flow.host.advance("MANUAL_RACK", head["id"])
     departure = next(a for a in await flow.rows("rack_action") if a["kind"] == "DEPART")
     await flow.acknowledge(departure)
+    assert not await flow.host.periodic_terminal()
     await flow.host.advance("MANUAL_RACK", head["id"])
+    # The same transaction reconciles the next entry before it can sleep again.
+    assert len([a for a in await flow.rows("rack_action") if a["kind"] == "ENTER"]) == 4
+    assert await flow.host.periodic_terminal()
     await flow.host.scan_pending()
     entries = [a for a in await flow.rows("rack_action") if a["kind"] == "ENTER"]
     assert len(entries) == 4

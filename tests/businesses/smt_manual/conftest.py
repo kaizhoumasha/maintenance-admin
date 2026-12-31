@@ -993,7 +993,7 @@ async def manual_supply(manual_racks, manual_completion_tools):
             await session.connection(execution_options={"isolation_level": "SERIALIZABLE"})
             return await advance_face(flow.roller, session, demand_id)
 
-    async def feed_success(demand_id, *, count=1):
+    async def start_feed_move(demand_id, *, count=1):
         original = (await flow.rows("feed", component=True))[0]
         async with flow.factory.begin() as session:
             await update_message_bodies(
@@ -1026,7 +1026,9 @@ async def manual_supply(manual_racks, manual_completion_tools):
                 ).encode(),
             )
         await advance(demand_id)
-        segment = (await flow.rows("feed_segment", component=True))[0]
+        return (await flow.rows("feed_segment", component=True))[0]
+
+    async def feed_result(segment, *, count=1):
         raw = json.loads(flow.message("unused", {}))
         raw.update(
             operation="transport.task.resulted@v1",
@@ -1045,10 +1047,16 @@ async def manual_supply(manual_racks, manual_completion_tools):
             ),
         )
         assert (await flow.deliver(json.dumps(raw).encode())).status_code == 202
+
+    async def feed_success(demand_id, *, count=1):
+        segment = await start_feed_move(demand_id, count=count)
+        await feed_result(segment, count=count)
         await advance(demand_id)
         await advance(demand_id)
 
+    flow.feed_result = feed_result
     flow.start_supply, flow.withdraw_supply = started, withdraw
+    flow.start_feed_move = start_feed_move
     flow.feed_success, flow.advance_supply = feed_success, advance
     return flow
 

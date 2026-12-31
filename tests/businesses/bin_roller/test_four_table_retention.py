@@ -22,6 +22,7 @@ async def test_active_canonical_and_consumed_forward_anchor_survive_cleanup(
         RackPreparation,
     )
     from app.businesses.smt_auto.models import TABLES as AUTO_TABLES
+    from app.businesses.smt_manual.models import ManualRequest
     from app.tasks.callback_tasks import run_receipt_cleanup
     from app.tasks.reliable_tasks import run_cleanup
 
@@ -29,6 +30,7 @@ async def test_active_canonical_and_consumed_forward_anchor_survive_cleanup(
     metadata = MetaData(schema=AUTO_TABLES["task"].schema)
     for table in (
         *AUTO_TABLES.values(),
+        ManualRequest.__table__,
         CoarseSortingJob.__table__,
         CoarseSortingAction.__table__,
         RackPreparation.__table__,

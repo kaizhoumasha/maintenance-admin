@@ -27,6 +27,7 @@ from app.reliable.lifecycle import EvidencePersistenceError, database_failure_co
 from .manual_bin_flow import ManualBinFlow
 from .manual_rack_flow import MANUAL_SOURCES
 from .models import RACK_COMPLETION_OPERATIONS
+from .periodic import external_wait
 from .repository import TaskRepository
 from .roller_ports import RollerPorts
 from .task_flow import SmtManualTaskFlow
@@ -114,30 +115,9 @@ class SmtManualService(SmtManualTaskFlow):
     async def scan_pending(self, *, limit: int = 100) -> int:
         if type(limit) is not int or limit < 1:
             raise ValueError("limit must be a positive integer")
-        task_id = self.repository.tables["task"].c.task_id
         with PendingSnapshot() as pending:
             async with self.capabilities.session_factory() as snapshot, snapshot.begin():
-                if snapshot.get_bind().dialect.name == "postgresql":
-                    # Peer task/operation IDs need not increase with local acceptance time.
-                    await snapshot.connection(
-                        execution_options={"isolation_level": "REPEATABLE READ"}
-                    )
-                    await snapshot.execute(text("SET TRANSACTION READ ONLY"))
-                await capture_query(snapshot, self._pending_tasks(), task_id, pending, "TASK")
-                for kind in KINDS[1:]:
-                    owner = self._pending_owner(kind)
-                    await capture_pages(
-                        pending,
-                        kind,
-                        lambda after_id, batch_size, owner=owner, kind=kind: (
-                            owner.pending_snapshot_ids(
-                                snapshot,
-                                kind=kind,
-                                after_id=after_id,
-                                limit=batch_size,
-                            )
-                        ),
-                    )
+                await self._capture(snapshot, pending)
             pending.rewind()
             cursors = {kind: True for kind in pending.kinds()}
             total = 0
@@ -162,15 +142,36 @@ class SmtManualService(SmtManualTaskFlow):
                         total += 1
             return total
 
+    async def _capture(self, snapshot, pending):
+        task_id = self.repository.tables["task"].c.task_id
+        if snapshot.get_bind().dialect.name == "postgresql":
+            # Peer task/operation IDs need not increase with local acceptance time.
+            await snapshot.connection(execution_options={"isolation_level": "REPEATABLE READ"})
+            await snapshot.execute(text("SET TRANSACTION READ ONLY"))
+        await capture_query(snapshot, self._pending_tasks(), task_id, pending, "TASK")
+        for kind in KINDS[1:]:
+            owner = self._pending_owner(kind)
+            await capture_pages(
+                pending,
+                kind,
+                lambda after_id, batch_size, owner=owner, kind=kind: owner.pending_snapshot_ids(
+                    snapshot,
+                    kind=kind,
+                    after_id=after_id,
+                    limit=batch_size,
+                ),
+            )
+
     async def periodic_terminal(self) -> bool:
-        async with self.capabilities.session_factory() as session:
-            if await session.scalar(select(self._pending_tasks().exists())):
-                return False
-            for kind in KINDS[1:]:
-                if await self._pending_owner(kind).pending_snapshot_ids(
-                    session, kind=kind, after_id=None, limit=1
-                ):
-                    return False
+        with PendingSnapshot() as pending:
+            async with self.capabilities.session_factory() as session, session.begin():
+                await self._capture(session, pending)
+                pending.rewind()
+                for kind in pending.kinds():
+                    while batch := pending.read_batch(kind, 100):
+                        for identity in batch:
+                            if not await external_wait(self, session, kind, identity):
+                                return False
         return True
 
     async def advance(self, kind: str, record_id: str) -> str:

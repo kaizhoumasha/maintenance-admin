@@ -16,8 +16,10 @@ from app.integrations.wms_transport import OPERATION
 from app.models.transport import TransportTask
 from app.reliable import OutgoingMessage
 from app.tasks.periodic_wakeup import (
+    IMMEDIATE_TOKEN_HEADER,
     IMMEDIATE_TRIGGER_KIND,
     TRIGGER_KIND_HEADER,
+    PeriodicWakeupLease,
     get_periodic_wakeup_lease,
 )
 from app.transactions import after_commit
@@ -39,6 +41,41 @@ def enqueue_business(
 ) -> None:
     if business not in catalog.progressions():
         raise ValueError("Business progression is not declared")
+    lease = None
+    token = None
+    try:
+        lease = get_periodic_wakeup_lease()
+        if operation is None:
+            token, publish = lease.reserve_immediate(business, str(uuid7()))
+            if not publish:
+                if business == "xray" and operation_id is not None:
+                    DispatchTrace(token, "immediate", operation_id).log("wms_result_committed")
+                return
+        else:
+            # Exact operations can return before scanning other pending work.
+            lease.resume(business)
+    except RedisError:
+        logger.warning("Wakeup gate unavailable", extra={"business": business})
+    _publish(lease, business, token, operation, operation_id)
+
+
+def finish_immediate(lease: PeriodicWakeupLease, business: str, owner: str) -> None:
+    """Hand off one rescan without changing the outcome of the current scan."""
+    try:
+        token = lease.finish_immediate(business, owner)
+        if token:
+            _publish(lease, business, token)
+    except Exception:
+        logger.warning("Immediate wakeup handoff failed", extra={"business": business})
+
+
+def _publish(
+    lease: PeriodicWakeupLease | None,
+    business: str,
+    token: str | None,
+    operation: str | None = None,
+    operation_id: str | None = None,
+) -> None:
     from app.tasks.business_tasks import advance_business_pending
 
     app = advance_business_pending.app
@@ -53,21 +90,15 @@ def enqueue_business(
         if operation is None
         else (business, operation, operation_id, time_ns() // 1_000_000)
     )
-    task_options = {"headers": {TRIGGER_KIND_HEADER: IMMEDIATE_TRIGGER_KIND}}
-    # A committed fact needs the Beat fallback even if broker publication fails.
-    try:
-        get_periodic_wakeup_lease().resume(business)
-    except RedisError:
-        logger.warning("Periodic wakeup resume failed", extra={"business": business})
+    headers = {TRIGGER_KIND_HEADER: IMMEDIATE_TRIGGER_KIND}
+    if token:
+        headers[IMMEDIATE_TOKEN_HEADER] = token
+    task_options = {"headers": headers}
     trace = None
     if business == "xray":
-        headers = {
-            TRIGGER_KIND_HEADER: IMMEDIATE_TRIGGER_KIND,
-            SOURCE: "immediate",
-            TRIGGER: operation_id,
-        }
-        trace = DispatchTrace(str(uuid7()), "immediate", operation_id)
-        task_options = {"task_id": trace.task_id, "headers": headers}
+        headers.update({SOURCE: "immediate", TRIGGER: operation_id})
+        trace = DispatchTrace(token or str(uuid7()), "immediate", operation_id)
+        task_options["task_id"] = trace.task_id
         if operation_id is not None:
             trace.log("wms_result_committed")
     try:
@@ -81,6 +112,11 @@ def enqueue_business(
                     **task_options,
                 )
     except Exception:
+        if token and lease is not None:
+            try:
+                lease.cancel_immediate(business, token)
+            except RedisError:
+                logger.warning("Immediate wakeup rollback failed", extra={"business": business})
         if trace:
             trace.log("publish_failed")
         raise

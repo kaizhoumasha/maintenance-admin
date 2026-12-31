@@ -27,8 +27,9 @@ from app.integrations.wms_transport import (
     TransportTaskResult,
     Zone,
 )
+from app.integrations.wms_transport.results import get_retained_submission_rejection
 from app.integrations.wms_transport.types import validate_face, validate_text
-from app.models import ReliableMessage, WorkLine, WorkLinePosition
+from app.models import WorkLine, WorkLinePosition
 from app.reliable import ScopeRef
 
 from .contracts import (
@@ -1145,6 +1146,43 @@ class RackDispatch:
             return "RACK_POSITION_CONFLICT"
         return None
 
+    async def at_entry_capacity(self, session: AsyncSession, origin: JobOrigin) -> bool:
+        """Prove saturation only. A free slot never grants permission to enter."""
+        if (
+            not origin.task_id
+            or not self.task_admission
+            or not await self.task_admission.allows_task_entry(
+                session, work_line_id=origin.work_line_id, task_id=origin.task_id
+            )
+        ):
+            return False
+        # ENTER is unique per job. Superseded positions may no longer
+        # occupy a slot, so they cannot establish a lower bound on occupancy.
+        occupied = (
+            select(func.count())
+            .select_from(RackJob)
+            .join(RackAction, RackAction.job_id == RackJob.id)
+            .where(
+                RackJob.owner_domain == self.owner_domain,
+                RackJob.work_line_id == origin.work_line_id,
+                RackJob.task_id == origin.task_id,
+                RackJob.point == origin.point,
+                RackJob.pending,
+                RackJob.review_reason.is_distinct_from("POSITION_SUPERSEDED"),
+                RackAction.kind == "ENTER",
+                RackAction.transport_task_id.is_not(None),
+            )
+            .scalar_subquery()
+        )
+        return bool(
+            await session.scalar(
+                select(WorkLinePosition.capacity <= occupied).where(
+                    WorkLinePosition.work_line_id == origin.work_line_id,
+                    WorkLinePosition.position_code == origin.point,
+                )
+            )
+        )
+
     async def _entry_available(self, session: AsyncSession, job: RackJob) -> bool:
         line = await session.get(WorkLine, job.work_line_id, populate_existing=True)
         config = await session.scalar(
@@ -1537,7 +1575,7 @@ class RackDispatch:
         result = await self._result(session, job, action)
         retained_rejection = None
         if allow_confirmed_cancelled_rejection and result:
-            retained_rejection = await self._retained_uncertain_rejection(session, action, result)
+            retained_rejection = await self.retained_uncertain_rejection(session, action, result)
         confirmed_rejection = (
             result and result.closure == "CLOSED" and result.closure_reason == "SUBMIT_REJECTION"
         )
@@ -1612,7 +1650,7 @@ class RackDispatch:
             handoff=asdict(handoff),
         )
 
-    async def _retained_uncertain_rejection(self, session, action, result):
+    async def retained_uncertain_rejection(self, session, action, result):
         if not (
             result.submission_delivery_uncertain is True
             and result.submission_message_id == action.submit_message_id
@@ -1623,46 +1661,7 @@ class RackDispatch:
             and not result.has_pending_outcome
         ):
             return None
-        rows = await session.execute(
-            select(
-                ReliableMessage.operation_id,
-                ReliableMessage.last_http_status,
-                ReliableMessage.last_response_wire,
-            )
-            .where(
-                ReliableMessage.target == action.submit_target,
-                ReliableMessage.last_http_status.in_((409, 422)),
-            )
-            .order_by(ReliableMessage.id.desc())
-        )
-        evidence = None
-        response = None
-        data = None
-        for candidate in rows.mappings():
-            try:
-                candidate_response = json.loads(candidate["last_response_wire"])
-            except (TypeError, UnicodeDecodeError, json.JSONDecodeError):
-                continue
-            candidate_data = candidate_response.get("data")
-            if (
-                candidate_response.get("code") in ("CONFLICT", "REJECTED")
-                and isinstance(candidate_data, dict)
-                and candidate_data.get("transport_task_id") == action.transport_task_id
-            ):
-                evidence, response, data = candidate, candidate_response, candidate_data
-                break
-        if evidence is None:
-            return None
-        return dict(
-            transport_task_id=result.transport_task_id,
-            submission_message_id=action.submit_message_id,
-            submission_target=action.submit_target,
-            operation_id=action.submit_operation_id,
-            http_status=evidence["last_http_status"],
-            response_code=response["code"],
-            response_data=data,
-            retained_response=True,
-        )
+        return await get_retained_submission_rejection(session, result)
 
     @staticmethod
     def _release_scope(job, basis, now_ms):

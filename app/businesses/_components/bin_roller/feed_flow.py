@@ -162,13 +162,16 @@ async def advance_face(roller, session, face_id):
         client_request_id=face["current_client_request_id"],
         caller=job.origin.caller,
     )
-    if not valid_move(
-        result,
-        owner=repo.owner_domain,
-        task_id=face["current_transport_task_id"],
-        client_id=face["current_client_request_id"],
-        caller=job.origin.caller,
-        cycle_id=job.id,
+    if (
+        move_result_state(
+            result,
+            owner=repo.owner_domain,
+            task_id=face["current_transport_task_id"],
+            client_id=face["current_client_request_id"],
+            caller=job.origin.caller,
+            cycle_id=job.id,
+        )
+        != "READY"
     ):
         return "WAITING_FOR_FEED_RESULT"
     expected = [
@@ -225,8 +228,8 @@ async def advance_face(roller, session, face_id):
     return "RETURN_WINDOW"
 
 
-def valid_move(result, *, owner, task_id, client_id, caller, cycle_id=None):
-    return bool(
+def move_result_state(result, *, owner, task_id, client_id, caller, cycle_id=None):
+    if not (
         result.availability == "FOUND"
         and result.owner_domain == owner
         and result.transport_task_id == task_id
@@ -235,10 +238,16 @@ def valid_move(result, *, owner, task_id, client_id, caller, cycle_id=None):
         == (str(caller.workline_id), caller.station_id)
         and (cycle_id is None or result.cycle_id == cycle_id)
         and result.kind == "BIN_MOVE"
-        and not result.has_pending_outcome
-        and result.outcome is not None
-        and result.outcome_revision is not None
-        and result.outcome.get("transport_task_id") == task_id
-        and result.outcome.get("kind") == "BIN_MOVE"
-        and result.outcome.get("outcome_revision") == result.outcome_revision
-    )
+    ):
+        return "INVALID_IDENTITY"
+    if result.outcome is None and result.outcome_revision is None:
+        return "WAITING"
+    if (
+        result.outcome is None
+        or result.outcome_revision is None
+        or result.outcome.get("transport_task_id") != task_id
+        or result.outcome.get("kind") != "BIN_MOVE"
+        or result.outcome.get("outcome_revision") != result.outcome_revision
+    ):
+        return "INVALID_OUTCOME"
+    return "WAITING" if result.has_pending_outcome else "READY"

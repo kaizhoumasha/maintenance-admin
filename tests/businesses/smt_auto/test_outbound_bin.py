@@ -744,3 +744,284 @@ async def test_rejected_ng_report_can_be_manually_overridden_to_resume(decided_o
             session, work_line_id=1, arrival_id=other.arrival_id, now_ms=125
         )
         assert plan.request_data["bin_code"] == "A000000002"
+
+
+def periodic_service(host):
+    from app.businesses.smt_auto.service import SmtAutoService
+
+    return SmtAutoService(replace(host.dispatch.capabilities, ecs=host.ecs))
+
+
+async def test_only_original_pick_wait_can_pause_the_bin_and_task(outbound_host):
+    host = outbound_host
+    check = periodic_service(host).periodic_terminal
+    assert not await check()
+    _, plate_id, pick = await _start_outbound_bin(host)
+    await host.arm_ack(pick)
+    assert await check()
+    async with host.factory.begin() as session:
+        plate = await session.get(AutoOutboundPlate, plate_id)
+        assert plate.pending and plate.pick_command_code == pick
+        assert (await session.get(AutoBinWork, host.work_id)).pending
+        task = await session.get(AutoTask, plate.task_id)
+        assert task.status == "EXECUTING"
+        task.confirmation_next_check_at_ms = 4_000_000_000_000
+    assert not await check()
+    async with host.factory.begin() as session:
+        (await session.get(AutoTask, "t")).confirmation_next_check_at_ms = None
+        (await session.get(AutoBinWork, host.work_id)).normal_plan_due = True
+    assert not await check()
+    async with host.factory.begin() as session:
+        (await session.get(AutoBinWork, host.work_id)).normal_plan_due = False
+    assert await check()
+    assert (await host.arm_result(pick, scan=True)).status_code == 200
+    assert not await check()
+
+
+async def test_put_ack_keeps_successor_runnable_until_pick_handoff(decided_outbound):
+    host = decided_outbound
+    check = periodic_service(host).periodic_terminal
+    await host.settle("outbound.bin.material.decide@v1", accepted_target())
+    async with host.factory.begin() as session:
+        first = await host.outbound.advance(
+            session, work_line_id=1, plate_id=host.plate_id, now_ms=60
+        )
+        put = first.put_command_code
+    await host.settle("outbound.bin.work_plan@v1", ready_bin())
+    await host.arm_ack(put)
+    assert not await check()
+    async with host.factory.begin() as session:
+        await consume_bin_plan(host, session, now_ms=70)
+        second = await session.scalar(
+            select(AutoOutboundPlate).where(AutoOutboundPlate.id != host.plate_id)
+        )
+        assert second and not second.pick_command_code
+    assert not await check()
+    async with host.factory.begin() as session:
+        second = await host.outbound.advance(session, work_line_id=1, plate_id=second.id, now_ms=80)
+        assert second.source_arrival_snapshot["pick_command"]["platform_handoff"]["code"] == put
+    await host.arm_ack(second.pick_command_code)
+    assert await check()
+    async with host.factory.begin() as session:
+        work = await session.get(AutoBinWork, host.work_id)
+        work.next_check_at_ms = 4_000_000_000_000
+    assert not await check()
+    async with host.factory.begin() as session:
+        (await session.get(AutoBinWork, host.work_id)).next_check_at_ms = None
+    assert await check()
+    assert (await host.arm_result(put)).status_code == 200
+    assert not await check()
+
+
+@pytest.mark.parametrize("outbound_host", [("ARM02", "ARM01", "NO_BIN")], indirect=True)
+async def test_supply_wait_rechecks_capacity_and_original_rack_result(outbound_host, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from app.businesses._components.bin_roller.ports import (
+        RollerWorkRef,
+        SourceFaceRef,
+        SupplyChange,
+    )
+    from app.businesses.smt_auto.models import AutoSupplyMember
+
+    host = outbound_host
+    service = periodic_service(host)
+
+    async def paused_with_uncertain_delivery(task_id):
+        read = service.capabilities.transport.get_result
+
+        async def uncertain(session, **identity):
+            result = await read(session, **identity)
+            if result.transport_task_id != task_id:
+                return result
+            return replace(
+                result,
+                submission_delivery_uncertain=True,
+                closure="UNDETERMINED",
+                closure_reason="DELIVERY_OR_RESULT_UNCERTAIN",
+            )
+
+        with monkeypatch.context() as patch:
+            patch.setattr(service.capabilities.transport, "get_result", uncertain)
+            return await service.periodic_terminal()
+
+    async with host.factory.begin() as session:
+        line = await session.get(WorkLine, 1)
+        line.position_bindings = dict(
+            line.position_bindings,
+            FIVE_RACK="KT",
+            INLET="I",
+            OUTLET="O",
+            INBOUND_LEFT="left",
+            INBOUND_RIGHT="right",
+        )
+        session.add(WorkLinePosition(work_line_id=1, position_code="KT", capacity=1))
+        plan = await session.scalar(select(AutoTaskInput))
+        racks = ["rack-one", "rack-two"]
+        plan.effective_request = dict(
+            plan.effective_request,
+            added_bin_source_racks=[dict(rack_id=r, rack_face=["A"]) for r in racks],
+        )
+        for i, rack in enumerate(racks):
+            session.add(
+                AutoSupplyMember(
+                    task_id="t",
+                    plan_input_id=plan.id,
+                    plan_revision=1,
+                    rack_id=rack,
+                    rack_face="A",
+                    rack_array_index=i,
+                    face_array_index=0,
+                    supply_change_id="plan",
+                )
+            )
+        await service.roller.apply_supply_change(
+            session,
+            SupplyChange(1, "t", "plan", tuple(SourceFaceRef(1, r, "A") for r in racks), ()),
+        )
+    assert not await service.periodic_terminal()
+    async with host.factory.begin() as session:
+        for face in await service.roller.pending_snapshot_ids(session, kind="FACE", after_id=None):
+            await service.roller.advance(session, RollerWorkRef("FACE", face))
+        jobs = await service.dispatch.jobs(
+            session, work_line_id=1, source_kinds=("ROLLER_ORDINARY",)
+        )
+        (entry,) = [j.actions[0] for j in jobs if j.actions]
+        assert len(jobs) == 2
+        await respond(
+            session,
+            entry.submit_operation_id,
+            202,
+            "RECEIVED",
+            dict(transport_task_id=entry.transport_task_id),
+        )
+    assert await service.periodic_terminal()
+    enter_paused = await paused_with_uncertain_delivery(entry.transport_task_id)
+    async with host.factory.begin() as session:
+        (
+            await session.scalar(
+                select(WorkLinePosition).where(WorkLinePosition.position_code == "KT")
+            )
+        ).capacity = 2
+    assert not await service.periodic_terminal()
+    async with host.factory.begin() as session:
+        (
+            await session.scalar(
+                select(WorkLinePosition).where(WorkLinePosition.position_code == "KT")
+            )
+        ).capacity = 1
+        await apply_outcome(
+            session, entry, "SUCCEEDED", point="KT", rack_id="rack-one", arrival_face="A"
+        )
+    assert not await service.periodic_terminal()
+
+    # Arrival enables feed, then only the original BIN_MOVE result may advance it.
+    monkeypatch.setattr(
+        host.requests, "send", AsyncMock(return_value=SimpleNamespace(message_id=888))
+    )
+
+    async def decision(session, **identity):
+        return SimpleNamespace(
+            **identity,
+            availability="FOUND",
+            response_state="VALID",
+            http_status=200,
+            response_code="DECIDED",
+            response_data=dict(
+                result="READY",
+                bins=[
+                    dict(
+                        bin_code="A000000001",
+                        source_locator=dict(
+                            type="RACK_BIN_SLOT", rack_id="rack-one", rack_face="A", slot_id="S1"
+                        ),
+                    )
+                ],
+            ),
+        )
+
+    monkeypatch.setattr(host.requests, "get_result", decision)
+    async with host.factory.begin() as session:
+        await service.roller.advance(session, RollerWorkRef("FACE", entry.source_ref))
+        face = await service.roller.original_record(session, "face_work", entry.source_ref)
+        assert face["phase"] == "FEED_MOVE"
+        move = await service.capabilities.transport.get_result(
+            session,
+            transport_task_id=face["current_transport_task_id"],
+            client_request_id=face["current_client_request_id"],
+            caller=entry.caller,
+        )
+        await respond(
+            session,
+            move.operation_id,
+            202,
+            "RECEIVED",
+            dict(transport_task_id=move.transport_task_id),
+        )
+    assert await service.periodic_terminal()
+    move_paused = await paused_with_uncertain_delivery(move.transport_task_id)
+    assert (enter_paused, move_paused) == (False, False)
+    reader = service.capabilities.transport.get_result
+
+    async def updated(session, **identity):
+        result = await reader(session, **identity)
+        if result.transport_task_id == move.transport_task_id:
+            return replace(result, has_pending_outcome=True)
+        return result
+
+    monkeypatch.setattr(service.capabilities.transport, "get_result", updated)
+    assert not await service.periodic_terminal()
+
+
+@pytest.mark.parametrize("outbound_host", [("ARM02", "ARM01", "NO_TARGET")], indirect=True)
+async def test_accepted_scan2_release_wait_retains_original_until_result(outbound_host):
+    host = outbound_host
+    service = periodic_service(host)
+    async with host.factory.begin() as session:
+        (await session.get(AutoTask, "t")).status = "COMPLETED"
+        await session.delete(await session.get(AutoBinWork, host.work_id))
+    work = await host.scan(timestamp=55, bin_code="A000000099-C")
+    assert work.association == "NO_TASK"
+    async with host.factory.begin() as session:
+        assert (
+            await service.task_flow.start_release(
+                session, work_line_id=1, arrival_id=work.arrival_id, now_ms=60
+            )
+            == "RELEASING"
+        )
+        code = (await session.get(AutoBinWork, work.id)).release_command_code
+    await host.arm_ack(code)
+    assert await service.periodic_terminal()
+    assert (await host.result(code)).status_code == 200
+    assert not await service.periodic_terminal()
+    async with host.factory.begin() as session:
+        assert (
+            await service.task_flow.consume_release(
+                session, work_line_id=1, arrival_id=work.arrival_id, now_ms=70
+            )
+            == "RELEASED"
+        )
+        assert (await session.get(AutoBinWork, work.id)).release_command_code == code
+
+
+async def test_target_recheck_cannot_issue_exception_for_previous_put(
+    decided_outbound, monkeypatch
+):
+    from unittest.mock import AsyncMock
+
+    host = decided_outbound
+    await host.settle("outbound.bin.material.decide@v1", accepted_target())
+    async with host.factory.begin() as session:
+        plate = await host.outbound.advance(
+            session, work_line_id=1, plate_id=host.plate_id, now_ms=60
+        )
+        put = plate.put_command_code
+    assert (await host.arm_result(put, status="FAILED", empty="PUT_FAILED")).status_code == 200
+    async with host.factory.begin() as session:
+        # Historical actions no longer selected for work still participate in rack facts.
+        (await session.get(AutoOutboundPlate, host.plate_id)).pending = False
+        (await session.get(AutoBinWork, host.work_id)).pending = False
+    create = AsyncMock(side_effect=AssertionError("read-only recheck cannot send ECS commands"))
+    monkeypatch.setattr(host.ecs, "create", create)
+    assert not await periodic_service(host).periodic_terminal()
+    create.assert_not_awaited()

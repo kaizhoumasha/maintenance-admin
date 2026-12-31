@@ -295,6 +295,7 @@ async def test_closed_last_cancelled_rack_rechecks_owner_task_completion(
             )
         )
 
+    assert not await flow.host.periodic_terminal()
     state = await flow.host.advance("MANUAL_RACK", (await flow.rows("rack"))[0]["id"])
 
     assert state == "EXECUTING"
@@ -439,3 +440,50 @@ async def test_repeated_outside_cancel_wakeups_preserve_original_action(manual_r
     for _ in range(2):
         assert await flow.rack_advance() == "NOT_ARRIVED"
     assert await flow.rows("rack_action") == original
+
+
+@pytest.mark.parametrize("invalid", ["other_message", "operation", "status_code", "body"])
+async def test_unrelated_rejection_cannot_release_or_wake_expired_entry(
+    manual_host, manual_completion_tools, invalid
+):
+    flow = manual_host
+    await flow.ready()
+    await flow.plan()
+    await flow.reconcile()
+    await cancel_direct(flow)
+    (entry,) = await flow.rows("rack_action")
+    async with flow.factory.begin() as session:
+        original = await session.get(ReliableMessage, entry["submit_message_id"])
+        original.status = "EXPIRED"
+        original.delivery_uncertain = True
+        evidence = original
+        if invalid == "other_message":
+            from tests.helpers import seed_reliable_message
+
+            evidence = await seed_reliable_message(
+                session,
+                target=original.target,
+                operation=original.operation,
+                operation_id="another-operation",
+                next_attempt_at=original.next_attempt_at,
+                created_at=original.created_at,
+                updated_at=original.updated_at,
+                request_raw=b"{}",
+                status="EXPIRED",
+                attempts=1,
+            )
+        evidence.last_http_status = 409 if invalid == "status_code" else 422
+        evidence.last_verdict = "UNKNOWN"
+        evidence.last_response_wire = json.dumps(
+            []
+            if invalid == "body"
+            else dict(
+                operation_id="wrong" if invalid == "operation" else entry["submit_operation_id"],
+                code="REJECTED",
+                data=dict(transport_task_id=entry["transport_task_id"]),
+            )
+        ).encode()
+    assert await flow.host.periodic_terminal()
+    await flow.host.advance("MANUAL_RACK", entry["rack_work_id"])
+    assert (await flow.rows("rack"))[0]["state"] == "ACTIVE"
+    assert not await flow.confirmations()

@@ -3,6 +3,17 @@
 2026-11-03 四表重构后的实体、TASK 终态停发、独立 LINE/WAIT_FACT 与清理边界见[本轮软件验收](2026-11-03-bin-roller-four-table-acceptance.md)及[新设计](../superpowers/specs/2026-11-03-bin-roller-four-table-design.md)。下列旧轮次的表数量、service/segment/opportunity/decision 历史结构及终态继续旧调度的叙述仅为历史验收证据，不作为新 runtime 的恢复合同。
 
 
+## 周期暂停和恢复
+
+`smt_manual` 的周期判定与实际推进使用同一组分页候选。只读判定覆盖所有工作线。所有候选都已结束或仅等待外部事实时，允许暂停该业务的周期投递。暂停保留原任务、货架、料箱和指令责任。既有即时通知及共享复查仍生效。
+
+- 任一工作线出现可消费的结果、新计划可执行工作、完成确认或定时重试时，保留周期调度。到位依赖原始搬运结果，离场按原提交接受证据判断。
+- 普通供箱架和直取架尚未创建进场动作时，只有当前任务需求有效、同工作线同工位的原始进场责任已占满容量，且其他候选均在等待外部事实时才暂停。离场接受后由原业务通知触发补位。若通知丢失或配置扩容，共享复查会重新读取占用情况。容量测试见 `test_position_capacity.py` 和 `test_smt_manual_worker.py`。真实进程测试将共享复查间隔缩短为 3 秒，生产配置仍为 60 秒。
+- 模拟丢失即时通知后，复查应发现已提交的响应。只读复查不消费响应，后续 worker 在原业务事务内推进。
+- 用隔离库把清理时钟移至保留期后，检查未决原消息和 HTTP 尝试仍存在。已取消的进场仅有拒绝记录时仍保护证据，严格匹配原指令的责任释放凭证才允许按保留期清理。
+
+回归入口为 `tests/businesses/smt_manual/test_periodic_flow.py`、`tests/businesses/rack_dispatch/test_manual_retention.py` 和 `tests/tasks/test_periodic_wakeup.py`。清理验证仅在一次性测试库运行。
+
 **2026-11-03 实施状态。** 手工 MANUAL_RACK、MANUAL_BIN、MANUAL_COMPLETION 与组件相关推进在首条 SQL 前采用 SERIALIZABLE。独立 RACK_REPORT 与 SCAN2_RELEASE 保留 REPEATABLE READ。
 
 <a id="position-capacity"></a>

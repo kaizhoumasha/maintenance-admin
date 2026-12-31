@@ -1719,6 +1719,7 @@ async def formal_manual_fixture(
                     session,
                     envelope(operation, data, identity=identity),
                     runtime=state.runtime,
+                    on_committed=business_wakeups.event_committed,
                     on_business_committed=business_wakeups.notify_business_committed,
                     on_owner_committed=business_wakeups.notify_business_committed,
                 )
