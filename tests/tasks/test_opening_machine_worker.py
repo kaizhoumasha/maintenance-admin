@@ -246,6 +246,36 @@ async def delay_result_response(request, call_next):
         assert all(child.returncode is None for child in children.values())
 
 
+@pytest.fixture
+async def repeat_stopped_ticks(opening_stack, real_redis, tmp_path):
+    """Exercise duplicate Beat scans while ECS owns the next step."""
+    from app.tasks.periodic_wakeup import PeriodicWakeupLease, stopped_key
+
+    until = opening_stack[3]
+    marker = tmp_path / "completed-ticks"
+    lease = PeriodicWakeupLease(os.environ["TEST_REDIS_URL"])
+
+    async def stopped():
+        return await real_redis.get(stopped_key("opening_machine"))
+
+    async def ticks():
+        return marker.stat().st_size if marker.exists() else 0
+
+    async def repeat(count):
+        token = await until(stopped)
+        before = await ticks()
+        for _ in range(count):
+            # Simulate a redundant wake only after the previous scan suspended Beat.
+            assert await asyncio.to_thread(lease.resume_if_stopped, "opening_machine", token)
+            token = await until(stopped, lambda value, old=token: value and value != old)
+        await until(ticks, lambda value: value >= before + count)
+
+    try:
+        yield repeat
+    finally:
+        lease.redis.close()
+
+
 async def test_opening_rejected_pick_waits_for_removal_then_resupplies_once(opening_stack):
     api, peer, factory, until, *_ = opening_stack
 
@@ -581,7 +611,7 @@ async def test_opening_worker_retries_while_ecs_is_online_but_in_error(opening_s
 
 
 async def test_opening_worker_status_flaps_and_duplicate_ticks_remain_idempotent(
-    opening_stack, tmp_path
+    opening_stack, tmp_path, repeat_stopped_ticks
 ):
     api, peer, factory, until, _, _, _, _ = opening_stack
     tasks = "/api/v1/dev/opening-machine/wms/tasks"
@@ -615,15 +645,11 @@ async def test_opening_worker_status_flaps_and_duplicate_ticks_remain_idempotent
     assert command[0]["task_type"] == "PICK_AND_PUT"
 
     await peer.put("/mock/status?status=ERROR")
-    before = await ticks()
-    await until(ticks, lambda count: count >= before + 1)
-    await until(ticks, lambda count: count >= before + 2)
+    await repeat_stopped_ticks(2)
     assert [item["command_code"] for item in await commands()] == [command_code]
 
     await peer.put("/mock/status?status=IDLE")
-    before = await ticks()
-    await until(ticks, lambda count: count >= before + 1)
-    await until(ticks, lambda count: count >= before + 2)
+    await repeat_stopped_ticks(2)
     assert [item["command_code"] for item in await commands()] == [command_code]
 
     async with factory() as session:
@@ -640,7 +666,7 @@ async def test_opening_worker_status_flaps_and_duplicate_ticks_remain_idempotent
 
 
 async def test_opening_worker_restart_recovers_status_gate_without_duplicate_scan(
-    opening_stack, tmp_path
+    opening_stack, tmp_path, repeat_stopped_ticks
 ):
     api, peer, factory, until, restart_worker, _, _, _ = opening_stack
     tasks = "/api/v1/dev/opening-machine/wms/tasks"
@@ -678,8 +704,7 @@ async def test_opening_worker_restart_recovers_status_gate_without_duplicate_sca
     command_code = command[0]["command_code"]
     assert command[0]["task_type"] == "PICK_AND_PUT"
 
-    before = await ticks()
-    await until(ticks, lambda count: count >= before + 2)
+    await repeat_stopped_ticks(2)
     assert [item["command_code"] for item in await commands()] == [command_code]
 
     async with factory() as session:
@@ -696,7 +721,7 @@ async def test_opening_worker_restart_recovers_status_gate_without_duplicate_sca
 
 
 async def test_opening_multiple_workers_and_beats_converge_after_worker_exit(
-    opening_stack, tmp_path
+    opening_stack, tmp_path, repeat_stopped_ticks
 ):
     api, peer, factory, until, restart_worker, start_worker, start_beat, _ = opening_stack
     tasks = "/api/v1/dev/opening-machine/wms/tasks"
@@ -733,13 +758,11 @@ async def test_opening_multiple_workers_and_beats_converge_after_worker_exit(
 
     await peer.put("/mock/status?status=ERROR")
     await restart_worker()
-    before = await ticks()
-    await until(ticks, lambda count: count >= before + 2)
+    await repeat_stopped_ticks(2)
     assert [item["command_code"] for item in await commands()] == [command_code]
 
     await peer.put("/mock/status?status=IDLE")
-    before = await ticks()
-    await until(ticks, lambda count: count >= before + 2)
+    await repeat_stopped_ticks(2)
     assert [item["command_code"] for item in await commands()] == [command_code]
 
     async with factory() as session:
