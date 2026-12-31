@@ -1,12 +1,16 @@
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
+from sqlalchemy import select
 
 from app.businesses._components.rack_dispatch.models import RackJob
 from app.core.identifiers import uuid7
+from app.models import ReliableMessage, WorkLine, WorkLinePosition
+from app.tasks.business_tasks import _runtime, advance_pending
 
-from . import apply_outcome, evidence, origin, respond, store
+from . import TaskGrant, apply_outcome, evidence, origin, respond, store
 
 SOURCES = ("AUTO_INBOUND_SOURCE", "AUTO_OUTBOUND_RETURN", "AUTO_OUTBOUND_TARGET")
 
@@ -273,14 +277,7 @@ async def test_auto_new_task_ignores_old_task_responsibility_for_entry(auto_rack
     assert await dispatch.prepare(db, job_id=new, kind="ENTER", source_ref="new-entry", face=None)
 
 
-@pytest.mark.parametrize("source", SOURCES)
-@pytest.mark.parametrize(
-    "invalid", ["template", "owner_domain", "cycle_id", "operation_id", "message_id"]
-)
-async def test_auto_departure_requires_exact_original_acceptance(
-    auto_rack, monkeypatch, source, invalid
-):
-    db, dispatch = auto_rack
+async def register_departure(db, dispatch, source):
     original = auto_origin(source)
     job = await dispatch.register(db, original)
     await dispatch.prepare(
@@ -296,6 +293,18 @@ async def test_auto_departure_requires_exact_original_acceptance(
         {"result": "READY", "rack_destination": {"type": "ZONE", "location_code": "Z"}},
     )
     depart = (await dispatch.advance(db, job_id=job, **facts(job), now_ms=2)).actions[-1]
+    return job, root, depart
+
+
+@pytest.mark.parametrize("source", SOURCES)
+@pytest.mark.parametrize(
+    "invalid", ["template", "owner_domain", "cycle_id", "operation_id", "message_id"]
+)
+async def test_auto_departure_requires_exact_original_acceptance(
+    auto_rack, monkeypatch, source, invalid
+):
+    db, dispatch = auto_rack
+    job, _, depart = await register_departure(db, dispatch, source)
     await respond(
         db,
         depart.submit_operation_id,
@@ -339,3 +348,309 @@ async def test_auto_preparation_requires_exact_arrival_face(auto_rack, source, k
         "ORIGINAL_RESULT_UNAVAILABLE",
     )
     assert all(a.kind != "DEPARTURE_DECIDE" for a in view.actions)
+
+
+@pytest.fixture
+async def auto_departure(callback_db):
+    service = _runtime(callback_db, "smt_auto").services["smt_auto"]
+    dispatch = service.dispatch
+    dispatch.task_admission = TaskGrant()
+    async with callback_db.begin() as db:
+        db.add(
+            WorkLine(
+                id=12,
+                line_code="LINE",
+                line_name="LINE",
+                business_code="smt_auto",
+                position_bindings={"RETURN_RACK": "P"},
+            )
+        )
+        await db.flush()
+        db.add(WorkLinePosition(work_line_id=12, position_code="P", capacity=None))
+        job, ready, depart = await register_departure(db, dispatch, SOURCES[2])
+        message = await db.get(ReliableMessage, depart.submit_message_id)
+        message.status = "EXPIRED"
+        message.delivery_uncertain = True
+        message.last_verdict = "UNKNOWN"
+        message.last_http_status = 422
+    return service, job, ready, depart
+
+
+async def accept_departure(db, depart):
+    await respond(
+        db,
+        depart.submit_operation_id,
+        202,
+        "RECEIVED",
+        {"transport_task_id": depart.transport_task_id},
+    )
+
+
+async def test_expired_auto_departure_pauses_until_original_acceptance(callback_db, auto_departure):
+    service, job, _, depart = auto_departure
+    assert not await service.periodic_terminal()
+    first = await advance_pending(callback_db, "smt_auto", evaluate_terminal=True)
+    async with callback_db.begin() as db:
+        view = await service.dispatch.progress(db, job_id=job)
+        assert view.review_reason == "DEPART_SUBMISSION_EXPIRED"
+        assert view.pending and view.release_requested and view.state == "RELEASING"
+        assert view.actions[-1] == depart and depart.phase == "REGISTERED"
+        assert view.closure_reason is None and view.completed_at_ms is None
+        assert await service.dispatch.pending_upper_id(db, source_kinds=SOURCES) == job
+    assert first.terminal and first.progressed == 1
+    assert await service.periodic_terminal()
+    async with callback_db.begin() as db:
+        await apply_outcome(db, depart, "SUCCEEDED", point="Z")
+    assert await service.periodic_terminal()
+    assert await service.scan_pending() == 0
+    async with callback_db.begin() as db:
+        view = await service.dispatch.progress(db, job_id=job)
+        assert view.pending and view.actions[-1] == depart
+        assert (await db.get(ReliableMessage, depart.submit_message_id)).status == "EXPIRED"
+        assert len(list(await db.scalars(select(ReliableMessage.id)))) == 3
+        await accept_departure(db, depart)
+    assert not await service.periodic_terminal()
+    assert await advance_pending(callback_db, "smt_auto") == 1
+    async with callback_db.begin() as db:
+        view = await service.dispatch.progress(db, job_id=job)
+        assert not view.pending and view.review_reason is None
+        assert view.closure_reason == "DEPARTURE_ACK"
+        assert view.actions[-1].acceptance_basis["message_id"] == depart.submit_message_id
+    assert await service.periodic_terminal()
+
+
+async def test_expired_auto_departure_does_not_hide_other_work(
+    callback_db, auto_departure, monkeypatch
+):
+    from app.businesses._components import pending_snapshot
+
+    service, job, _, _ = auto_departure
+    await service.advance("RACK", job)
+    async with callback_db.begin() as db:
+        other = await service.dispatch.register(
+            db, replace(auto_origin(SOURCES[0]), rack_id="other")
+        )
+    assert not await service.periodic_terminal()
+    monkeypatch.setattr(pending_snapshot, "PENDING_SNAPSHOT_BATCH_SIZE", 1)
+    seen = []
+
+    async def advance(kind, record_id, **kwargs):
+        seen.append((kind, record_id))
+
+    monkeypatch.setattr(service, "advance", advance)
+    await service.scan_pending()
+    assert seen == [("RACK", other)]
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("submission_delivery_status", "PENDING"),
+        ("submission_delivery_status", "SENDING"),
+        ("submission_state", "UNAVAILABLE"),
+        ("submission_message_id", -1),
+        ("submission_target", "wrong"),
+        ("cycle_id", "another-cycle"),
+        ("has_submission_acceptance", True),
+    ],
+)
+async def test_auto_pause_rechecks_original_evidence(auto_departure, monkeypatch, field, value):
+    service, job, _, _ = auto_departure
+    transport = service.capabilities.transport
+    read = transport.get_result
+
+    async def changed(db, **kwargs):
+        return replace(await read(db, **kwargs), **{field: value})
+
+    with monkeypatch.context() as patch:
+        patch.setattr(transport, "get_result", changed)
+        assert (await service.advance("RACK", job)).review_reason is None
+        assert not await service.periodic_terminal()
+    await service.advance("RACK", job)
+    assert await service.periodic_terminal()
+    monkeypatch.setattr(transport, "get_result", changed)
+    assert not await service.periodic_terminal()
+    assert (await service.advance("RACK", job)).review_reason is None
+
+
+async def test_pending_auto_departure_keeps_original_messages_until_acceptance(
+    callback_db, auto_departure
+):
+    from app.tasks.reliable_tasks import run_cleanup
+    from tests.helpers import seed_reliable_message
+
+    service, job, ready, depart = auto_departure
+    future = datetime.now(UTC) + timedelta(days=91)
+    await service.advance("RACK", job)
+    async with callback_db.begin() as db:
+        now = datetime.now(UTC)
+        unrelated = await seed_reliable_message(
+            db,
+            target="test",
+            operation="opaque",
+            operation_id=str(uuid7()),
+            request_raw=b"test",
+            status="EXPIRED",
+            next_attempt_at=now,
+            created_at=now,
+            updated_at=now,
+        )
+    assert await run_cleanup(callback_db, 90, now=future, batch=1) == 1
+    async with callback_db.begin() as db:
+        assert await db.get(ReliableMessage, unrelated.id) is None
+        decision = await db.get(ReliableMessage, ready.message_id)
+        submit = await db.get(ReliableMessage, depart.submit_message_id)
+        assert decision and decision.terminal_response_wire
+        assert submit and submit.frozen_request_wire and submit.status == "EXPIRED"
+        await accept_departure(db, depart)
+    assert (await service.advance("RACK", job)).closure_reason == "DEPARTURE_ACK"
+    assert await run_cleanup(callback_db, 90, now=future, batch=1) == 2
+
+
+async def test_expired_auto_departure_keeps_http_evidence_until_acceptance(
+    callback_db, auto_departure
+):
+    from app.integrations.http_exchanges import reconcile_outbound
+    from app.models import ReliableDeliveryAttempt, TransportHttpExchange, WmsHttpExchange
+    from app.tasks.callback_tasks import run_cleanup, run_history_cleanup
+
+    service, job, ready, depart = auto_departure
+    now = datetime.now(UTC)
+    future = now + timedelta(days=91)
+    raw = b'{"code":"REJECTED","data":{"reason_code":"NO_POSITION"}}'
+    async with callback_db.begin() as db:
+        for identity in (ready.message_id, depart.submit_message_id):
+            message = await db.get(ReliableMessage, identity)
+            owner = message.business_key
+            db.add(
+                ReliableDeliveryAttempt(
+                    id=uuid7(),
+                    message_id=identity,
+                    lease_id=str(uuid7()),
+                    protocol=message.protocol,
+                    exchange_id=message.exchange_id,
+                    request_record_id=message.request_record_id,
+                    operation=message.operation,
+                    operation_id=message.operation_id,
+                    business_key=owner,
+                    peer_endpoint="test",
+                    traffic_source="MOCK",
+                    http_method="POST",
+                    endpoint_path="/test",
+                    started_at=now,
+                    finished_at=now,
+                    attempt_state="FINISHED",
+                    request_wire=message.frozen_request_wire,
+                    response_wire=message.terminal_response_wire or raw,
+                    response_record_id=uuid7(),
+                    response_http_status=message.last_http_status,
+                    response_state="RESPONSE_OBSERVED",
+                )
+            )
+    assert await reconcile_outbound(callback_db, now=now) == 2
+    await service.advance("RACK", job)
+    for clean in (run_cleanup, run_history_cleanup):
+        assert await clean(callback_db, 90, now=future, batch=1) == 0
+    async with callback_db.begin() as db:
+        assert await db.scalar(select(WmsHttpExchange.response_wire))
+        assert await db.scalar(select(TransportHttpExchange.response_wire)) == raw
+        await accept_departure(db, depart)
+    assert (await service.advance("RACK", job)).closure_reason == "DEPARTURE_ACK"
+    assert await run_history_cleanup(callback_db, 90, now=future, batch=1) == 2
+
+
+@pytest.mark.parametrize("state", ["INVALID", "IDENTITY_MISMATCH"])
+async def test_invalid_acceptance_cannot_pause_auto_departure(auto_departure, monkeypatch, state):
+    service, job, _, _ = auto_departure
+    transport = service.capabilities.transport
+    read = transport.get_submission_acceptance
+
+    async def invalid(db, **kwargs):
+        return replace(await read(db, **kwargs), state=state)
+
+    await service.advance("RACK", job)
+    assert await service.periodic_terminal()
+    monkeypatch.setattr(transport, "get_submission_acceptance", invalid)
+    assert not await service.periodic_terminal()
+    assert (await service.advance("RACK", job)).review_reason is None
+
+
+async def test_auto_evidence_read_error_keeps_scan_eligible(auto_departure, monkeypatch):
+    service, job, _, _ = auto_departure
+    await service.advance("RACK", job)
+
+    async def unavailable(*args, **kwargs):
+        raise RuntimeError("transport evidence unavailable")
+
+    monkeypatch.setattr(service.capabilities.transport, "get_result", unavailable)
+    assert not await service.periodic_terminal()
+    assert await service.scan_pending() == 1
+
+
+async def test_auto_departure_with_changed_decision_identity_is_not_paused(
+    callback_db, auto_departure
+):
+    from app.businesses._components.rack_dispatch.models import RackAction
+
+    service, job, ready, _ = auto_departure
+    await service.advance("RACK", job)
+    async with callback_db.begin() as db:
+        row = await db.get(RackAction, ready.id)
+        row.decision_operation_id = str(uuid7())
+    assert not await service.periodic_terminal()
+    view = await service.advance("RACK", job)
+    assert view.pending and view.review_reason != "DEPART_SUBMISSION_EXPIRED"
+
+
+async def test_saved_late_ack_resumes_auto_without_changing_expired_delivery(
+    callback_db, auto_departure
+):
+    import json
+
+    from app.http_client import DeliveryState, HttpResult
+    from app.integrations.wms_transport import TransportSubmitAdapter
+    from app.integrations.wms_transport.acceptance import submission_observer
+    from app.reliable import OutgoingMessage
+    from app.reliable.store import AttemptOutcome, Claim
+
+    service, job, _, depart = auto_departure
+    await service.advance("RACK", job)
+    assert await service.periodic_terminal()
+    async with callback_db.begin() as db:
+        row = await db.get(ReliableMessage, depart.submit_message_id)
+        original = OutgoingMessage(
+            row.target,
+            row.operation,
+            row.operation_id,
+            row.frozen_request_wire,
+            row.business_key,
+            row.trace_id,
+            row.created_at,
+            row.expires_at,
+        )
+    body = json.dumps(
+        dict(
+            operation_id=original.operation_id,
+            code="DUPLICATE",
+            timestamp=100,
+            data={"transport_task_id": depart.transport_task_id},
+        )
+    ).encode()
+    response = HttpResult(DeliveryState.HTTP_RESPONSE_COMPLETE, None, 200, (), body)
+    verdict = TransportSubmitAdapter().classify_response(original, response)
+    notices = []
+    observe = submission_observer(
+        service.capabilities.transport.outbox.targets, callback_db, notices.append
+    )
+    await observe(
+        Claim(row.id, original, str(uuid7()), datetime.now(UTC), 1),
+        AttemptOutcome("DONE", result=response, verdict=verdict),
+    )
+    assert notices == ["smt_auto"]
+    assert not await service.periodic_terminal()
+    assert await service.scan_pending() == 1
+    async with callback_db.begin() as db:
+        assert (await db.get(ReliableMessage, row.id)).status == "EXPIRED"
+        view = await service.dispatch.progress(db, job_id=job)
+        assert view.closure_reason == "DEPARTURE_ACK"
+        assert view.actions[-1].acceptance_basis["response_code"] == "DUPLICATE"

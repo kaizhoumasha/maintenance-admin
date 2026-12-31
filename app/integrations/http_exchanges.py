@@ -757,10 +757,15 @@ def _retained_command_trace(exchange, cutoff):
     )
 
 
-async def cleanup_exchanges(factory, days, *, now=None, limit=500):
+async def cleanup_exchanges(factory, days, *, now=None, limit=500, protected_message_ids=None):
     cutoff = (now or datetime.now(UTC)) - timedelta(days=days)
     attempt = ReliableDeliveryAttempt
     models = (WmsHttpExchange, EcsHttpExchange, TransportHttpExchange)
+    eligible = (
+        attempt.message_id.not_in(protected_message_ids)
+        if protected_message_ids is not None
+        else True
+    )
     total = 0
     while True:
         async with factory.begin() as session:
@@ -771,6 +776,7 @@ async def cleanup_exchanges(factory, days, *, now=None, limit=500):
                         attempt.started_at < cutoff,
                         attempt.finished_at.is_not(None),
                         ~_retained_runtime_wms_reply(),
+                        eligible,
                     )
                     .order_by(attempt.id)
                     .limit(limit)
