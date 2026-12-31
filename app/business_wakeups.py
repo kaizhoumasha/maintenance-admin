@@ -4,6 +4,7 @@ import logging
 from functools import partial
 from time import time_ns
 
+from redis.exceptions import RedisError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -14,7 +15,11 @@ from app.integrations.wms_request.operation import operations
 from app.integrations.wms_transport import OPERATION
 from app.models.transport import TransportTask
 from app.reliable import OutgoingMessage
-from app.tasks.periodic_wakeup import IMMEDIATE_TRIGGER_KIND, TRIGGER_KIND_HEADER
+from app.tasks.periodic_wakeup import (
+    IMMEDIATE_TRIGGER_KIND,
+    TRIGGER_KIND_HEADER,
+    get_periodic_wakeup_lease,
+)
 from app.transactions import after_commit
 from app.xray_dispatch_trace import SOURCE, TRIGGER, DispatchTrace
 
@@ -49,6 +54,11 @@ def enqueue_business(
         else (business, operation, operation_id, time_ns() // 1_000_000)
     )
     task_options = {"headers": {TRIGGER_KIND_HEADER: IMMEDIATE_TRIGGER_KIND}}
+    # A committed fact needs the Beat fallback even if broker publication fails.
+    try:
+        get_periodic_wakeup_lease().resume(business)
+    except RedisError:
+        logger.warning("Periodic wakeup resume failed", extra={"business": business})
     trace = None
     if business == "xray":
         headers = {

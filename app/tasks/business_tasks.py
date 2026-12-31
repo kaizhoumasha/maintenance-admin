@@ -1,5 +1,6 @@
 """Assemble task resources and delegate to the catalog-owned business pending entry."""
 
+from dataclasses import dataclass
 from functools import partial
 
 from redis.exceptions import RedisError
@@ -25,6 +26,12 @@ from app.tasks.periodic_wakeup import (
     get_periodic_wakeup_lease,
 )
 from app.xray_dispatch_trace import DispatchTrace, track_worker
+
+
+@dataclass(frozen=True)
+class PendingAdvanceResult:
+    progressed: int
+    terminal: bool
 
 
 def _runtime(factory, business: str | None):
@@ -55,14 +62,37 @@ def _runtime(factory, business: str | None):
 
 
 async def advance_pending(
-    factory, business: str, operation=None, operation_id=None, notified_at_ms=None
-) -> int:
+    factory,
+    business: str,
+    operation=None,
+    operation_id=None,
+    notified_at_ms=None,
+    evaluate_terminal: bool = False,
+) -> int | PendingAdvanceResult:
     runtime = _runtime(factory, business)
     if operation is not None:
-        return await runtime.progressions[business](
+        result = await runtime.progressions[business](
             operation=operation, operation_id=operation_id, notified_at_ms=notified_at_ms
         )
-    return await runtime.progressions[business]()
+    else:
+        result = await runtime.progressions[business]()
+    if not evaluate_terminal:
+        return result
+    checker = runtime.periodic_terminals.get(business)
+    return PendingAdvanceResult(
+        progressed=result,
+        terminal=await checker() if checker is not None else False,
+    )
+
+
+def has_pending_work(business: str) -> bool:
+    """Read durable work after a missed notification, without advancing it in Beat."""
+
+    async def check(factory):
+        checker = _runtime(factory, business).periodic_terminals.get(business)
+        return checker is None or not await checker()
+
+    return run_with_factory(get_settings().DATABASE_URL, check, timeout=2)
 
 
 @celery_app.task(name="business.advance_pending", ignore_result=True, bind=True)
@@ -86,10 +116,11 @@ def advance_business_pending(
         if not execution_token:
             return 0
         heartbeat = lease.heartbeat(business, execution_token)
+    terminal = False
     trace = DispatchTrace.read(request.id, request.headers) if business == "xray" else None
     try:
         with track_worker(trace):
-            return run_with_factory(
+            outcome = run_with_factory(
                 get_settings().DATABASE_URL,
                 partial(
                     advance_pending,
@@ -97,13 +128,18 @@ def advance_business_pending(
                     operation=operation,
                     operation_id=operation_id,
                     notified_at_ms=notified_at_ms,
+                    evaluate_terminal=periodic,
                 ),
             )
+        if isinstance(outcome, PendingAdvanceResult):
+            terminal = outcome.terminal
+            return outcome.progressed
+        return outcome
     finally:
         if heartbeat is not None:
             heartbeat.close()
         if lease is not None:
             try:
-                lease.release(business, execution_token)
+                lease.release(business, execution_token, terminal=terminal)
             except RedisError:
                 pass

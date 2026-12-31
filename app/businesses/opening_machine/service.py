@@ -588,6 +588,17 @@ class OpeningMachineService:
             if after is None:
                 return total
 
+    async def periodic_terminal(self) -> bool:
+        async with self.capabilities.session_factory() as session:
+            pending = await session.scalar(
+                select(OpeningTask.id)
+                .where(
+                    OpeningTask.pending | OpeningTask.state.in_(("QUEUED", "STARTING", "STARTED"))
+                )
+                .limit(1)
+            )
+        return pending is None
+
     async def _scan_page(self, limit, after, ceiling):
         async with self.capabilities.session_factory() as session, session.begin():
             query = select(OpeningTask.id, OpeningTask.workline_code, OpeningTask.state).where(

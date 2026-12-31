@@ -162,6 +162,17 @@ class SmtManualService(SmtManualTaskFlow):
                         total += 1
             return total
 
+    async def periodic_terminal(self) -> bool:
+        async with self.capabilities.session_factory() as session:
+            if await session.scalar(select(self._pending_tasks().exists())):
+                return False
+            for kind in KINDS[1:]:
+                if await self._pending_owner(kind).pending_snapshot_ids(
+                    session, kind=kind, after_id=None, limit=1
+                ):
+                    return False
+        return True
+
     async def advance(self, kind: str, record_id: str) -> str:
         if kind not in KINDS:
             raise ValueError("unsupported manual work kind")

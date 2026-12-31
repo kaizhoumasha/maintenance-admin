@@ -175,6 +175,15 @@ class XrayService:
             + await self._scan_rack_jobs(limit)
         )
 
+    async def periodic_terminal(self) -> bool:
+        async with self.capabilities.session_factory() as session:
+            for table in (RackPreparation, Reel):
+                if await session.scalar(select(table.id).where(table.pending).limit(1)):
+                    return False
+            if await self.racks.dispatch.pending_upper_id(session, source_kinds=XRAY_SOURCES):
+                return False
+        return True
+
     async def _scan_rack_jobs(self, limit):
         dispatch = self.racks.dispatch
         factory = self.capabilities.session_factory

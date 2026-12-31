@@ -342,6 +342,21 @@ class SmtAutoService(AutoTaskService):
                         preceding_ms += (perf_counter() - started) * 1000
             return total
 
+    async def periodic_terminal(self) -> bool:
+        now_ms = unix_ms(self.wms.clock())
+        async with self.capabilities.session_factory() as session:
+            for query in self._pending(now_ms).values():
+                if await session.scalar(select(query.exists())):
+                    return False
+            if await self.dispatch.pending_upper_id(session, source_kinds=RACK_SOURCES):
+                return False
+            for kind in ROLLER_KINDS:
+                if await self.roller.pending_snapshot_ids(
+                    session, kind=kind, after_id=None, limit=1
+                ):
+                    return False
+        return True
+
     async def advance_original(
         self, session, kind, record_id, *, now_ms, operation=None, timing=None
     ):

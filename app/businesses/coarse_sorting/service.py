@@ -2604,6 +2604,27 @@ class CoarseSortingService:
                 cursor[3] = ids[-1]
         return total
 
+    async def periodic_terminal(self) -> bool:
+        async with self.capabilities.session_factory() as session:
+            if (
+                await session.scalar(
+                    select(self.scan_table.c.id).where(self.scan_table.c.pending).limit(1)
+                )
+                is not None
+            ):
+                return False
+            if self.preparation_table is not None and await session.scalar(
+                select(self.preparation_table.c.id)
+                .where(self.preparation_table.c.state.not_in(("READY", "DEPART_ACCEPTED")))
+                .limit(1)
+            ):
+                return False
+            if self.rack_dispatch and await self.rack_dispatch.pending_upper_id(
+                session, source_kinds=("COARSE_INCOMING", "COARSE_WMS_PRESENT")
+            ):
+                return False
+        return True
+
 
 async def read_scan(session, digest: str) -> dict | None:
     """Read the persisted scan, including its PUT outcome and WMS report status."""
