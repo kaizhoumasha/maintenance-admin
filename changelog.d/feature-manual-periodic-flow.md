@@ -1,0 +1,2 @@
+- SMT AUTO WorkLine 竞争改为 NOWAIT，忙线时回滚当前事务并让出推进，避免周期任务和即时唤醒长时间串行等待。
+- 补齐 INBOUND_REPORT、OUTBOUND_REPORT、ARCHIVE、BIN_RELEASE_RESULT 的忙线传播，并增加 PostgreSQL 并发、真实 worker 唤醒和业务状态只推进一次的回归验证。
