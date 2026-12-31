@@ -1,6 +1,7 @@
 """Caller-transactional rack dispatch. Only original WMS/Transport ports grant progress."""
 
 import json
+import logging
 from copy import deepcopy
 from dataclasses import asdict, fields
 from datetime import UTC, datetime
@@ -14,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.businesses.runtime import Capabilities
 from app.core.clock import unix_ms
 from app.core.identifiers import uuid7
+from app.diagnostics import log_exception
 from app.integrations.wms_transport import (
     OPERATION as TRANSPORT_OPERATION,
 )
@@ -43,6 +45,7 @@ from .contracts import (
 from .models import RackAction, RackJob
 
 AUTO_SOURCES = ("AUTO_INBOUND_SOURCE", "AUTO_OUTBOUND_RETURN", "AUTO_OUTBOUND_TARGET")
+DEPART_SUBMISSION_EXPIRED = "DEPART_SUBMISSION_EXPIRED"
 COARSE_SOURCES = ("COARSE_INCOMING", "COARSE_WMS_PRESENT")
 XRAY_SOURCES = ("XRAY_RETURN",)
 _XRAY_LATE_ARRIVAL_MOVES = (("ENTER", "CTU01"), ("ROTATE", "CTU02"))
@@ -642,6 +645,44 @@ class RackDispatch:
             query = query.where(RackJob.id > after_id)
         query = query.limit(limit)
         return tuple(await session.scalars(query))
+
+    async def runnable_auto_ids(self, session: AsyncSession, *, after_id=None, limit=1000):
+        """Keep pending responsibility visible even when only a new ACK can advance it."""
+        query = (await self._pending_ids(session, AUTO_SOURCES)).add_columns(RackJob.review_reason)
+        query = query.order_by(RackJob.id).limit(limit)
+        while True:
+            page = query.where(RackJob.id > after_id) if after_id is not None else query
+            rows = (await session.execute(page)).all()
+            runnable = []
+            for job_id, reason in rows:
+                if reason == DEPART_SUBMISSION_EXPIRED and await self._still_expired(
+                    session, job_id
+                ):
+                    continue
+                runnable.append(job_id)
+            if runnable or not rows or len(rows) < limit:
+                return tuple(runnable)
+            after_id = rows[-1].id
+
+    async def _still_expired(self, session, job_id):
+        job = await self._job(session, job_id)
+        actions = await self._actions(session, job)
+        if not actions or self._departure_intent_error(job, actions):
+            return False
+        try:
+            submission = await self._read_submission(session, actions[-1])
+            return await self._expired_auto_departure(session, job, actions[-1], submission)
+        except Exception as error:
+            # An inconclusive read must not suppress this job or starve the rest of the page.
+            log_exception(
+                logging.getLogger(__name__),
+                "Rack submission recheck failed",
+                error,
+                component="rack_dispatch",
+                phase="recheck",
+                context={"request_id": job_id},
+            )
+            return False
 
     async def pending_ids(
         self,
@@ -1899,7 +1940,9 @@ class RackDispatch:
             and job.position_action_id == last.previous_action_id
             and job.actual_position == last.source == last.target == _point(job.point)
         ):
-            acceptance = await self._submission_acceptance(session, job, last)
+            acceptance = self._validated_acceptance(
+                job, last, await self._read_submission(session, last)
+            )
             if acceptance is not None:
                 last.acceptance_basis = asdict(acceptance)
                 last.accepted_at_ms = acceptance.accepted_at
@@ -2301,35 +2344,56 @@ class RackDispatch:
         job.current_action_id = job.position_action_id
         return True
 
-    async def _consume_decision(self, session, job, previous, now_ms):
-        """Read the original response once, including when new movement is blocked."""
+    @staticmethod
+    def _decision_request_error(job, previous):
         from app.businesses._components.rack_dispatch.request.rack_departure_decide_v1 import (
-            DECISION,
             OPERATION,
             DepartureRequest,
         )
 
-        stored = previous.decision
-        late_response_id = None
         if (
             previous.operation != OPERATION
             or not previous.decision_operation_id
             or previous.message_id is None
             or previous.message_id <= 0
         ):
-            job.review_reason = "INVALID_DEPARTURE_IDENTITY"
-            return False
+            return "INVALID_DEPARTURE_IDENTITY"
         try:
             original = DepartureRequest.model_validate(previous.request)
         except ValueError:
-            job.review_reason = "INVALID_DEPARTURE_REQUEST"
-            return False
+            return "INVALID_DEPARTURE_REQUEST"
         if (
             original.rack_id != job.rack_id
             or original.workline_code != job.workline_code
             or original.current_location.location_code != job.point
         ):
-            job.review_reason = "INVALID_DEPARTURE_REQUEST"
+            return "INVALID_DEPARTURE_REQUEST"
+        return None
+
+    @staticmethod
+    def _validate_decision(previous, stored):
+        from app.businesses._components.rack_dispatch.request.rack_departure_decide_v1 import (
+            DECISION,
+        )
+
+        try:
+            decision = DECISION.validate_python(stored).model_dump(mode="json")
+        except ValueError:
+            return None, "INVALID_DEPARTURE_DECISION"
+        if decision.get("rack_destination") == previous.request["current_location"]:
+            return None, "INVALID_DEPARTURE_DESTINATION"
+        return decision, None
+
+    async def _consume_decision(self, session, job, previous, now_ms):
+        """Read the original response once, including when new movement is blocked."""
+        from app.businesses._components.rack_dispatch.request.rack_departure_decide_v1 import (
+            OPERATION,
+        )
+
+        stored = previous.decision
+        late_response_id = None
+        if error := self._decision_request_error(job, previous):
+            job.review_reason = error
             return False
         if stored is None:
             result = await self.capabilities.wms.get_result(
@@ -2349,13 +2413,9 @@ class RackDispatch:
                 return False
             stored = result.response_data
             late_response_id = result.late_response_record_id
-        try:
-            decision = DECISION.validate_python(stored).model_dump(mode="json")
-        except ValueError:
-            job.review_reason = "INVALID_DEPARTURE_DECISION"
-            return False
-        if decision.get("rack_destination") == previous.request["current_location"]:
-            job.review_reason = "INVALID_DEPARTURE_DESTINATION"
+        decision, error = self._validate_decision(previous, stored)
+        if error:
+            job.review_reason = error
             return False
         if previous.decision is None:
             previous.phase = decision["result"]
@@ -2486,7 +2546,7 @@ class RackDispatch:
         if not previous:
             job.release_basis = basis
 
-    async def _settle_departure(self, session, job, actions, now_ms) -> bool:
+    def _departure_intent_error(self, job, actions):
         action = actions[-1]
         ready = next((a for a in actions if a.id == action.previous_action_id), None)
         if (
@@ -2497,23 +2557,63 @@ class RackDispatch:
             or ready.kind != "DEPARTURE_DECIDE"
             or ready.phase != "READY"
             or not ready.decision
+            or (
+                job.source_kind in AUTO_SOURCES and action.source_ref != ready.decision_operation_id
+            )
             or action.template != _templates(job)["DEPART"]
             or action.source != _point(job.point)
             or action.target_face is not None
             or action.caller != job.caller
         ):
-            job.review_reason = "INVALID_DEPARTURE_INTENT"
-            return False
-        if not await self._consume_decision(session, job, ready, now_ms):
-            return False
-        destination = ready.decision["rack_destination"]
+            return "INVALID_DEPARTURE_INTENT"
+        if error := self._decision_request_error(job, ready):
+            return error
+        decision, error = self._validate_decision(ready, ready.decision)
+        if error:
+            return error
+        if decision["result"] != "READY":
+            return "INVALID_DEPARTURE_INTENT"
+        destination = decision["rack_destination"]
         if action.target != {
             "kind": destination["type"],
             "location_code": destination["location_code"],
         }:
-            job.review_reason = "INVALID_DEPARTURE_INTENT"
+            return "INVALID_DEPARTURE_INTENT"
+        return None
+
+    async def _expired_auto_departure(self, session, job, action, submission):
+        if not (
+            job.owner_domain == "smt_auto"
+            and job.source_kind in AUTO_SOURCES
+            and job.state == "RELEASING"
+            and job.pending
+            and job.release_requested
+            and job.review_reason in (None, DEPART_SUBMISSION_EXPIRED)
+            and action.template == "F01"
+            and action.phase == "REGISTERED"
+            and action.acceptance_basis is None
+            and action.accepted_at_ms is None
+            and submission.state == "MISSING"
+            and submission.basis is None
+        ):
             return False
-        acceptance = await self._submission_acceptance(session, job, action)
+        result = await self._result(session, job, action)
+        return bool(
+            result
+            and result.submission_state == "AVAILABLE"
+            and result.submission_message_id == action.submit_message_id
+            and result.submission_target == action.submit_target
+            and result.has_submission_acceptance is False
+            and result.submission_delivery_status == "EXPIRED"
+        )
+
+    async def _settle_departure(self, session, job, actions, now_ms) -> bool:
+        if error := self._departure_intent_error(job, actions):
+            job.review_reason = error
+            return False
+        action = actions[-1]
+        submission = await self._read_submission(session, action)
+        acceptance = self._validated_acceptance(job, action, submission)
         if acceptance is not None:
             action.phase = "ACCEPTED"
             action.acceptance_basis = asdict(acceptance)
@@ -2522,6 +2622,10 @@ class RackDispatch:
             proof = dict(action_id=action.id, acceptance_basis=action.acceptance_basis)
         else:
             if action.template != "CTU03":
+                if await self._expired_auto_departure(session, job, action, submission):
+                    job.review_reason = DEPART_SUBMISSION_EXPIRED
+                elif job.review_reason == DEPART_SUBMISSION_EXPIRED:
+                    job.review_reason = None
                 return False
             result = await self._result(session, job, action)
             proof = self._storage_rejection_proof(job, action, result)
@@ -2585,13 +2689,15 @@ class RackDispatch:
             response_data=data,
         )
 
-    async def _submission_acceptance(self, session, job, action):
-        acceptance = await self.capabilities.transport.get_submission_acceptance(
+    async def _read_submission(self, session, action):
+        return await self.capabilities.transport.get_submission_acceptance(
             session,
             transport_task_id=action.transport_task_id,
             client_request_id=action.client_request_id,
             caller=_caller(action),
         )
+
+    def _validated_acceptance(self, job, action, acceptance):
         basis = acceptance.basis
         if (
             acceptance.state != "ACCEPTED"
@@ -2629,6 +2735,37 @@ class RackDispatch:
         )
 
 
+def _auto_rack():
+    return (RackJob.owner_domain == "smt_auto") & RackJob.source_kind.in_(AUTO_SOURCES)
+
+
+def expired_inbound_departure(work_line_id, task_id):
+    """Archive cannot consume this handoff until the rack recheck clears its review."""
+    return (
+        select(RackJob.id)
+        .where(
+            RackJob.owner_domain == "smt_auto",
+            RackJob.source_kind == "AUTO_INBOUND_SOURCE",
+            RackJob.work_line_id == work_line_id,
+            RackJob.task_id == task_id,
+            RackJob.pending,
+            RackJob.state == "RELEASING",
+            RackJob.review_reason == DEPART_SUBMISSION_EXPIRED,
+        )
+        .exists()
+    )
+
+
+def pending_auto_message_ids():
+    """Keep the HTTP attempts alongside their original pending AUTO messages."""
+    message = func.coalesce(RackAction.message_id, RackAction.submit_message_id)
+    return (
+        select(message)
+        .join(RackJob, RackAction.job_id == RackJob.id)
+        .where(RackJob.pending, _auto_rack(), message.is_not(None))
+    )
+
+
 async def pending_message_references(session, *, candidate_ids):
     """Original active rack references for one cleanup batch, including their line owners."""
     if not candidate_ids:
@@ -2639,6 +2776,7 @@ async def pending_message_references(session, *, candidate_ids):
         .where(
             RackJob.pending.is_(True),
             RackJob.source_kind.in_(("ROLLER_ORDINARY", "ROLLER_DRAIN", *XRAY_SOURCES))
+            | _auto_rack()
             | (
                 (RackJob.owner_domain == "coarse_sorting") & RackJob.source_kind.in_(COARSE_SOURCES)
             ),

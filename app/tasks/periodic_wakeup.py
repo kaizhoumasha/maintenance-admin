@@ -8,7 +8,9 @@ from time import monotonic
 
 from celery.beat import PersistentScheduler
 from redis import Redis
+from redis.backoff import NoBackoff
 from redis.exceptions import RedisError
+from redis.retry import Retry
 
 from app.core.config import get_settings
 from app.core.identifiers import uuid7
@@ -21,23 +23,46 @@ LEASE_TOKEN_HEADER = "periodic_lease_token"
 LEASE_KEY_PREFIX = "celery:periodic-wakeup:"
 COMPLETED_KEY_PREFIX = "celery:periodic-wakeup-completed:"
 CLAIM_KEY_PREFIX = "celery:periodic-wakeup-claim:"
+STOPPED_KEY_PREFIX = "celery:periodic-wakeup-stopped:"
+FENCE_KEY_PREFIX = "celery:periodic-wakeup-fence:"
+RECHECK_TASK = "business.recheck_stopped"
+RECHECK_SECONDS = 60
 LEASE_SECONDS = 300
 MAX_HEARTBEAT_SECONDS = 900
+
+_ACQUIRE = """
+if redis.call('exists', KEYS[2]) == 1 then return 0 end
+return redis.call('set', KEYS[1], ARGV[1], 'EX', ARGV[2], 'NX')
+"""
+
+_RESUME_IF_STOPPED = """
+if redis.call('get', KEYS[1]) == ARGV[1] then
+    return redis.call('del', KEYS[1])
+end
+return 0
+"""
 
 # Replace the publication token with a unique execution token in one operation.
 # A redelivery can recover a missing lease only while no completion is recorded.
 _CLAIM = """
+if redis.call('exists', KEYS[4]) == 1 then return 0 end
 local owner = redis.call('get', KEYS[1])
 if owner and owner ~= ARGV[1] then return 0 end
 if not owner and redis.call('exists', KEYS[2]) == 1 then return 0 end
 if redis.call('exists', KEYS[3]) == 1 then return 0 end
 redis.call('set', KEYS[1], ARGV[2], 'EX', ARGV[3])
+-- Only this execution may stop publication. A new immediate wake revokes that right.
+redis.call('set', KEYS[5], ARGV[2], 'EX', ARGV[4])
 return 1
 """
 
 _RELEASE_IF_OWNER = """
 if redis.call('get', KEYS[1]) == ARGV[1] then
     redis.call('set', KEYS[2], ARGV[1], 'EX', ARGV[2])
+    if redis.call('get', KEYS[4]) == ARGV[1] then
+        if ARGV[3] == '1' then redis.call('set', KEYS[3], ARGV[1]) end
+        redis.call('del', KEYS[4])
+    end
     return redis.call('del', KEYS[1])
 end
 return 0
@@ -57,6 +82,14 @@ def lease_key(business: str) -> str:
 
 def completed_key(business: str) -> str:
     return f"{COMPLETED_KEY_PREFIX}{business}"
+
+
+def stopped_key(business: str) -> str:
+    return f"{STOPPED_KEY_PREFIX}{business}"
+
+
+def fence_key(business: str) -> str:
+    return f"{FENCE_KEY_PREFIX}{business}"
 
 
 def claim_key(business: str, token: str) -> str:
@@ -93,24 +126,49 @@ class PeriodicWakeupHeartbeat:
 class PeriodicWakeupLease:
     def __init__(self, redis_url: str, *, ttl: int = LEASE_SECONDS):
         self.redis = Redis.from_url(
-            redis_url, decode_responses=True, socket_connect_timeout=1, socket_timeout=1
+            redis_url,
+            decode_responses=True,
+            socket_connect_timeout=1,
+            socket_timeout=1,
+            retry=Retry(NoBackoff(), 0),
         )
         self.ttl = ttl
 
+    def resume(self, business: str) -> None:
+        self.redis.delete(stopped_key(business), fence_key(business))
+
+    def stopped_token(self, business: str) -> str | None:
+        return self.redis.get(stopped_key(business))
+
+    def resume_if_stopped(self, business: str, stopped: str) -> bool:
+        return bool(self.redis.eval(_RESUME_IF_STOPPED, 1, stopped_key(business), stopped))
+
     def acquire(self, business: str, token: str) -> bool:
-        return bool(self.redis.set(lease_key(business), token, nx=True, ex=self.ttl))
+        return bool(
+            self.redis.eval(
+                _ACQUIRE,
+                2,
+                lease_key(business),
+                stopped_key(business),
+                token,
+                self.ttl,
+            )
+        )
 
     def claim(self, business: str, token: str) -> str | None:
         execution_token = str(uuid7())
         claimed = self.redis.eval(
             _CLAIM,
-            3,
+            5,
             lease_key(business),
             completed_key(business),
             claim_key(business, token),  # Respect claims from workers during rolling upgrades.
+            stopped_key(business),
+            fence_key(business),
             token,
             execution_token,
             self.ttl,
+            self.ttl + MAX_HEARTBEAT_SECONDS,
         )
         return execution_token if claimed else None
 
@@ -128,15 +186,18 @@ class PeriodicWakeupLease:
     def heartbeat(self, business: str, token: str) -> PeriodicWakeupHeartbeat:
         return PeriodicWakeupHeartbeat(self, business, token)
 
-    def release(self, business: str, token: str) -> bool:
+    def release(self, business: str, token: str, *, terminal: bool = False) -> bool:
         return bool(
             self.redis.eval(
                 _RELEASE_IF_OWNER,
-                2,
+                4,
                 lease_key(business),
                 completed_key(business),
+                stopped_key(business),
+                fence_key(business),
                 token,
                 self.ttl,
+                "1" if terminal else "0",
             )
         )
 
@@ -146,6 +207,8 @@ def get_periodic_wakeup_lease() -> PeriodicWakeupLease:
 
 
 def periodic_business(entry) -> str | None:
+    if entry.task == RECHECK_TASK:
+        return RECHECK_TASK
     if entry.task != "business.advance_pending" or len(entry.args) != 1:
         return None
     business = entry.args[0]

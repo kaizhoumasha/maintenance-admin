@@ -1,6 +1,7 @@
 """AUTO runtime and business-owned pending advancement."""
 
 import logging
+from contextlib import asynccontextmanager
 from time import perf_counter, time_ns
 
 from sqlalchemy import or_, select, text
@@ -12,7 +13,7 @@ from app.businesses._components.pending_snapshot import (
     capture_pages,
     capture_query,
 )
-from app.businesses._components.rack_dispatch.service import RackDispatch
+from app.businesses._components.rack_dispatch.service import RackDispatch, expired_inbound_departure
 from app.businesses._components.sorting_task.service import SortingTask
 from app.core.clock import unix_ms
 from app.diagnostics import log_exception
@@ -237,8 +238,17 @@ class SmtAutoService(AutoTaskService):
                 AutoTask.status.in_(("COMPLETED", "CANCELLED")),
                 ~AutoTask.details_cleaned,
                 AutoTask.closed_at_ms <= now_ms - RETENTION_MS,
+                ~expired_inbound_departure(AutoTask.work_line_id, AutoTask.task_id),
             ),
         }
+
+    @asynccontextmanager
+    async def _pending_snapshot(self):
+        async with self.capabilities.session_factory() as snapshot, snapshot.begin():
+            if snapshot.get_bind().dialect.name == "postgresql":
+                await snapshot.connection(execution_options={"isolation_level": "REPEATABLE READ"})
+                await snapshot.execute(text("SET TRANSACTION READ ONLY"))
+            yield snapshot
 
     async def scan_pending(
         self, *, limit=100, operation=None, operation_id=None, notified_at_ms=None
@@ -271,21 +281,15 @@ class SmtAutoService(AutoTaskService):
         preceding_ms = 0.0
         queries = self._pending(now_ms)
         with PendingSnapshot() as pending:
-            async with self.capabilities.session_factory() as snapshot, snapshot.begin():
-                if snapshot.get_bind().dialect.name == "postgresql":
-                    await snapshot.connection(
-                        execution_options={"isolation_level": "REPEATABLE READ"}
-                    )
-                    await snapshot.execute(text("SET TRANSACTION READ ONLY"))
+            async with self._pending_snapshot() as snapshot:
                 for kind, query in queries.items():
                     column = query.selected_columns[0]
                     await capture_query(snapshot, query, column, pending, kind)
                 await capture_pages(
                     pending,
                     "RACK",
-                    lambda after_id, batch_size: self.dispatch.pending_snapshot_ids(
+                    lambda after_id, batch_size: self.dispatch.runnable_auto_ids(
                         snapshot,
-                        source_kinds=RACK_SOURCES,
                         after_id=after_id,
                         limit=batch_size,
                     ),
@@ -341,6 +345,21 @@ class SmtAutoService(AutoTaskService):
                         total += 1
                         preceding_ms += (perf_counter() - started) * 1000
             return total
+
+    async def periodic_terminal(self) -> bool:
+        now_ms = unix_ms(self.wms.clock())
+        async with self._pending_snapshot() as session:
+            for query in self._pending(now_ms).values():
+                if await session.scalar(select(query.exists())):
+                    return False
+            if await self.dispatch.runnable_auto_ids(session, limit=1):
+                return False
+            for kind in ROLLER_KINDS:
+                if await self.roller.pending_snapshot_ids(
+                    session, kind=kind, after_id=None, limit=1
+                ):
+                    return False
+        return True
 
     async def advance_original(
         self, session, kind, record_id, *, now_ms, operation=None, timing=None

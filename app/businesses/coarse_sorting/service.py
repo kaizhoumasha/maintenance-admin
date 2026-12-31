@@ -2501,6 +2501,23 @@ class CoarseSortingService:
         )
         return advanced.closure_reason or advanced.review_reason or advanced.state
 
+    def _pending_scan_ids(self):
+        """Include enabled stages even when their next retry is not due yet."""
+        table = self.scan_table
+        pending = select(table.c.id).where(table.c.pending.is_(True))
+        if self.ng_locations is None:
+            pending = pending.where(
+                table.c.state != "AWAITING_NG",
+                table.c.wait_reason != "AWAITING_NG_STAGE",
+                table.c.ng_reason_code.is_(None),
+            )
+        if not self.direct_put:
+            pending = pending.where(
+                table.c.wait_reason != "AWAITING_ALLOCATION_STAGE",
+                table.c.state.not_in(DIRECT_PUT_STATES),
+            )
+        return pending
+
     async def scan_pending(self, *, limit=100) -> int:
         """Bound this sweep to existing pending IDs; new work gets its own wakeup."""
         if type(limit) is not int or limit < 1:
@@ -2525,21 +2542,7 @@ class CoarseSortingService:
                 )
                 .exists(),
             )
-        pending = select(table.c.id).where(
-            table.c.pending.is_(True),
-            due,
-        )
-        if self.ng_locations is None:
-            pending = pending.where(
-                table.c.state != "AWAITING_NG",
-                table.c.wait_reason != "AWAITING_NG_STAGE",
-                table.c.ng_reason_code.is_(None),
-            )
-        if not self.direct_put:
-            pending = pending.where(
-                table.c.wait_reason != "AWAITING_ALLOCATION_STAGE",
-                table.c.state.not_in(DIRECT_PUT_STATES),
-            )
+        pending = self._pending_scan_ids().where(due)
         scans = [(table, pending, self.advance)]
         if self.preparation_table is not None:
             prep = self.preparation_table
@@ -2603,6 +2606,22 @@ class CoarseSortingService:
                     total += 1
                 cursor[3] = ids[-1]
         return total
+
+    async def periodic_terminal(self) -> bool:
+        async with self.capabilities.session_factory() as session:
+            if await session.scalar(self._pending_scan_ids().limit(1)) is not None:
+                return False
+            if self.preparation_table is not None and await session.scalar(
+                select(self.preparation_table.c.id)
+                .where(self.preparation_table.c.state.not_in(("READY", "DEPART_ACCEPTED")))
+                .limit(1)
+            ):
+                return False
+            if self.rack_dispatch and await self.rack_dispatch.pending_upper_id(
+                session, source_kinds=("COARSE_INCOMING", "COARSE_WMS_PRESENT")
+            ):
+                return False
+        return True
 
 
 async def read_scan(session, digest: str) -> dict | None:

@@ -411,6 +411,7 @@ async def xray(callback_store, monkeypatch, request):
                 result=result,
                 drain=drain,
                 advance=advance,
+                periodic_terminal=lambda: service.periodic_terminal(),
                 wakeups=wakeups,
                 advance_reel=advance_reel,
                 rack_jobs=rack_jobs,
@@ -1967,6 +1968,31 @@ async def test_binding_change_fences_original_replenish_decision(xray):
     await x.drain()
     assert not x.transports
     assert len(target_requests(x)) == 1
+
+
+async def test_periodic_scan_pauses_only_while_waiting_for_manual_review(xray):
+    from app.businesses.xray.models import Reel
+
+    x = xray
+    identity = str(uuid4())
+    event = await x.entry(reel_id=identity)
+    await x.entry(reel_id=identity, event_id=event, barcode="CONFLICTING")
+    await x.drain()
+
+    assert await x.periodic_terminal()
+    async with x.factory() as session:
+        reel = await session.scalar(select(Reel).where(Reel.reel_id == identity))
+        assert reel.pending and reel.conflict == "EVENT_IDENTITY_CONFLICT"
+        assert reel.next_check_at_ms is None
+
+    x.decisions["pkg_decide"] = {"result": "WAIT", "retry_after_ms": 60_000}
+    await x.entry(reel_id=str(uuid4()))
+    assert not await x.periodic_terminal()
+    await x.drain()
+    assert await x.advance() == 0
+    assert not await x.periodic_terminal()
+    x.clock.advance(60)
+    assert await x.advance() == 1
 
 
 async def test_pending_pages_skip_future_wait_and_review_and_reuse_originals(xray):

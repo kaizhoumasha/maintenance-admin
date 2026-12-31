@@ -27,6 +27,7 @@ class BusinessRuntime:
     definitions: Mapping[str, BusinessDefinition]
     services: Mapping[str, object]
     progressions: Mapping[str, Callable[..., Awaitable[int]]] = field(default_factory=dict)
+    periodic_terminals: Mapping[str, Callable[..., Awaitable[bool]]] = field(default_factory=dict)
 
     def ecs_dispatch_authorizer(self, command):
         service = self.services.get(command.owner_domain)
@@ -57,7 +58,7 @@ def build_runtime(
         raise ValueError("Business commands require the application ECS capability")
     if not callable(session_factory):
         raise ValueError("Business runtime requires an application session factory")
-    services, progressions = {}, {}
+    services, progressions, periodic_terminals = {}, {}, {}
     for entry in entries:
         capabilities = Capabilities(
             ecs_commands,
@@ -105,10 +106,23 @@ def build_runtime(
                     f"{entry.DEFINITION.code}: PROGRESSION must be callable without arguments"
                 ) from error
             progressions[entry.DEFINITION.code] = pending
+            terminal = getattr(service, "periodic_terminal", None)
+            if terminal is not None:
+                if not iscoroutinefunction(terminal):
+                    raise ValueError(f"{entry.DEFINITION.code}: periodic_terminal must be async")
+                try:
+                    signature(terminal).bind()
+                except TypeError as error:
+                    raise ValueError(
+                        f"{entry.DEFINITION.code}: periodic_terminal must be callable "
+                        "without arguments"
+                    ) from error
+                periodic_terminals[entry.DEFINITION.code] = terminal
     return BusinessRuntime(
         definitions={d.code: d for d in catalog.definitions() if d.code in services},
         services=services,
         progressions=progressions,
+        periodic_terminals=periodic_terminals,
     )
 
 

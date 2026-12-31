@@ -40,6 +40,12 @@ class FakePeriodicLease:
         self.claimed = set()
         self.instances.append(self)
 
+    def stopped_token(self, business):
+        return None
+
+    def resume(self, business):
+        self.resumed = business
+
     def acquire(self, business, token):
         if business in self.owners:
             return False
@@ -61,7 +67,7 @@ class FakePeriodicLease:
     def heartbeat(self, business, token):
         return FakeHeartbeat()
 
-    def release(self, business, token):
+    def release(self, business, token, *, terminal=False):
         if self.owners.get(business) == token:
             self.completed[business] = token
             self.claimed.discard((business, token))
@@ -131,10 +137,10 @@ def test_celery_beat_uses_the_periodic_wakeup_scheduler():
 
 def test_immediate_wakeup_does_not_use_periodic_lease(publisher_app, monkeypatch):
     from app import business_wakeups
-    from app.tasks import business_tasks, periodic_wakeup
+    from app.tasks import business_tasks
 
     FakePeriodicLease.instances.clear()
-    monkeypatch.setattr(periodic_wakeup, "PeriodicWakeupLease", FakePeriodicLease)
+    monkeypatch.setattr(business_wakeups, "get_periodic_wakeup_lease", FakePeriodicLease)
     monkeypatch.setattr(
         business_tasks, "advance_business_pending", publisher_app.tasks["business.advance_pending"]
     )
@@ -144,7 +150,10 @@ def test_immediate_wakeup_does_not_use_periodic_lease(publisher_app, monkeypatch
     messages = queue_messages(publisher_app)
     assert len(messages) == 1
     assert messages[0].headers["trigger_kind"] == "immediate"
-    assert not FakePeriodicLease.instances
+    [lease] = FakePeriodicLease.instances
+    assert lease.resumed == "coarse_sorting"
+    assert not lease.owners
+    assert not lease.claimed
     messages[0].ack()
 
 
@@ -386,15 +395,26 @@ def test_beat_restart_preserves_overdue_maintenance(publisher_app, tmp_path, mon
 
 
 @pytest.fixture
-def redis_lease(real_redis):
+def redis_lease(real_redis, monkeypatch):
     import os
 
-    from app.tasks.periodic_wakeup import PeriodicWakeupLease
+    from app.tasks import periodic_wakeup
 
-    lease = PeriodicWakeupLease(os.environ["TEST_REDIS_URL"])
+    # The shared recheck uses a fixed business key even across parallel pytest workers.
+    prefix = f"test:{uuid7()}:"
+    for name in (
+        "LEASE_KEY_PREFIX",
+        "COMPLETED_KEY_PREFIX",
+        "STOPPED_KEY_PREFIX",
+        "FENCE_KEY_PREFIX",
+    ):
+        monkeypatch.setattr(periodic_wakeup, name, prefix + getattr(periodic_wakeup, name))
+    lease = periodic_wakeup.PeriodicWakeupLease(os.environ["TEST_REDIS_URL"])
     try:
         yield lease
     finally:
+        for key in lease.redis.scan_iter(match=f"{prefix}*"):
+            lease.redis.delete(key)
         lease.redis.close()
 
 
@@ -472,3 +492,303 @@ def test_only_claimed_execution_can_renew_or_release(redis_lease):
     assert redis_lease.release(business, winners[0])
     assert not redis_lease.claim(business, "publication")
     assert redis_lease.acquire(business, "next")
+
+
+@pytest.mark.parametrize(
+    "code", ["smt_auto", "smt_manual", "coarse_sorting", "xray", "opening_machine"]
+)
+async def test_empty_business_reaches_terminal_via_worker(callback_db, code):
+    from app.tasks.business_tasks import advance_pending
+
+    outcome = await advance_pending(callback_db, code, evaluate_terminal=True)
+    assert outcome.progressed == 0
+    assert outcome.terminal is True
+
+
+async def test_zero_due_preserves_future_retry_and_active_opening_task(callback_db):
+    from app.businesses.opening_machine.models import OpeningTask
+    from app.businesses.xray.models import Reel
+    from app.tasks.business_tasks import advance_pending
+
+    async with callback_db.begin() as session:
+        session.add(
+            Reel(
+                id=str(uuid7()),
+                work_line_id=1,
+                workline_code="X",
+                device_id=1,
+                device_code="D",
+                reel_id=str(uuid7()),
+                next_check_at_ms=int(datetime(2100, 1, 1, tzinfo=UTC).timestamp() * 1000),
+            )
+        )
+        session.add(
+            OpeningTask(
+                id=str(uuid7()),
+                task_id="T",
+                workline_code="O",
+                product_code="P",
+                task_version=1,
+                requested_sets=1,
+                dispatch_sequence=1,
+                state="STARTED",
+                pending=False,
+            )
+        )
+    for code in ("xray", "opening_machine"):
+        outcome = await advance_pending(callback_db, code, evaluate_terminal=True)
+        assert outcome.progressed == 0
+        assert outcome.terminal is False
+
+
+@pytest.mark.parametrize("terminal,wake", [(True, False), (True, True), (False, False)])
+def test_stop_requires_current_execution_and_no_new_wakeup(
+    redis_lease, monkeypatch, terminal, wake
+):
+    from app.tasks import business_tasks as tasks
+
+    business = uuid7().hex
+    lease = redis_lease
+    assert lease.acquire(business, "published")
+    monkeypatch.setattr(tasks, "get_periodic_wakeup_lease", lambda: lease)
+
+    def advance(*_):
+        if wake:
+            lease.resume(business)
+            assert not lease.acquire(business, "racer")
+        return tasks.PendingAdvanceResult(0, terminal)
+
+    monkeypatch.setattr(tasks, "run_with_factory", advance)
+    task = tasks.advance_business_pending
+    task.push_request(
+        headers={
+            "trigger_kind": "periodic",
+            "business": business,
+            tasks.LEASE_TOKEN_HEADER: "published",
+        }
+    )
+    try:
+        assert task.run(business) == 0
+    finally:
+        task.pop_request()
+    if terminal and not wake:
+        assert not lease.acquire(business, "suppressed")
+        assert not lease.claim(business, "stale")
+        lease.resume(business)
+    assert lease.acquire(business, "next")
+
+
+def test_new_immediate_resumes_before_broker_failure(redis_lease, publisher_app, monkeypatch):
+    from app import business_wakeups
+    from app.tasks import business_tasks
+
+    business = uuid7().hex
+    monkeypatch.setattr(business_wakeups.catalog, "progressions", lambda: [business])
+    monkeypatch.setattr(business_wakeups, "get_periodic_wakeup_lease", lambda: redis_lease)
+    assert redis_lease.acquire(business, "published")
+    owner = redis_lease.claim(business, "published")
+    assert redis_lease.release(business, owner, terminal=True)
+    assert not redis_lease.acquire(business, "blocked")
+
+    def unavailable(**_):
+        raise ConnectionError
+
+    monkeypatch.setattr(business_tasks.advance_business_pending, "apply_async", unavailable)
+    with pytest.raises(ConnectionError):
+        business_wakeups.enqueue_business(business)
+    assert redis_lease.acquire(business, "fallback")
+
+
+@pytest.mark.parametrize("code", ["smt_auto", "smt_manual"])
+async def test_sorting_stops_only_after_its_own_task_closes(callback_db, code):
+    from app.businesses.smt_auto.models import AutoTask
+    from app.businesses.smt_manual.models import ManualTask
+    from app.tasks.business_tasks import _runtime
+
+    model = AutoTask if code == "smt_auto" else ManualTask
+    other = "smt_manual" if code == "smt_auto" else "smt_auto"
+    checks = _runtime(callback_db, None).periodic_terminals
+    task_id = str(uuid7())
+    async with callback_db.begin() as session:
+        session.add(
+            model(
+                task_id=task_id,
+                business_type="outbound",
+                work_line_id=1,
+                workline_code="SMT",
+                issued_operation_id=str(uuid7()),
+                issued_timestamp=1,
+                issued_data={},
+                dispatch_sequence=1,
+                status="EXECUTING",
+                pending=False,
+            )
+        )
+    assert not await checks[code]()
+    assert await checks[other]()
+    async with callback_db.begin() as session:
+        task = await session.get(model, task_id)
+        task.status = "COMPLETED"
+    assert await checks[code]()
+
+
+def stop_business(lease, code):
+    assert lease.acquire(code, "first")
+    owner = lease.claim(code, "first")
+    assert lease.release(code, owner, terminal=True)
+    return owner
+
+
+def test_beat_does_not_query_stopped_businesses_before_publishing_active_work(
+    redis_lease, publisher_app, monkeypatch
+):
+    from app.tasks import business_tasks, periodic_wakeup
+
+    scheduler = periodic_wakeup.PeriodicWakeupScheduler(app=publisher_app, lazy=True)
+    scheduler.periodic_lease = redis_lease
+    checks = []
+    monkeypatch.setattr(business_tasks, "has_pending_work", lambda code: checks.append(code))
+    codes = [uuid7().hex for _ in range(5)]
+    for code in codes[:-1]:
+        stop_business(redis_lease, code)
+    with publisher_app.connection_for_write() as connection, connection.Producer() as producer:
+        for code in codes:
+            entry = scheduler.Entry(
+                name=code,
+                task="business.advance_pending",
+                args=(code,),
+                options={"ignore_result": True},
+                schedule=5,
+                app=publisher_app,
+            )
+            scheduler.apply_async(entry, producer=producer, advance=False)
+    assert not checks
+    [message] = queue_messages(publisher_app)
+    assert message.payload[0] == [codes[-1]]
+    message.ack()
+
+
+@pytest.mark.parametrize("failure", [None, TimeoutError, RuntimeError])
+def test_stopped_scheduler_recovers_missed_wakeup_once(
+    redis_lease, publisher_app, monkeypatch, failure
+):
+    from app.tasks import business_tasks, periodic_wakeup
+    from app.tasks.celery_app import celery_app
+
+    code, idle, changed = (uuid7().hex for _ in range(3))
+    monkeypatch.setattr(business_tasks.catalog, "progressions", lambda: [code, idle, changed])
+    monkeypatch.setattr(business_tasks, "get_periodic_wakeup_lease", lambda: redis_lease)
+    for business in (code, idle, changed):
+        stop_business(redis_lease, business)
+    scheduler = periodic_wakeup.PeriodicWakeupScheduler(app=publisher_app, lazy=True)
+    scheduler.periodic_lease = redis_lease
+    entry = scheduler.Entry(
+        name="job",
+        task="business.advance_pending",
+        args=(code,),
+        options={"ignore_result": True},
+        schedule=5,
+        app=publisher_app,
+    )
+    checks = []
+
+    def pending(business):
+        checks.append(business)
+        if business == changed:
+            redis_lease.resume(changed)
+            stop_business(redis_lease, changed)
+            return True
+        if business == code and failure:
+            raise failure
+        return business == code
+
+    monkeypatch.setattr(business_tasks, "has_pending_work", pending)
+    with publisher_app.connection_for_write() as connection, connection.Producer() as producer:
+        for _ in range(2):
+            scheduler.apply_async(entry, producer=producer, advance=False)
+        assert not queue_messages(publisher_app)
+        assert not checks
+        config = celery_app.conf.beat_schedule["recheck-stopped-businesses"]
+        assert config["schedule"] == 60
+        recheck = scheduler.Entry(name="recheck", app=publisher_app, **config)
+        for _ in range(2):
+            scheduler.apply_async(recheck, producer=producer, advance=False)
+        [probe] = queue_messages(publisher_app)
+        assert probe.headers["task"] == "business.recheck_stopped"
+        assert probe.headers["expires"]
+        assert not checks
+        task = celery_app.tasks[probe.headers["task"]]
+        for _ in range(2):
+            task.push_request(headers=probe.headers)
+            try:
+                task.run(*probe.payload[0])
+            finally:
+                task.pop_request()
+        probe.ack()
+        assert checks == [code, idle, changed]
+        assert redis_lease.stopped_token(idle)
+        assert redis_lease.stopped_token(changed)
+        assert not redis_lease.stopped_token(code)
+
+        # The next probe can detect a missed notification after an idle round.
+        monkeypatch.setattr(business_tasks, "has_pending_work", lambda name: name == idle)
+        scheduler.apply_async(recheck, producer=producer, advance=False)
+        [next_probe] = queue_messages(publisher_app)
+        task.push_request(headers=next_probe.headers)
+        try:
+            task.run(*next_probe.payload[0])
+        finally:
+            task.pop_request()
+        next_probe.ack()
+        assert not redis_lease.stopped_token(idle)
+        assert redis_lease.stopped_token(changed)
+        for _ in range(2):
+            scheduler.apply_async(entry, producer=producer, advance=False)
+    [message] = queue_messages(publisher_app)
+    assert message.headers["trigger_kind"] == "periodic"
+    assert redis_lease.claim(code, message.headers["periodic_lease_token"])
+    message.ack()
+
+
+@pytest.mark.parametrize("redis_down", [False, True])
+def test_immediate_publication_survives_stopped_or_unavailable_gate(
+    redis_lease, publisher_app, monkeypatch, redis_down
+):
+    from app import business_wakeups
+
+    code = uuid7().hex
+    monkeypatch.setattr(business_wakeups.catalog, "progressions", lambda: [code])
+    monkeypatch.setattr(business_wakeups, "get_periodic_wakeup_lease", lambda: redis_lease)
+    assert redis_lease.acquire(code, "publish")
+    owner = redis_lease.claim(code, "publish")
+    assert redis_lease.release(code, owner, terminal=True)
+    if redis_down:
+
+        def unavailable(_code):
+            raise RedisError
+
+        monkeypatch.setattr(redis_lease, "resume", unavailable)
+    business_wakeups.enqueue_business(code, "test@v1", "operation-1")
+    [message] = queue_messages(publisher_app)
+    assert message.headers["trigger_kind"] == "immediate"
+    assert message.payload[0][:3] == [code, "test@v1", "operation-1"]
+    assert "periodic_lease_token" not in message.headers
+    message.ack()
+    if not redis_down:
+        assert redis_lease.acquire(code, "next")
+
+
+def test_stale_release_and_recheck_cannot_replace_new_stop(redis_lease):
+    from app.tasks.periodic_wakeup import lease_key
+
+    code = uuid7().hex
+    assert redis_lease.acquire(code, "old")
+    old = redis_lease.claim(code, "old")
+    redis_lease.redis.delete(lease_key(code))
+    assert redis_lease.acquire(code, "next")
+    new = redis_lease.claim(code, "next")
+    assert not redis_lease.release(code, old, terminal=True)
+    assert redis_lease.stopped_token(code) is None
+    assert redis_lease.release(code, new, terminal=True)
+    assert not redis_lease.resume_if_stopped(code, old)
+    assert redis_lease.stopped_token(code) == new

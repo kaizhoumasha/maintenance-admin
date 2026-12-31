@@ -189,20 +189,26 @@ async def _protected_roots(session, roots, *, message_ids=()):
 
 async def run_history_cleanup(factory, days=90, *, now=None, batch=500) -> int:
     positive(days, "INTEGRATION_HISTORY_RETENTION_DAYS")
-    positive(batch, "batch")
-    await require_reconciled(factory)
-    from app.integrations.http_exchanges import cleanup_exchanges
-
-    return await cleanup_exchanges(factory, days, now=now, limit=batch) or 0
+    return await _cleanup_http(factory, days, now, batch)
 
 
 async def run_cleanup(factory, days, *, now=None, batch=500) -> int:
     positive(days, "CALLBACK_SNAPSHOT_RETENTION_DAYS")
+    return await _cleanup_http(factory, days, now, batch)
+
+
+async def _cleanup_http(factory, days, now, batch):
     positive(batch, "batch")
     await require_reconciled(factory)
+    from app.businesses._components.rack_dispatch.service import pending_auto_message_ids
     from app.integrations.http_exchanges import cleanup_exchanges
 
-    return await cleanup_exchanges(factory, days, now=now, limit=batch) or 0
+    return (
+        await cleanup_exchanges(
+            factory, days, now=now, limit=batch, protected_message_ids=pending_auto_message_ids()
+        )
+        or 0
+    )
 
 
 async def run_receipt_cleanup(factory, days, *, now=None, batch=500):

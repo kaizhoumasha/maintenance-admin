@@ -74,6 +74,32 @@ async def reach_move(flow):
     return (await flow.rows())[0]
 
 
+@pytest.mark.parametrize("stage", ["AWAITING_NG_STAGE", "AWAITING_ALLOCATION_STAGE"])
+async def test_disabled_stage_can_pause_without_losing_pending_scan(
+    coarse_forward, monkeypatch, stage
+):
+    flow = instrument(coarse_forward, monkeypatch)
+    if stage == "AWAITING_NG_STAGE":
+        flow.peer.decision = {"result": "NG", "reason_code": "BARCODE_INVALID"}
+        assert (await flow.post(flow.event())).status_code == 200
+        assert await flow.consume() == 1
+        assert await flow.dispatch() == 1
+    else:
+        row = await reach_move(flow)
+        assert (await flow.result(row)).status_code == 200
+    assert await flow.consume() == 1
+    saved = await flow.rows()
+    assert saved[0]["wait_reason"] == stage
+    assert saved[0]["pending"] is True
+    assert await flow.service.scan_pending() == 0
+    assert await flow.service.periodic_terminal() is True
+    assert await flow.rows() == saved
+
+    assert (await flow.post(flow.event(device=1))).status_code == 200
+    assert await flow.service.periodic_terminal() is False
+    assert await flow.service.scan_pending() == 1
+
+
 async def test_committed_inputs_advance_without_waiting_for_beat(coarse_forward, monkeypatch):
     flow = instrument(coarse_forward, monkeypatch)
     row = await reach_move(flow)
