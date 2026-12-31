@@ -1146,6 +1146,43 @@ class RackDispatch:
             return "RACK_POSITION_CONFLICT"
         return None
 
+    async def at_entry_capacity(self, session: AsyncSession, origin: JobOrigin) -> bool:
+        """Prove saturation only. A free slot never grants permission to enter."""
+        if (
+            not origin.task_id
+            or not self.task_admission
+            or not await self.task_admission.allows_task_entry(
+                session, work_line_id=origin.work_line_id, task_id=origin.task_id
+            )
+        ):
+            return False
+        # ENTER is unique per job. Superseded positions may no longer
+        # occupy a slot, so they cannot establish a lower bound on occupancy.
+        occupied = (
+            select(func.count())
+            .select_from(RackJob)
+            .join(RackAction, RackAction.job_id == RackJob.id)
+            .where(
+                RackJob.owner_domain == self.owner_domain,
+                RackJob.work_line_id == origin.work_line_id,
+                RackJob.task_id == origin.task_id,
+                RackJob.point == origin.point,
+                RackJob.pending,
+                RackJob.review_reason.is_distinct_from("POSITION_SUPERSEDED"),
+                RackAction.kind == "ENTER",
+                RackAction.transport_task_id.is_not(None),
+            )
+            .scalar_subquery()
+        )
+        return bool(
+            await session.scalar(
+                select(WorkLinePosition.capacity <= occupied).where(
+                    WorkLinePosition.work_line_id == origin.work_line_id,
+                    WorkLinePosition.position_code == origin.point,
+                )
+            )
+        )
+
     async def _entry_available(self, session: AsyncSession, job: RackJob) -> bool:
         line = await session.get(WorkLine, job.work_line_id, populate_existing=True)
         config = await session.scalar(

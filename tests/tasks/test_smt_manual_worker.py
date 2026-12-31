@@ -61,8 +61,12 @@ from app.tasks.celery_app import celery_app
 celery_app.conf.update(task_always_eager=False,
     task_default_queue=os.environ["M6_QUEUE"],
     task_routes={"business.advance_pending": {"queue": os.environ["M6_QUEUE"]}})
+schedule = celery_app.conf.beat_schedule
 celery_app.conf.beat_schedule = {"advance-business-smt_manual":
-    celery_app.conf.beat_schedule["advance-business-smt_manual"]}
+    schedule["advance-business-smt_manual"]}
+if os.environ.get("M6_RECHECK") == "1":
+    celery_app.conf.beat_schedule["recheck-stopped-businesses"] = dict(
+        schedule["recheck-stopped-businesses"], schedule=3.0)
 """)
     env = {
         **os.environ,
@@ -93,7 +97,7 @@ celery_app.conf.beat_schedule = {"advance-business-smt_manual":
     monkeypatch.chdir(caller)
     processes, handles, paths, active_logs = {}, [], {}, {}
 
-    async def start(role):
+    async def start(role, *, recheck=False):
         assert role not in processes
         path = tmp_path / f"{role}-{len(paths)}.log"
         stream = path.open("w")
@@ -124,7 +128,11 @@ celery_app.conf.beat_schedule = {"advance-business-smt_manual":
             ]
         # Keep caller dotenv targets out of the worker/Beat's explicit test configuration.
         process = await asyncio.create_subprocess_exec(
-            *args, cwd=tmp_path, env=env, stdout=stream, stderr=asyncio.subprocess.STDOUT
+            *args,
+            cwd=tmp_path,
+            env={**env, "M6_RECHECK": "1" if recheck else "0"},
+            stdout=stream,
+            stderr=asyncio.subprocess.STDOUT,
         )
         processes[role] = process
         if role == "worker":
@@ -427,7 +435,11 @@ async def test_manual_worker_advances_wait_completion_and_roller_pending(
     )
 
 
-async def test_original_submit_owner_wakeup_and_beat_refill_capacity(manual_worker, monkeypatch):
+async def test_original_submit_owner_wakeup_and_beat_refill_capacity(
+    manual_worker, real_redis, monkeypatch
+):
+    from app.tasks.periodic_wakeup import stopped_key
+
     run, flow = manual_worker, manual_worker.flow
     # Prepare all five demands before starting a worker; no setup notification is queued.
     with monkeypatch.context() as setup:
@@ -462,9 +474,21 @@ async def test_original_submit_owner_wakeup_and_beat_refill_capacity(manual_work
     async def entries():
         return [a for a in await flow.rows("rack_action", roller=True) if a["kind"] == "CTU01"]
 
-    await run.start("worker")
+    async def stopped():
+        return await real_redis.get(stopped_key("smt_manual"))
+
+    async def pause_at_capacity():
+        await run.start("worker")
+        await run.start("beat")
+        await run.beat_tick()
+        await eventually(stopped, bool)
+        await run.stop("beat")
+        await run.wait_idle()
+
+    await pause_at_capacity()
     # No manual scan/new callback: the original submit-delivered hook queues the owning business.
     await flow.dispatch()
+    assert not await stopped()
     await eventually(entries, lambda rows: len(rows) == 4)
     await run.wait_idle()
     await run.stop("worker")
@@ -475,12 +499,15 @@ async def test_original_submit_owner_wakeup_and_beat_refill_capacity(manual_work
     def unavailable(_):
         raise ConnectionError("owned test intentionally drops the post-commit notification")
 
+    await pause_at_capacity()
     with monkeypatch.context() as missed:
         missed.setattr(business_wakeups, "enqueue_business", unavailable)
         await flow.dispatch()
     assert len(await entries()) == 4
+    assert await stopped()
+    await run.stop("worker")
     await run.start("worker")
-    await run.start("beat")
+    await run.start("beat", recheck=True)
     await run.beat_tick()
     await eventually(entries, lambda rows: len(rows) == 5, deadline_seconds=25)
     await run.wait_idle()

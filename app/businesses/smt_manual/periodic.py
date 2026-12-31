@@ -2,7 +2,10 @@
 
 from sqlalchemy import select
 
-from app.businesses._components.bin_roller.rack_flow import applied_preparation
+from app.businesses._components.bin_roller.rack_flow import (
+    applied_preparation,
+    evaluate_roller_point,
+)
 from app.businesses._components.bin_roller.scan_flow import get_scan_result
 from app.core.clock import unix_ms
 
@@ -144,8 +147,27 @@ def _same_motion(action, result):
 
 async def _rack_wait(host, session, job_id):
     job = await host.rack_dispatch.progress(session, job_id=job_id)
-    if not job or not job.pending or not job.actions or job.state == "CLOSED_BY_SCOPE":
+    if not job or not job.pending or job.state == "CLOSED_BY_SCOPE":
         return False
+    if not job.actions:
+        origin = job.origin
+        if (
+            job.state != "ACTIVE"
+            or job.release_requested
+            or job.current_action_id
+            or job.review_reason
+            or job.admission_order is None
+            or not origin.caller
+            or origin.resources is None
+            or origin.source_kind not in ("ROLLER_ORDINARY", "MANUAL_RETURN")
+            or not await host.rack_dispatch.at_entry_capacity(session, origin)
+        ):
+            return False
+        if origin.source_kind == "ROLLER_ORDINARY":
+            demand, handoff = await evaluate_roller_point(host.roller, session, job)
+        else:
+            demand, handoff = await host.manual_racks.evaluate_manual_point(session, job)
+        return demand.state == "CONTINUE" and handoff.state == "CLEAR"
     action = job.actions[-1]
     if action.id != job.current_action_id:
         return False
@@ -252,8 +274,19 @@ async def _face_wait(host, session, face):
         return False
     phase = face["phase"]
     job = await host.rack_dispatch.progress(session, job_id=face["rack_job_id"])
-    if not job or not job.pending or not job.actions or job.origin.rack_id != face["rack_id"]:
+    if not job or not job.pending or job.origin.rack_id != face["rack_id"]:
         return False
+    if not job.actions:
+        # The same snapshot always checks the pending RACK_CYCLE for capacity.
+        return (
+            phase == "WAIT_RACK"
+            and face["purpose"] == "SUPPLY"
+            and face["demand_state"] == "ACTIVE"
+            and not face["preparation_action_id"]
+            and job.origin.source_kind == "ROLLER_ORDINARY"
+            and job.origin.task_id == face["scope_id"]
+            and job.origin.work_line_id == face["work_line_id"]
+        )
     if phase == "WAIT_RACK":
         # RACK_CYCLE independently checks the latest original Result.
         move = job.actions[-1]
