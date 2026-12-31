@@ -14,6 +14,7 @@ from app.integrations.wms_request.operation import operations
 from app.integrations.wms_transport import OPERATION
 from app.models.transport import TransportTask
 from app.reliable import OutgoingMessage
+from app.tasks.periodic_wakeup import IMMEDIATE_TRIGGER_KIND, TRIGGER_KIND_HEADER
 from app.transactions import after_commit
 from app.xray_dispatch_trace import SOURCE, TRIGGER, DispatchTrace
 
@@ -47,10 +48,14 @@ def enqueue_business(
         if operation is None
         else (business, operation, operation_id, time_ns() // 1_000_000)
     )
-    task_options = {}
+    task_options = {"headers": {TRIGGER_KIND_HEADER: IMMEDIATE_TRIGGER_KIND}}
     trace = None
     if business == "xray":
-        headers = {SOURCE: "immediate", TRIGGER: operation_id}
+        headers = {
+            TRIGGER_KIND_HEADER: IMMEDIATE_TRIGGER_KIND,
+            SOURCE: "immediate",
+            TRIGGER: operation_id,
+        }
         trace = DispatchTrace(str(uuid7()), "immediate", operation_id)
         task_options = {"task_id": trace.task_id, "headers": headers}
         if operation_id is not None:

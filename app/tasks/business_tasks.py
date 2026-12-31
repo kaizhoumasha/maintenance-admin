@@ -2,6 +2,8 @@
 
 from functools import partial
 
+from redis.exceptions import RedisError
+
 from app.businesses import catalog
 from app.businesses.runtime import build_runtime
 from app.core import get_settings
@@ -15,6 +17,13 @@ from app.reliable import Outbox
 from app.services.device_routes import DeviceRoutes, authorize_new_command
 from app.tasks._db import run_with_factory
 from app.tasks.celery_app import celery_app
+from app.tasks.periodic_wakeup import (
+    BUSINESS_HEADER,
+    LEASE_TOKEN_HEADER,
+    PERIODIC_TRIGGER_KIND,
+    TRIGGER_KIND_HEADER,
+    get_periodic_wakeup_lease,
+)
 from app.xray_dispatch_trace import DispatchTrace, track_worker
 
 
@@ -61,15 +70,40 @@ def advance_business_pending(
     self, business: str, operation=None, operation_id=None, notified_at_ms=None
 ) -> int:
     request = self.request
+    headers = request.headers or {}
+    periodic = headers.get(TRIGGER_KIND_HEADER) == PERIODIC_TRIGGER_KIND
+    lease = None
+    heartbeat = None
+    if periodic:
+        lease_token = headers.get(LEASE_TOKEN_HEADER)
+        if headers.get(BUSINESS_HEADER) != business or not isinstance(lease_token, str):
+            return 0
+        lease = get_periodic_wakeup_lease()
+        try:
+            execution_token = lease.claim(business, lease_token)
+        except RedisError:
+            return 0
+        if not execution_token:
+            return 0
+        heartbeat = lease.heartbeat(business, execution_token)
     trace = DispatchTrace.read(request.id, request.headers) if business == "xray" else None
-    with track_worker(trace):
-        return run_with_factory(
-            get_settings().DATABASE_URL,
-            partial(
-                advance_pending,
-                business=business,
-                operation=operation,
-                operation_id=operation_id,
-                notified_at_ms=notified_at_ms,
-            ),
-        )
+    try:
+        with track_worker(trace):
+            return run_with_factory(
+                get_settings().DATABASE_URL,
+                partial(
+                    advance_pending,
+                    business=business,
+                    operation=operation,
+                    operation_id=operation_id,
+                    notified_at_ms=notified_at_ms,
+                ),
+            )
+    finally:
+        if heartbeat is not None:
+            heartbeat.close()
+        if lease is not None:
+            try:
+                lease.release(business, execution_token)
+            except RedisError:
+                pass

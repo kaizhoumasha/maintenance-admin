@@ -75,6 +75,7 @@ class OpeningMachineService:
         if getattr(task, "wait_reason", None) in {
             "ECS_CONTRACT_UNCONFIRMED",
             "ECS_BINDING_INCOMPLETE",
+            "ECS_AUTH_UNCONFIGURED",  # Older workers persisted this wait reason.
         }:
             task.wait_reason = None
         return True
