@@ -31,6 +31,8 @@ COMPLETED_KEY_PREFIX = "celery:periodic-wakeup-completed:"
 CLAIM_KEY_PREFIX = "celery:periodic-wakeup-claim:"
 STOPPED_KEY_PREFIX = "celery:periodic-wakeup-stopped:"
 FENCE_KEY_PREFIX = "celery:periodic-wakeup-fence:"
+BUSY_KEY_PREFIX = "celery:periodic-wakeup-busy:"
+MAX_BUSY_YIELDS = 3
 RECHECK_TASK = "business.recheck_stopped"
 RECHECK_SECONDS = 60
 LEASE_SECONDS = 300
@@ -114,9 +116,19 @@ redis.call('set', KEYS[5], ARGV[2], 'EX', ARGV[4])
 return 1
 """
 
+_YIELD_IF_BUSY = """
+-- A stale execution must exit without spending the new owner's budget.
+if redis.call('get', KEYS[1]) ~= ARGV[1] then return 1 end
+if tonumber(redis.call('get', KEYS[2]) or '0') >= tonumber(ARGV[2]) then return 0 end
+redis.call('incr', KEYS[2])
+redis.call('expire', KEYS[2], ARGV[3])
+return 1
+"""
+
 _RELEASE_IF_OWNER = """
 if redis.call('get', KEYS[1]) == ARGV[1] then
     redis.call('set', KEYS[2], ARGV[1], 'EX', ARGV[2])
+    if ARGV[4] == '1' then redis.call('del', KEYS[5]) end
     if redis.call('get', KEYS[4]) == ARGV[1] then
         if ARGV[3] == '1' then redis.call('set', KEYS[3], ARGV[1]) end
         redis.call('del', KEYS[4])
@@ -279,18 +291,35 @@ class PeriodicWakeupLease:
     def heartbeat(self, business: str, token: str) -> WakeupHeartbeat:
         return WakeupHeartbeat(self.ttl, partial(self.renew, business, token))
 
-    def release(self, business: str, token: str, *, terminal: bool = False) -> bool:
+    def should_yield(self, business: str, token: str) -> bool:
+        return bool(
+            self.redis.eval(
+                _YIELD_IF_BUSY,
+                2,
+                lease_key(business),
+                BUSY_KEY_PREFIX + business,
+                token,
+                MAX_BUSY_YIELDS,
+                self.ttl,
+            )
+        )
+
+    def release(
+        self, business: str, token: str, *, terminal: bool = False, scanned: bool = False
+    ) -> bool:
         return bool(
             self.redis.eval(
                 _RELEASE_IF_OWNER,
-                4,
+                5,
                 lease_key(business),
                 completed_key(business),
                 stopped_key(business),
                 fence_key(business),
+                BUSY_KEY_PREFIX + business,
                 token,
                 self.ttl,
                 "1" if terminal else "0",
+                "1" if scanned else "0",
             )
         )
 

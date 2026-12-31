@@ -1,6 +1,7 @@
 """Assemble task resources and delegate to the catalog-owned business pending entry."""
 
 import logging
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from functools import partial
@@ -72,22 +73,32 @@ def _runtime(factory, business: str | None):
 
 
 @asynccontextmanager
-async def _scan_guard(factory, business: str):
+async def _scan_guard(factory, business: str, yield_if_busy: Callable[[], bool] | None):
     # Hold only a session lock, never a business transaction, across the scan.
     # PostgreSQL queues contenders, so even exact notifications keep their identity.
     async with factory() as guard:
         if guard.get_bind().dialect.name != "postgresql":
-            yield
+            yield True
             return
         await guard.connection(execution_options={"isolation_level": "AUTOCOMMIT"})
         try:
-            await guard.execute(
-                text(
-                    "SELECT pg_advisory_lock(hashtext('business.advance_pending'), hashtext(:code))"
-                ),
-                {"code": business},
-            )
-            yield
+            keys = "hashtext('business.advance_pending'), hashtext(:code)"
+            params = {"code": business}
+            if yield_if_busy is not None:
+                acquired = await guard.scalar(text(f"SELECT pg_try_advisory_lock({keys})"), params)
+                if acquired:
+                    yield True
+                    return
+                try:
+                    skip = yield_if_busy()
+                except RedisError:
+                    # If the yield count is unknown, queue for a full scan.
+                    skip = False
+                if skip:
+                    yield False
+                    return
+            await guard.execute(text(f"SELECT pg_advisory_lock({keys})"), params)
+            yield True
         finally:
             # A session lock must never return to the pool, even on cancellation.
             await guard.invalidate()
@@ -100,8 +111,12 @@ async def advance_pending(
     operation_id=None,
     notified_at_ms=None,
     evaluate_terminal: bool = False,
+    yield_if_busy: Callable[[], bool] | None = None,
 ) -> int | PendingAdvanceResult:
-    async with _scan_guard(factory, business):
+    async with _scan_guard(factory, business, yield_if_busy) as acquired:
+        if not acquired:
+            logger.info("Periodic scan yielded to active scan", extra={"business": business})
+            return 0
         runtime = _runtime(factory, business)
         if operation is not None:
             result = await runtime.progressions[business](
@@ -172,6 +187,7 @@ def advance_business_pending(
     immediate_token = headers.get(IMMEDIATE_TOKEN_HEADER)
     lease = None
     heartbeat = None
+    yield_if_busy = None
     if periodic:
         lease_token = headers.get(LEASE_TOKEN_HEADER)
         if headers.get(BUSINESS_HEADER) != business or not isinstance(lease_token, str):
@@ -184,6 +200,8 @@ def advance_business_pending(
         if not execution_token:
             return 0
         heartbeat = lease.heartbeat(business, execution_token)
+        if operation is None and operation_id is None:
+            yield_if_busy = partial(lease.should_yield, business, execution_token)
     elif (
         headers.get(TRIGGER_KIND_HEADER) == IMMEDIATE_TRIGGER_KIND
         and operation is None
@@ -201,6 +219,7 @@ def advance_business_pending(
                 return 0
             heartbeat = lease.immediate_heartbeat(business, execution_token)
     terminal = False
+    scanned = False
     trace = DispatchTrace.read(request.id, request.headers) if business == "xray" else None
     try:
         with track_worker(trace):
@@ -213,9 +232,11 @@ def advance_business_pending(
                     operation_id=operation_id,
                     notified_at_ms=notified_at_ms,
                     evaluate_terminal=periodic,
+                    yield_if_busy=yield_if_busy,
                 ),
             )
         if isinstance(outcome, PendingAdvanceResult):
+            scanned = yield_if_busy is not None
             terminal = outcome.terminal
             return outcome.progressed
         return outcome
@@ -226,6 +247,6 @@ def advance_business_pending(
             finish_immediate(lease, business, execution_token)
         elif lease is not None:
             try:
-                lease.release(business, execution_token, terminal=terminal)
+                lease.release(business, execution_token, terminal=terminal, scanned=scanned)
             except RedisError:
                 pass

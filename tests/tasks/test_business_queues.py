@@ -48,7 +48,10 @@ async def test_legacy_scan_serializes_only_its_own_business(pg_sessions, monkeyp
     )
     monkeypatch.setattr(tasks, "_runtime", lambda *_: runtime)
     kwargs = {"operation": "test@v1", "operation_id": "op", "notified_at_ms": 42}
-    options = kwargs if trigger == "exact" else {"evaluate_terminal": trigger == "periodic"}
+    options = kwargs if trigger == "exact" else {}
+    if trigger == "periodic":
+        # A periodic scan that has exhausted its yields must also serialize.
+        options = {"evaluate_terminal": True, "yield_if_busy": lambda: False}
     legacy = asyncio.create_task(tasks.advance_pending(pg_sessions, "smt_auto"))
     await asyncio.wait_for(entered.wait(), 5)
     other = asyncio.create_task(tasks.advance_pending(pg_sessions, "smt_auto", **options))

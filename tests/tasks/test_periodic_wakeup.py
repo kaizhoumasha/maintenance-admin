@@ -1,9 +1,12 @@
+import asyncio
 from datetime import UTC, datetime
 from queue import Empty
+from types import SimpleNamespace
 
 import pytest
 from celery import Celery
 from redis.exceptions import RedisError
+from sqlalchemy import text
 
 from app.core.identifiers import uuid7
 
@@ -67,7 +70,10 @@ class FakePeriodicLease:
     def heartbeat(self, business, token):
         return FakeHeartbeat()
 
-    def release(self, business, token, *, terminal=False):
+    def should_yield(self, business, token):
+        return False
+
+    def release(self, business, token, *, terminal=False, scanned=False):
         if self.owners.get(business) == token:
             self.completed[business] = token
             self.claimed.discard((business, token))
@@ -413,6 +419,7 @@ def redis_lease(real_redis, monkeypatch, lease_prefix):
         "COMPLETED_KEY_PREFIX",
         "STOPPED_KEY_PREFIX",
         "FENCE_KEY_PREFIX",
+        "BUSY_KEY_PREFIX",
     ):
         monkeypatch.setattr(periodic_wakeup, name, prefix + getattr(periodic_wakeup, name))
     lease = periodic_wakeup.PeriodicWakeupLease(os.environ["TEST_REDIS_URL"])
@@ -422,6 +429,151 @@ def redis_lease(real_redis, monkeypatch, lease_prefix):
         for key in lease.redis.scan_iter(match=f"{prefix}*"):
             lease.redis.delete(key)
         lease.redis.close()
+
+
+@pytest.fixture
+def periodic_tick(pg_worker_url, redis_lease, monkeypatch):
+    from app.tasks import business_tasks as tasks
+
+    monkeypatch.setattr(tasks.get_settings(), "DATABASE_URL", pg_worker_url)
+    monkeypatch.setattr(tasks, "get_periodic_wakeup_lease", lambda: redis_lease)
+
+    def tick(code):
+        token = str(uuid7())
+        assert redis_lease.acquire(code, token)
+        task = tasks.advance_business_pending
+        task.push_request(
+            headers={"trigger_kind": "periodic", "business": code, "periodic_lease_token": token}
+        )
+        try:
+            return task.run(code)
+        finally:
+            task.pop_request()
+
+    return tick
+
+
+@pytest.fixture
+def periodic_worker(periodic_tick, monkeypatch):
+    from app.tasks import business_tasks as tasks
+
+    calls = []
+
+    def runtime(factory, business):
+        async def scan():
+            calls.append(("scan", business))
+            return 1
+
+        async def check():
+            calls.append(("check", business))
+            return False
+
+        return SimpleNamespace(progressions={business: scan}, periodic_terminals={business: check})
+
+    monkeypatch.setattr(tasks, "_runtime", runtime)
+    return periodic_tick, calls
+
+
+async def hold_scan(session, code):
+    await session.execute(
+        text("SELECT pg_advisory_xact_lock(hashtext('business.advance_pending'), hashtext(:code))"),
+        {"code": code},
+    )
+
+
+async def test_busy_periodic_preserves_future_retry(periodic_tick, pg_sessions, redis_lease):
+    from app.businesses.xray.models import Reel
+
+    deadline = int(datetime(2100, 1, 1, tzinfo=UTC).timestamp() * 1000)
+    identity = str(uuid7())
+    async with pg_sessions.begin() as session:
+        session.add(
+            Reel(
+                id=identity,
+                work_line_id=1,
+                workline_code="X",
+                device_id=1,
+                device_code="D",
+                reel_id=identity,
+                next_check_at_ms=deadline,
+            )
+        )
+    try:
+        async with pg_sessions.begin() as holder:
+            await hold_scan(holder, "xray")
+            assert await asyncio.wait_for(asyncio.to_thread(periodic_tick, "xray"), 3) == 0
+        assert await asyncio.to_thread(periodic_tick, "xray") == 0
+        assert redis_lease.stopped_token("xray") is None
+        async with pg_sessions() as session:
+            reel = await session.get(Reel, identity)
+            assert reel.pending and reel.next_check_at_ms == deadline
+    finally:
+        async with pg_sessions.begin() as session:
+            await session.delete(await session.get(Reel, identity))
+
+
+async def test_busy_periodic_yields_then_waits_and_resets_after_scan(
+    periodic_worker, pg_sessions, redis_lease, wait_for_lock
+):
+    tick, calls = periodic_worker
+    code = "smt_auto"
+    assert redis_lease.reserve_immediate(code, "first") == ("first", True)
+    owner = redis_lease.claim_immediate(code, "first")
+    assert redis_lease.reserve_immediate(code, "next") == ("next", False)
+    async with pg_sessions.begin() as holder:
+        await hold_scan(holder, code)
+        for _ in range(3):
+            assert await asyncio.wait_for(asyncio.to_thread(tick, code), 3) == 0
+            assert redis_lease.stopped_token(code) is None
+        assert calls == []
+        assert await asyncio.wait_for(asyncio.to_thread(tick, "smt_manual"), 3) == 1
+        assert redis_lease.finish_immediate(code, owner) == "next"
+        fourth = asyncio.create_task(asyncio.to_thread(tick, code))
+        await wait_for_lock(fourth)
+        assert not fourth.done()
+        assert calls == [("scan", "smt_manual"), ("check", "smt_manual")]
+    assert await asyncio.wait_for(fourth, 5) == 1
+    assert calls[-2:] == [("scan", code), ("check", code)]
+    async with pg_sessions.begin() as holder:
+        await hold_scan(holder, code)
+        assert await asyncio.wait_for(asyncio.to_thread(tick, code), 3) == 0
+
+
+async def test_busy_counter_unavailable_waits_instead_of_skipping(
+    periodic_worker, pg_sessions, redis_lease, wait_for_lock, monkeypatch
+):
+    tick, calls = periodic_worker
+    attempted = []
+
+    def unavailable(*args):
+        attempted.append(True)
+        raise RedisError("counter unavailable")
+
+    monkeypatch.setattr(redis_lease, "should_yield", unavailable)
+    async with pg_sessions.begin() as holder:
+        await hold_scan(holder, "smt_auto")
+        pending = asyncio.create_task(asyncio.to_thread(tick, "smt_auto"))
+        await wait_for_lock(pending)
+        assert not pending.done()
+        assert not calls
+    assert await asyncio.wait_for(pending, 5) == 1
+    assert attempted
+
+
+def test_stale_execution_cannot_spend_or_reset_yields(redis_lease):
+    from app.tasks.periodic_wakeup import lease_key
+
+    code = uuid7().hex
+    assert redis_lease.acquire(code, "first")
+    old = redis_lease.claim(code, "first")
+    redis_lease.redis.delete(lease_key(code))
+    for i in range(4):
+        assert redis_lease.acquire(code, str(i))
+        owner = redis_lease.claim(code, str(i))
+        assert redis_lease.should_yield(code, old)
+        assert redis_lease.should_yield(code, owner) is (i < 3)
+        assert not redis_lease.release(code, old, scanned=True)
+        assert redis_lease.release(code, owner)
 
 
 @pytest.mark.parametrize("replacement", ["new_owner", "completed"])
