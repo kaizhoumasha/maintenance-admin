@@ -10,7 +10,7 @@ from app.core.identifiers import uuid7
 from app.integrations.wms_transport import BinMove, HandoffPosition, RackBinSlot, TransportCaller
 from app.reliable import ScopeRef
 
-from .feed_flow import face_scope, read_decision, valid_move
+from .feed_flow import face_scope, move_result_state, read_decision
 from .request.bin_return_batch_v1 import DECISION, OPERATION, ReturnBatchRequest
 from .request.workline_return_buffer_drain_rack_decide_v1 import DECISION as DRAIN_DECISION
 from .request.workline_return_buffer_drain_rack_decide_v1 import OPERATION as DRAIN_OPERATION
@@ -271,7 +271,7 @@ async def advance_return(roller, session, face_id):
         client_request_id=face["current_client_request_id"],
         caller=job.origin.caller,
     )
-    valid = valid_move(
+    state = move_result_state(
         result,
         owner=repo.owner_domain,
         task_id=face["current_transport_task_id"],
@@ -279,8 +279,12 @@ async def advance_return(roller, session, face_id):
         caller=job.origin.caller,
         cycle_id=job.id,
     )
-    if not valid:
-        logger.warning("bin return result identity pending")
+    if state != "READY":
+        if state != "WAITING":
+            logger.warning(
+                "bin return invalid result",
+                extra={"request_id": face["current_client_request_id"], "reason_code": state},
+            )
         return "WAITING_FOR_RETURN_RESULT"
     frozen_moves = (result.frozen or {}).get("moves") if result.frozen else None
     if not frozen_moves or sorted(frozen_moves, key=lambda move: move["container_id"]) != sorted(
@@ -773,12 +777,15 @@ async def consume_return_fact(roller, session, *, return_id):
         await repo.update(session, "bin_return", return_id, **unsent)
         await repo.close_retired_return(session, return_id)
         return
-    if not valid_move(
-        result,
-        owner=roller.context.domain,
-        task_id=row["transport_task_id"],
-        client_id=row["client_request_id"],
-        caller=caller,
+    if (
+        move_result_state(
+            result,
+            owner=roller.context.domain,
+            task_id=row["transport_task_id"],
+            client_id=row["client_request_id"],
+            caller=caller,
+        )
+        != "READY"
     ):
         return
     if (

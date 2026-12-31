@@ -7,6 +7,10 @@ from app.core.strict_json import canonical_digest
 from app.integrations.ecs_command.contracts import ResultEnvelope
 
 
+class NeedsExceptionHandling(Exception):
+    """Only normal advancement may register or settle an exception notification."""
+
+
 async def observe_arm_result(ecs, session, plate, phase, *, owner):
     view = await ecs.get_by_call(session, owner=owner, call_key=getattr(plate, f"{phase}_call_key"))
     if (
@@ -21,6 +25,9 @@ async def observe_arm_result(ecs, session, plate, phase, *, owner):
 
 
 async def ensure_exception_cleared(ecs, session, plate, *, owner, command_code, device_code):
+    # Rack and completion evidence readers can reach this path via earlier arm failures.
+    if session.info.get("smt_auto_periodic_check"):
+        raise NeedsExceptionHandling
     snapshot = dict(plate.source_arrival_snapshot or {})
     notify = snapshot.get("exception_notify")
     if notify is not None:

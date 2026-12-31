@@ -433,3 +433,47 @@ async def test_return_request_has_only_original_wire_fields(roller_return):
             wrong = {**data, "return_candidates": [{**data["return_candidates"][0], key: value}]}
             with pytest.raises(ValidationError):
                 ReturnBatchRequest.model_validate(wrong)
+
+
+@pytest.mark.parametrize("state", ["waiting", "pending", "identity", "missing", "revision"])
+async def test_return_wait_only_warns_on_invalid_original_evidence(
+    roller_return, monkeypatch, caplog, state
+):
+    flow = roller_return
+    await flow.bins(1)
+    async with flow.factory.begin() as session:
+        face_id = await flow.selected(session)
+        await flow.start(session, face_id)
+        await flow.decide(session, face_id)
+        assert await flow.consume_return(session, face_id) == "WAITING_FOR_RETURN_RESULT"
+        before = await flow.roller.original_record(session, "face_work", face_id)
+    transport = flow.roller.capabilities.transport
+    read = transport.get_result
+
+    async def result(session, **kwargs):
+        view = await read(session, **kwargs)
+        changes = {
+            "waiting": {},
+            "pending": {"has_pending_outcome": True},
+            "identity": {"cycle_id": "other"},
+            "missing": {"availability": "NOT_FOUND"},
+            "revision": {"outcome_revision": 1},
+        }
+        return replace(view, **changes[state])
+
+    with monkeypatch.context() as patch:
+        patch.setattr(transport, "get_result", result)
+        caplog.clear()
+        async with flow.factory.begin() as session:
+            assert await flow.consume_return(session, face_id) == "WAITING_FOR_RETURN_RESULT"
+            assert await flow.roller.original_record(session, "face_work", face_id) == before
+        warnings = [
+            r for r in caplog.records if r.levelname == "WARNING" and "bin return" in r.message
+        ]
+        if state in ("waiting", "pending"):
+            assert not warnings
+        else:
+            assert len(warnings) == 1 and "invalid" in warnings[0].message
+    await flow.success(face_id)
+    async with flow.factory.begin() as session:
+        assert await flow.consume_return(session, face_id) == "RETURN_SUCCEEDED"

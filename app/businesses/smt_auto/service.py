@@ -20,7 +20,7 @@ from app.diagnostics import log_exception
 from app.integrations.ecs_command import CommandOwner
 from app.models import WorkLine
 
-from ._execution_facts import read_decision
+from ._execution_facts import NeedsExceptionHandling, read_decision
 from .archive import RETENTION_MS, Archive
 from .inbound import PhysicalSettings
 from .locking import lock_line
@@ -35,6 +35,7 @@ from .models import (
     AutoTaskRequest,
 )
 from .outbound_racks import OutboundRacks
+from .periodic import external_wait
 from .queue import QueueKey
 from .rack_ports import AutoRackPorts
 from .roller_ports import RollerPorts
@@ -187,7 +188,7 @@ class SmtAutoService(AutoTaskService):
             kind, record_id, now_ms=now_ms, operation=operation, timing=timing
         )
 
-    def _pending(self, now_ms):
+    def _pending(self, now_ms, *, include_future_archive=False):
         return {
             "TASK": select(AutoTask.task_id).where(
                 or_(
@@ -237,7 +238,9 @@ class SmtAutoService(AutoTaskService):
                 AutoTask.business_type == "inbound",
                 AutoTask.status.in_(("COMPLETED", "CANCELLED")),
                 ~AutoTask.details_cleaned,
-                AutoTask.closed_at_ms <= now_ms - RETENTION_MS,
+                AutoTask.closed_at_ms.is_not(None)
+                if include_future_archive
+                else AutoTask.closed_at_ms <= now_ms - RETENTION_MS,
                 ~expired_inbound_departure(AutoTask.work_line_id, AutoTask.task_id),
             ),
         }
@@ -282,29 +285,7 @@ class SmtAutoService(AutoTaskService):
         queries = self._pending(now_ms)
         with PendingSnapshot() as pending:
             async with self._pending_snapshot() as snapshot:
-                for kind, query in queries.items():
-                    column = query.selected_columns[0]
-                    await capture_query(snapshot, query, column, pending, kind)
-                await capture_pages(
-                    pending,
-                    "RACK",
-                    lambda after_id, batch_size: self.dispatch.runnable_auto_ids(
-                        snapshot,
-                        after_id=after_id,
-                        limit=batch_size,
-                    ),
-                )
-                for kind in ROLLER_KINDS:
-                    await capture_pages(
-                        pending,
-                        kind,
-                        lambda after_id, batch_size, kind=kind: self.roller.pending_snapshot_ids(
-                            snapshot,
-                            kind=kind,
-                            after_id=after_id,
-                            limit=batch_size,
-                        ),
-                    )
+                await self._capture(snapshot, pending, queries)
             pending.rewind()
             cursors = {kind: True for kind in pending.kinds()}
             total = 0
@@ -346,20 +327,44 @@ class SmtAutoService(AutoTaskService):
                         preceding_ms += (perf_counter() - started) * 1000
             return total
 
+    async def _capture(self, snapshot, pending, queries):
+        for kind, query in queries.items():
+            column = query.selected_columns[0]
+            await capture_query(snapshot, query, column, pending, kind)
+        await capture_pages(
+            pending,
+            "RACK",
+            lambda after_id, batch_size: self.dispatch.runnable_auto_ids(
+                snapshot,
+                after_id=after_id,
+                limit=batch_size,
+            ),
+        )
+        for kind in ROLLER_KINDS:
+            await capture_pages(
+                pending,
+                kind,
+                lambda after_id, batch_size, kind=kind: self.roller.pending_snapshot_ids(
+                    snapshot,
+                    kind=kind,
+                    after_id=after_id,
+                    limit=batch_size,
+                ),
+            )
+
     async def periodic_terminal(self) -> bool:
         now_ms = unix_ms(self.wms.clock())
-        async with self._pending_snapshot() as session:
-            for query in self._pending(now_ms).values():
-                if await session.scalar(select(query.exists())):
+        with PendingSnapshot() as pending:
+            async with self._pending_snapshot() as session:
+                await self._capture(
+                    session, pending, self._pending(now_ms, include_future_archive=True)
+                )
+                pending.rewind()
+                session.info["smt_auto_periodic_check"] = True
+                try:
+                    return await external_wait(self, session, pending, now_ms)
+                except NeedsExceptionHandling:
                     return False
-            if await self.dispatch.runnable_auto_ids(session, limit=1):
-                return False
-            for kind in ROLLER_KINDS:
-                if await self.roller.pending_snapshot_ids(
-                    session, kind=kind, after_id=None, limit=1
-                ):
-                    return False
-        return True
 
     async def advance_original(
         self, session, kind, record_id, *, now_ms, operation=None, timing=None
