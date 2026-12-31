@@ -694,7 +694,7 @@ async def test_due_inbound_archive_waits_for_its_own_expired_departure(
     assert not await service.periodic_terminal()
     seen = []
 
-    async def record_archive(db, *, task_id, now_ms):
+    async def record_archive(db, *, task_id, now_ms, nowait=False):
         seen.append(task_id)
         return False
 
