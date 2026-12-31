@@ -54,22 +54,22 @@ def old_barcode(payload: dict) -> str | None:
     return payload.get("old_barcode") or payload.get("barcode")
 
 
+def ecs_rack_face(rack_face: str) -> str:
+    return {"90": "A", "270": "B"}.get(rack_face, rack_face)
+
+
 class XrayService:
     def __init__(
         self,
         capabilities: Capabilities,
-        transit_targets,
         requests,
         racks,
         *,
         outlet_ng_locations,
-        wms_targets=None,
     ):
         self.capabilities = capabilities
-        self.transit_targets = transit_targets
         self.requests = requests
         self.racks = racks
-        self.wms_targets = wms_targets or {}
         self.outlet_ng_locations = outlet_ng_locations
         self.components = {"rack_dispatch": racks.dispatch}
         self.clock = lambda: datetime.now(UTC)
@@ -340,14 +340,12 @@ class XrayService:
             "OUTLET_DECISION_PENDING",
             "ARM_UNAVAILABLE",
             "ARM_BUSY",
-            "TRANSIT_TARGETS_MISSING",
+            "TRANSIT_BIN_UNCONFIGURED",
             "RACK_READINESS_REQUIRED",
             "RACK_POINT_UNCONFIGURED",
             "RACK_POINT_MISMATCH",
             "RACK_CONFIGURATION_CHANGED",
             "RACK_POSITION_CONFLICT",
-            "RACK_SLOT_MISMATCH",
-            "FIXED_TEST_RACK_TARGET_MISMATCH",
             "PUT_UNRESOLVED",
         }:
             logger.warning(
@@ -731,10 +729,17 @@ class XrayService:
         context = {}
         if decision["result"] == "ACCEPT" and decision["target_locator"]["type"] == "TRANSIT_BIN":
             model = PutToBin
-            targets = self.transit_targets.get(reel.workline_code)
-            if targets is None:
-                return "TRANSIT_TARGETS_MISSING"
-            target = None
+            line = await session.get(WorkLine, reel.work_line_id)
+            location_id = line.position_bindings.get("TRANSIT_BIN") if line else None
+            if not isinstance(location_id, str) or not location_id:
+                return "TRANSIT_BIN_UNCONFIGURED"
+            target = {
+                "location_id": location_id,
+                "location_type": "ONE_LAYER_RACK",
+                "bin_type": "1",
+                "bin_location": choice(tuple("ABCD")),
+                "bin_cell_location": 8,
+            }
         else:
             reason, rack = await self.racks.target(
                 session,
@@ -768,8 +773,8 @@ class XrayService:
             session, point=context["rack_point"], lock_xray_arrivals=True
         ):
             return "RACK_POSITION_CONFLICT"
-        if target is None:
-            target = targets[choice(tuple(targets))].model_dump(mode="json", exclude_none=True)
+        if model is PutToRack:
+            target = {**target, "rack_face": ecs_rack_face(target["rack_face"])}
         await self._command(
             session,
             reel,
@@ -931,10 +936,7 @@ class XrayService:
         rack_basis=None,
     ):
         identity = str(uuid7())
-        explicit_target = self.wms_targets.get(reel.workline_code, {}).get(operation)
-        reference = await self.capabilities.wms.send(
-            session, payload, operation_id=identity, explicit_target=explicit_target
-        )
+        reference = await self.capabilities.wms.send(session, payload, operation_id=identity)
         session.add(
             ReelOperation(
                 operation_id=identity,

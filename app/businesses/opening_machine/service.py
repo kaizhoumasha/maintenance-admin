@@ -41,9 +41,7 @@ class OpeningMachineService:
         carton_opened=None,
         *,
         contracts: dict[str, LineContract] | None = None,
-        signed_devices: frozenset[str] | None = None,
     ):
-        self.signed_devices = signed_devices
         self.contracts = contracts or {}
         self.capabilities = capabilities
         self.task_started = task_started
@@ -74,13 +72,9 @@ class OpeningMachineService:
         ):
             task.wait_reason = "ECS_BINDING_INCOMPLETE"
             return False
-        if self.signed_devices is not None and not self.signed_devices.issuperset(devices.values()):
-            task.wait_reason = "ECS_AUTH_UNCONFIGURED"
-            return False
         if getattr(task, "wait_reason", None) in {
             "ECS_CONTRACT_UNCONFIRMED",
             "ECS_BINDING_INCOMPLETE",
-            "ECS_AUTH_UNCONFIGURED",
         }:
             task.wait_reason = None
         return True
@@ -220,7 +214,10 @@ class OpeningMachineService:
             & (
                 OpeningTask.wait_reason.is_(None)
                 | OpeningTask.wait_reason.in_(
-                    ("ECS_CONTRACT_UNCONFIRMED", "ECS_BINDING_INCOMPLETE", "ECS_AUTH_UNCONFIGURED")
+                    (
+                        "ECS_CONTRACT_UNCONFIRMED",
+                        "ECS_BINDING_INCOMPLETE",
+                    )
                 )
             )
             & OpeningTask.supply_report_operation_id.is_(None)

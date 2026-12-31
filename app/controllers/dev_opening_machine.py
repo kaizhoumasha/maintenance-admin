@@ -34,6 +34,8 @@ class Quantities(BaseModel):
 class SubmitTask(Quantities):
     task_id: str = Field(min_length=1, max_length=128, pattern=r"^[^/\x00]+$")
     dispatch_sequence: Quantity = 1
+    workline_code: str | None = Field(default=None, min_length=1)
+    product_code: str | None = Field(default=None, min_length=1)
 
 
 class UpdateTask(Quantities):
@@ -73,7 +75,7 @@ async def submit(request: Request, body: SubmitTask):
     async with factory() as session:
         if not await mock_origin(session):
             raise AppError(ErrorCode.CONFLICT, "请先配置独立的回环开箱机 MOCK 工作线")
-    return await _deliver(request, "submit", **body.model_dump())
+    return await _deliver(request, "submit", **body.model_dump(exclude_none=True))
 
 
 @router.get("/{task_id}")

@@ -4331,7 +4331,7 @@ async def _station_event(line, store, device, event_type, data, timestamp=1):
         assert result.status_code == 200
 
 
-async def test_line_requires_confirmed_contract_and_signed_devices(
+async def test_line_requires_confirmed_contract_and_device_bindings(
     opening_line, callback_store, callback_client
 ):
     line = opening_line
@@ -4340,14 +4340,16 @@ async def test_line_requires_confirmed_contract_and_signed_devices(
         operation_id=str(uuid7()), task_id=line.code, upper_qty=5, lower_qty=3
     )
     assert (await callback_client.post("/api/v1/wms/events", json=body)).status_code == 202
-    for reason in ("ECS_CONTRACT_UNCONFIRMED", "ECS_AUTH_UNCONFIGURED"):
-        await _scan_concurrently(line, callback_store)
-        async with callback_store() as db:
-            task = await db.scalar(select(OpeningTask))
-            assert (task.state, task.wait_reason) == ("QUEUED", reason)
-        assert not await line.store.claim(1, line.targets)
-        line.service.contracts[line.code] = contract
-        line.service.signed_devices = frozenset({"TRACE-ARM01"})
+    await _scan_concurrently(line, callback_store)
+    async with callback_store() as db:
+        task = await db.scalar(select(OpeningTask))
+        assert (task.state, task.wait_reason) == ("QUEUED", "ECS_CONTRACT_UNCONFIRMED")
+    assert not await line.store.claim(1, line.targets)
+    line.service.contracts[line.code] = contract
+    await _scan_concurrently(line, callback_store)
+    async with callback_store() as db:
+        task = await db.scalar(select(OpeningTask))
+        assert task.wait_reason is None
 
 
 @pytest.mark.parametrize("scenario", ["canonical", "reject", "no_pick"])
@@ -4608,11 +4610,10 @@ async def test_upgrade_accepts_original_arm02_scan_once(
     assert not await line.store.claim(1, line.targets)
 
 
-async def test_unsigned_opening_station_and_original_result_denied(
+async def test_opening_callbacks_use_binding_and_command_identity_without_signer_allowlist(
     opening_line, callback_store, callback_client, monkeypatch
 ):
     from app.businesses.runtime import BusinessRuntime
-    from app.core.config import get_settings
     from app.main import app
     from app.models import WorkLine
     from app.services.device_bindings import resolve_binding
@@ -4627,16 +4628,13 @@ async def test_unsigned_opening_station_and_original_result_denied(
         raising=False,
     )
     monkeypatch.setattr(app.state, "ecs_event_binding_resolver", resolve_binding, raising=False)
-    monkeypatch.setattr(get_settings(), "ENVIRONMENT", "production")
-    monkeypatch.setattr(get_settings(), "ECS_CALLBACK_SIGNERS", {})
     event = dict(
         device_code="TRACE-C",
         event_type="PALLETS_FULL",
         timestamp=1,
         data=dict(location="STATION_C"),
     )
-    assert (await callback_client.post("/api/v1/callback/event", json=event)).status_code == 403
-    assert not await line.store.claim(1, line.targets)
+    assert (await callback_client.post("/api/v1/callback/event", json=event)).status_code == 200
     async with callback_store.begin() as session:
         work = await session.scalar(select(WorkLine).where(WorkLine.line_code == line.code))
         work.device_bindings = {**work.device_bindings, "ARM01": "REPLACEMENT"}
@@ -4647,7 +4645,9 @@ async def test_unsigned_opening_station_and_original_result_denied(
         finish_time=1,
         data={},
     )
-    assert (await callback_client.post("/api/v1/callback/result", json=body)).status_code == 403
+    assert (await callback_client.post("/api/v1/callback/result", json=body)).status_code == 200
+    unknown = {**body, "command_code": str(uuid7())}
+    assert (await callback_client.post("/api/v1/callback/result", json=unknown)).status_code == 404
     other = dict(device_code="UNRELATED", event_type="OTHER", timestamp=1, data={})
     assert (await callback_client.post("/api/v1/callback/event", json=other)).status_code == 200
 

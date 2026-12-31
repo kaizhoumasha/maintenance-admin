@@ -13,6 +13,77 @@ from app.businesses.opening_machine.mock_wms import (
 )
 
 
+def test_mock_wms_accepts_a_formal_start_without_preconfigured_line_or_product():
+    mock = OpeningMachineWmsMock()
+    message = {
+        "operation_id": "started-dynamic",
+        "operation": TASK_STARTED,
+        "data": {
+            "task_id": "TASK-DYNAMIC-001",
+            "workline_code": "OPEN-LINE-01",
+            "product_code": "548",
+            "task_version": 7,
+            "execution_target_sets": 30,
+        },
+    }
+
+    assert mock.receive(message) == (200, "RECORDED", {})
+    task = mock.task_status("TASK-DYNAMIC-001")
+    assert (task["workline_code"], task["product_code"]) == ("OPEN-LINE-01", "548")
+    assert task["execution_target_sets"] == 30
+
+
+def test_mock_wms_uses_the_received_product_for_a_second_task():
+    mock = OpeningMachineWmsMock()
+    started = {
+        "operation_id": "started-dynamic-2",
+        "operation": TASK_STARTED,
+        "data": {
+            "task_id": "TASK-DYNAMIC-002",
+            "workline_code": "LINE-B",
+            "product_code": "PRODUCT-B",
+            "task_version": 1,
+            "execution_target_sets": 2,
+        },
+    }
+
+    assert mock.receive(started) == (200, "RECORDED", {})
+    validate = {
+        "operation_id": "validate-dynamic-2",
+        "operation": CARTON_VALIDATE,
+        "data": {
+            "task_id": "TASK-DYNAMIC-002",
+            "carton_id": "B-001",
+            "barcode": "B-001-RAW",
+            "expected_cover_type": "UPPER",
+        },
+    }
+    status, code, data = mock.receive(validate)
+    assert (status, code) == (200, "DECIDED")
+    assert data["product_code"] == "PRODUCT-B"
+    assert data["material_code"] == "UPPER-PRODUCT-B"
+
+
+def test_mock_wms_can_stage_a_task_with_context_from_the_submit_wire():
+    mock = OpeningMachineWmsMock()
+
+    envelope, change = mock.prepare(
+        "submit",
+        "TASK-DYNAMIC-003",
+        "submit-dynamic-3",
+        1,
+        workline_code="LINE-C",
+        product_code="PRODUCT-C",
+        upper_qty=4,
+        lower_qty=3,
+    )
+
+    assert envelope["data"]["workline_code"] == "LINE-C"
+    assert envelope["data"]["product_code"] == "PRODUCT-C"
+    mock.finish_delivery(envelope, change, 200)
+    assert mock.task_status("TASK-DYNAMIC-003")["product_code"] == "PRODUCT-C"
+
+
 def test_mock_wms_issues_and_confirms_start_once():
     mock = OpeningMachineWmsMock("OPEN-LINE-01", "548")
     mock.issue_task(operation_id="issued", task_id="OPEN-001", requested_sets=5)

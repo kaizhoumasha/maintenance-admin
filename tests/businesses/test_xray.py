@@ -24,7 +24,7 @@ from app.integrations.ecs_command.protocol import EcsCommandAdapter
 from app.integrations.wms_request import ADAPTERS, WmsRequests
 from app.integrations.wms_transport import ADAPTERS as TRANSPORT_ADAPTERS
 from app.main import app
-from app.models import Device, DeviceRoute, WorkLine, WorkLinePosition
+from app.models import Device, DeviceRoute, TransportTask, WorkLine, WorkLinePosition
 from app.reliable import Outbox
 from app.reliable.config import TargetConfig
 from app.reliable.sender import Sender
@@ -143,51 +143,22 @@ async def xray(callback_store, monkeypatch, request):
             )
             line.business_code = "xray"
             line.device_bindings = {"XRAY": device, "XRAY_OUTPUT_ARM": arm}
-            line.position_bindings = {"RETURN_RACK": point}
+            line.position_bindings = {"RETURN_RACK": point, "TRANSIT_BIN": "STATION_B"}
             session.add(WorkLinePosition(work_line_id=line.id, position_code=point))
         monkeypatch.setattr(
             get_settings(),
             "XRAY_OUTLET_NG_LOCATIONS",
             {line.line_code: "NG-01", "OTHER-LINE": "NG-02"},
         )
+        from app.businesses.xray.racks import XrayRacks
+
         monkeypatch.setattr(
-            get_settings(),
-            "XRAY_RETURN_RACKS",
+            XrayRacks,
+            "DEFAULT_TEMPLATES",
             {
-                line.line_code: {
-                    "location_code": point,
-                    "location_id": "ECS-RACK-POINT",
-                    "templates": {
-                        "ENTER": "CTU01" if rack_template == "CTU01" else "F01",
-                        "ROTATE": "CTU02" if rack_template == "CTU02" else "CK04",
-                        "DEPART": "CTU03" if rack_template == "CTU03" else "F01",
-                    },
-                    "slots": {
-                        "A": {
-                            "A-03": {"rack_layer": 2, "rack_column": 3},
-                            "A-04": {"rack_layer": 2, "rack_column": 4},
-                        },
-                        "B": {"B-03": {"rack_layer": 2, "rack_column": 3}},
-                    },
-                }
-            },
-        )
-        monkeypatch.setattr(
-            get_settings(),
-            "XRAY_TRANSIT_TARGETS",
-            {
-                line.line_code: {
-                    slot: {
-                        "location_id": "STATION_B",
-                        "location_type": "ONE_LAYER_RACK",
-                        "rack_id": "RACK-1",
-                        "bin_id": f"BIN-{slot}",
-                        "bin_type": "1",
-                        "bin_location": slot,
-                        "bin_cell_location": 8,
-                    }
-                    for slot in "ABCD"
-                }
+                "ENTER": "CTU01" if rack_template == "CTU01" else "F01",
+                "ROTATE": "CTU02" if rack_template == "CTU02" else "CK04",
+                "DEPART": "CTU03" if rack_template == "CTU03" else "F01",
             },
         )
         bindings, annexes = catalog.validate_business_contracts()
@@ -432,6 +403,8 @@ async def xray(callback_store, monkeypatch, request):
                 transports=transports,
                 transport_result=transport_result,
                 point=point,
+                work_line_id=line.id,
+                factory=factory,
                 rack_template=rack_template,
                 event=event,
                 entry=entry,
@@ -486,8 +459,16 @@ async def xray(callback_store, monkeypatch, request):
 
 
 @pytest.mark.parametrize("counted", [False, True])
-async def test_normal_reel_and_transit_bin_resume_on_original_result(xray, counted):
+async def test_normal_reel_and_transit_bin_resume_on_original_result(xray, counted, monkeypatch):
     x = xray
+    random_choices = []
+
+    def choose_transit_slot(slots):
+        assert tuple(slots) == ("A", "B", "C", "D")
+        random_choices.append(1)
+        return "C"
+
+    monkeypatch.setattr("app.businesses.xray.service.choice", choose_transit_slot)
     x.decisions.update(
         pkg_decide={"result": "COUNT_REQUIRED", "reel_thickness": 8.1}
         if counted
@@ -558,7 +539,7 @@ async def test_normal_reel_and_transit_bin_resume_on_original_result(xray, count
         "bin_location": target["bin_location"],
         "bin_cell_location": 8,
     }
-    assert target["bin_location"] in "ABCD"
+    assert target["bin_location"] == "C"
     assert len(x.requests) == (4 if counted else 2)
     assert len(x.commands) == (4 if counted else 2)
     assert not x.facts
@@ -567,6 +548,7 @@ async def test_normal_reel_and_transit_bin_resume_on_original_result(xray, count
     await x.drain()
     assert len(x.commands) == (4 if counted else 2)
     assert x.commands[-1] == put
+    assert len(random_choices) == 1
     assert not x.facts
     for invalid in ({"bin_type": 1}, {"bin_cell_location": "8"}, {"bin_location": "E"}):
         await x.result(
@@ -1090,7 +1072,7 @@ def replenish(x, rack="RACK-A", face="A"):
     }
 
 
-def rack_slot(x, rack="RACK-A", face="A", **changes):
+def rack_slot(x, rack="RACK-A", face="A", *, reel_diameter=13, reel_thickness=15.3, **changes):
     return {
         "result": "ACCEPT",
         "target_locator": {
@@ -1103,9 +1085,72 @@ def rack_slot(x, rack="RACK-A", face="A", **changes):
             "rack_column": 3,
             **changes,
         },
-        "reel_diameter": 13,
-        "reel_thickness": 15.3,
+        "reel_diameter": reel_diameter,
+        "reel_thickness": reel_thickness,
     }
+
+
+async def test_rack_replace_with_zero_dimensions_still_waits_for_arrival(xray):
+    x = xray
+    x.decisions["put_target_decide"] = rack_slot(x, reel_diameter=0, reel_thickness=0) | {
+        "target_preparation": "REPLACE"
+    }
+
+    await outlet(x)
+    await x.drain()
+
+    assert len(target_requests(x)) == 1
+    (enter,) = x.transports
+    assert enter["data"]["rack_id"] == "RACK-A"
+
+    request = target_requests(x)[0]
+    await x.transport_result(enter)
+    await x.drain()
+
+    assert target_requests(x) == [request]
+    put = x.commands[-1]
+    assert put["task_type"] == "PUT_TO_RACK"
+    assert put["params"]["target"]["reel_diameter"] == 0
+    assert put["params"]["target"]["reel_thickness"] == 0
+
+
+async def test_xray_transport_stores_workline_database_id(xray):
+    x = xray
+    x.decisions["put_target_decide"] = rack_slot(x) | {"target_preparation": "REPLACE"}
+
+    await outlet(x)
+    await x.drain()
+
+    (enter,) = x.transports
+    async with x.factory() as session:
+        task = await session.scalar(
+            select(TransportTask).where(
+                TransportTask.transport_task_id == enter["data"]["transport_task_id"]
+            )
+        )
+        assert task is not None
+        assert task.workline_id == str(x.work_line_id)
+
+
+@pytest.mark.parametrize(("wms_face", "ecs_face"), [("90", "A"), ("270", "B")])
+async def test_rack_replace_maps_wms_rack_face_for_ecs(xray, wms_face, ecs_face):
+    x = xray
+    x.decisions["put_target_decide"] = rack_slot(
+        x, face=wms_face, slot_id=f"{wms_face}-03", reel_diameter=0, reel_thickness=0
+    ) | {"target_preparation": "REPLACE"}
+
+    await outlet(x)
+    await x.drain()
+
+    (enter,) = x.transports
+    assert enter["data"]["target_face"] == wms_face
+
+    await x.transport_result(enter)
+    await x.drain()
+
+    put = x.commands[-1]
+    assert put["task_type"] == "PUT_TO_RACK"
+    assert put["params"]["target"]["rack_face"] == ecs_face
 
 
 async def test_rack_enter_preserves_original_slot_authorization(xray):
@@ -1128,7 +1173,7 @@ async def test_rack_enter_preserves_original_slot_authorization(xray):
     put = x.commands[-1]
     assert put["task_type"] == "PUT_TO_RACK"
     target = put["params"]["target"]
-    assert target["location_id"] == "ECS-RACK-POINT"
+    assert target["location_id"] == x.point
     assert target["rack_id"] == "RACK-A"
     actual = {k: v for k, v in target.items() if not k.startswith("reel_")}
     await x.result(put, actual_qty=1, position="TARGET", actual_target=actual)

@@ -46,11 +46,7 @@ TEST_DATABASE_URL=postgresql+asyncpg://... \
 
 ### 回调接入
 
-v1.19 未定义签名串。以下是本项目提供的可选对接约定，设备方或可信网关需先验证样本。生产网络仍通过网关限制来源并使用 TLS。仓库 nginx 示例默认拒绝回调，请在独立站点配置中只放行可信来源，禁止直接暴露后端。
-
-- ECS_CALLBACK_SIGNERS 为设备编码到 app_id 和 app_secret 的 JSON 映射。密钥至少 32 个字符，由密钥管理服务注入，不放入文档或仓库。非 local 工作线准入检查所有绑定设备是否均已配置。非 local 环境中，开箱机新事件按锁定的设备绑定确认所属业务，Result 按原命令归属和设备确认，缺少签名配置时返回 403。设备换绑后仍需保留在途命令的原设备密钥。其他业务未配置签名的设备保持原有接入规则。
-- 事件和 Result 请求头分别携带 X-App-Id、X-Timestamp（本次请求 UTC 毫秒，允许正负 300 秒）和 X-Signature。每个请求头只能出现一次。签名使用 app_secret 的 UTF-8 字节作为 HMAC-SHA256 密钥，输出小写十六进制。签名输入按 app_id、时间戳、完整请求路径、原始 JSON 字节顺序拼接，各段之间放单个 LF，不另加末尾换行。路径示例为 /api/v1/callback/event。
-- 重试时可刷新请求头时间与签名，保持原始事件与 Result 正文不变。签名错误返回 403，不创建业务回执。HTTP 成功后仍需核验事件是否匹配、命令结果及任务状态。
+v1.19 未定义签名串。回调准入依据设备能否解析到正确 workline、设备是否绑定到该 workline，以及 Result 是否匹配已发送命令和设备身份。生产网络仍通过网关限制来源并使用 TLS。仓库 nginx 示例默认拒绝回调，请在独立站点配置中只放行可信来源，禁止直接暴露后端。
 
 ## 启动
 
@@ -123,7 +119,7 @@ curl --json "{\"device_code\":\"MOCK-SCAN1\",\"data\":{\"source_command_code\":\
 
 | 等待原因 | 处理方式 |
 | --- | --- |
-| `ECS_CONTRACT_UNCONFIRMED`、`ECS_BINDING_INCOMPLETE`、`ECS_AUTH_UNCONFIGURED` | 分别核对工作线扩展合同、设备绑定及验签配置 |
+| `ECS_CONTRACT_UNCONFIRMED`、`ECS_BINDING_INCOMPLETE` | 分别核对工作线扩展合同和设备绑定 |
 | `DEVICE_STATUS_UNAVAILABLE` | 查询失败或清单缺少绑定设备，检查路由和 Status 响应 |
 | `DEVICE_COMMAND_UNSUPPORTED`、`DEVICE_EVENT_UNSUPPORTED` | 检查对应设备的命令、事件能力。恢复后由后续扫描重新检查 |
 | `PICK_RESULT_UNCONFIRMED`、`LOAD_QUANTITY_DISCREPANCY` | 成功回执内的取箱或取料数据矛盾，暂停出库或结算 |

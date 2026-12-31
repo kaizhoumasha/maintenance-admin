@@ -2,9 +2,11 @@ from dataclasses import replace
 
 import pytest
 
+from app.businesses._components.rack_dispatch.models import RackJob
 from app.core.identifiers import uuid7
+from app.integrations.wms_transport import TransportCaller
 
-from . import apply_outcome, evidence, origin, respond, store
+from . import TaskGrant, apply_outcome, evidence, origin, respond, store
 
 
 @pytest.fixture
@@ -25,6 +27,26 @@ async def test_retried_origin_keeps_original_cycle(rack):
     retry = await dispatch.register(db, replace(original, cycle_id=str(uuid7())))
     assert first == original.cycle_id
     assert retry == first
+
+
+@pytest.mark.parametrize("caller_value,accepted", [("12", True), ("LINE", False)])
+async def test_xray_origin_uses_workline_database_id_as_transport_caller(caller_value, accepted):
+    async with store("sqlite+aiosqlite://", owner="xray") as (factory, dispatch):
+        xray_origin = replace(
+            origin("XRAY_RETURN"),
+            task_id=None,
+            caller=TransportCaller(caller_value, "P"),
+            resources={
+                "positions": {"RETURN_RACK": "P"},
+                "templates": {"ENTER": "F01", "ROTATE": "CK04", "DEPART": "F01"},
+            },
+        )
+        async with factory.begin() as session:
+            if accepted:
+                assert await dispatch.register(session, xray_origin) == xray_origin.cycle_id
+            else:
+                with pytest.raises(ValueError, match="incomplete X-Ray rack origin"):
+                    await dispatch.register(session, xray_origin)
 
 
 async def setup_move(session, dispatch, kind, source="MANUAL_RETURN"):
@@ -473,6 +495,38 @@ async def test_rejected_prepare_keeps_cross_owner_managed_point_protected(backen
         async with factory.begin() as db:
             observer = RackDispatch("other", dispatch.capabilities)
             assert await observer.has_position_conflict(db, point="Q")
+
+
+async def test_old_task_releasing_position_claim_does_not_block_new_departure_decision(rack):
+    db, dispatch = rack
+    current, current_move = await setup_move(db, dispatch, "ENTER", "ROLLER_ORDINARY")
+
+    dispatch.task_admission = TaskGrant("old-task")
+    old = await dispatch.register(db, replace(origin(), task_id="old-task", cycle_id=str(uuid7())))
+    old_entry = await dispatch.prepare(
+        db, job_id=old, kind="ENTER", source_ref="old-entry", face="90"
+    )
+    old_move = (await dispatch.progress(db, job_id=old)).actions[-1]
+    assert old_entry == old_move.id
+    await apply_outcome(db, old_move, "SUCCEEDED")
+    old_job = await db.get(RackJob, old)
+    old_job.current_action_id = old_move.id
+    old_job.position_action_id = old_move.id
+    old_job.actual_position = {"kind": "RACK_POSITION", "location_code": "P"}
+    old_job.state = "RELEASING"
+    old_job.release_requested = True
+    assert old_job.pending and old_job.actual_position == {
+        "kind": "RACK_POSITION",
+        "location_code": "P",
+    }
+
+    await apply_outcome(db, current_move, "SUCCEEDED")
+    view = await dispatch.advance(db, job_id=current, **evidence(current), now_ms=1)
+
+    decision = view.actions[-1]
+    assert decision.kind == "DEPARTURE_DECIDE"
+    assert decision.operation == "rack.departure_decide@v1"
+    assert decision.message_id is not None
 
 
 @pytest.mark.parametrize(

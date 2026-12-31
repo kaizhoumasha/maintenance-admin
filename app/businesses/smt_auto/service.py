@@ -49,6 +49,7 @@ INBOUND_DECISION_OPERATIONS = {
     "putaway.source.empty_decide@v1",
 }
 INBOUND_REPORT_OPERATION = "putaway.material.movement_report@v1"
+OUTBOUND_EMPTY_DECISION_OPERATION = "outbound.source.empty_decide@v1"
 ROLLER_RECORDS = {
     "PASSAGE": "bin_passage",
     "SCAN2_RELEASE": "bin_passage",
@@ -365,11 +366,16 @@ class SmtAutoService(AutoTaskService):
         decision_identity = None
         if kind == "OUTBOUND_DECISION":
             decision_identity = record_id
+            purpose = (
+                "EMPTY_DECIDE"
+                if operation == OUTBOUND_EMPTY_DECISION_OPERATION
+                else "MATERIAL_DECIDE"
+            )
             decision = await session.scalar(
                 select(AutoOutboundDecisionRound).where(
                     AutoOutboundDecisionRound.operation == operation,
                     AutoOutboundDecisionRound.operation_id == record_id,
-                    AutoOutboundDecisionRound.purpose == "MATERIAL_DECIDE",
+                    AutoOutboundDecisionRound.purpose == purpose,
                     AutoOutboundDecisionRound.unresolved,
                 )
             )
@@ -378,7 +384,9 @@ class SmtAutoService(AutoTaskService):
             if timing is not None:
                 timing.update(plate_id=decision.plate_id, message_id=decision.message_id)
             response = await read_decision(self.wms, session, decision)
-            if response is None or response.response_data.get("result") != "ACCEPT":
+            if response is None or (
+                purpose == "MATERIAL_DECIDE" and response.response_data.get("result") != "ACCEPT"
+            ):
                 return None  # Preserve the normal wakeup for other decision outcomes.
             kind, record_id = "OUTBOUND_PLATE", decision.plate_id
         if kind == "INBOUND_REPORT":
@@ -494,8 +502,8 @@ class SmtAutoService(AutoTaskService):
         if decision is not None:
             await session.refresh(decision)
             if (
-                not subject.pending
-                or not decision.unresolved
+                not decision.unresolved
+                or (decision.purpose == "MATERIAL_DECIDE" and not subject.pending)
                 or (decision_identity is not None and decision.operation_id != decision_identity)
             ):
                 return "ALREADY_ADVANCED"

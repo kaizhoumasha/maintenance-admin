@@ -109,7 +109,7 @@ flowchart LR
 | ECS／X-Ray | 扫码、清点、本地模板贴标、CCD、出料和排 NG。确认实际工位、共享路径、容量和安全许可，提供逐盘事实。 |
 | ECS／出口机械臂 | 从固定正常出口取盘。按指定储位放五层架，或放入 WES 指定的通箱位。实际放料后回原 Result。 |
 | 五层退料架 | WES 跟踪配置工作位，按 WMS 方案编排补架、换面、换架和离场。机械臂按 WMS 授权的架、面和储位放料。 |
-| 单层中转架 | A、B、C、D 四个通箱位。WES 随机指定箱位，按 ECS 配置提供完整目标；通箱不作为库存容器管理。机械臂放盘后，通箱和单层架由人工搬运，后续单独手工上架。 |
+| 单层中转架 | A、B、C、D 四个通箱位。通箱由人工拉到工作位，WES 只根据 workline 的 `TRANSIT_BIN` 工作位编码和随机箱位通知 ECS，通箱不作为库存容器管理。机械臂放盘后，通箱和单层架由人工搬运，后续单独手工上架。 |
 
 本接口从 X-Ray 进料扫码开始，上游投料不在本次调度范围。
 
@@ -168,7 +168,7 @@ WMS 与 ECS 的接口字段统一使用下划线分隔（`snake_case`），涵�
 | barcode / new_barcode | barcode / new_barcode | 同名字段原值传递。复核阶段保留双码，COUNTED 到料及选位的两个字段都使用已复核的实读新码。 |
 | actual_qty | qty | 清点实测 PCS；复核请求一并提交原清点事实的数量。取放 Result 的 actual_qty 单位为盘。 |
 | template_id / label_variables | template_id / label.variables | 保留模板关联和原十变量。 |
-| target_locator | target | RACK_SLOT 映射为 location_type=RETURN_RACK，location_code 映射到已配置 ECS location_id，尺寸放入 target。TRANSIT_BIN 按 2.11 由 WES 随机选箱位并读取原 ECS 目标映射。 |
+| target_locator | target | RACK_SLOT 映射为 location_type=RETURN_RACK，location_code 映射到已配置 ECS location_id，尺寸放入 target。TRANSIT_BIN 按 2.11 由 WES 随机选箱位，并使用 workline 的 `TRANSIT_BIN` 工作位编码作为 ECS `location_id`。 |
 | to_locator | actual_target | 五层架从实际 location_id、location_type、架、面和储位核对后转换。通箱核对 PUT_TO_BIN 的完整 actual_target 后映射为 TRANSIT_BIN。 |
 | reason_message | reason 或 reason_message | 业务判定命令和排出事件用 reason，扫码、点料及等待事件用 reason_message。 |
 
@@ -911,10 +911,10 @@ SUCCESS 的 `data` 包含原 `reel_id`、`barcode`、`decision` 和 `mode`。复
 | --- | --- | --- |
 | target_locator.type | enum / 是 | 固定 `RACK_SLOT`。 |
 | target_locator.location_code / rack_id / slot_id | Identifier / 是 | 精确到本线已配置工作位、原架、储位。 |
-| target_locator.rack_face | enum / 是 | `A / B`。 |
+| target_locator.rack_face | string / 是 | 原样保存和使用 WMS 返回的货架面字符串，不做 `A / B` 枚举校验或角度映射。 |
 | target_locator.rack_layer / rack_column | integer / 是 | 层为 1～5，列为正整数且须符合架位配置。与 slot_id 必须指向同一位置。 |
-| reel_diameter | integer / 是 | `7 / 13 / 15` 英寸。 |
-| reel_thickness | number / 是 | 正数，毫米，沿 WMS 返回的本盘尺寸。 |
+| reel_diameter | number / 是 | 保存 WMS 原值，WES 不在本层限制尺寸枚举。 |
+| reel_thickness | number / 是 | 保存 WMS 原值，WES 不在本层限制正数范围。 |
 
 | target_preparation | enum / 可选 | `ROTATE` 或 `REPLACE`，目标架号和架面取同次 `target_locator`。省略表示可直接使用已就绪的目标架，或在 WES 确认工作位空置后安排进场。通箱分支省略此字段。 |
 
@@ -954,17 +954,17 @@ WES 根据同一份精确储位授权推进架准备。原绑定变化、已有�
 | 路径 | WES 下发 | ECS 执行 |
 | --- | --- | --- |
 | 五层退料架 | 本盘和 WMS 授权的精确目标。关联原架到位及当前面向证据。 | 核对出口、实际目标和互锁后执行取放。 |
-| 通箱中转 | 本盘、随机选定的 A/B/C/D 箱位及其 ECS 完整目标映射。 | 按 WES 指定箱位取放，核对实际箱、容量和安全条件。可恢复的通箱等待按 2.11.2 处理。 |
+| 通箱中转 | 本盘、随机选定的 A/B/C/D 箱位及其 ECS 目标。 | 按 WES 指定箱位取放，核对实际箱、容量和安全条件。可恢复的通箱等待按 2.11.2 处理。 |
 
 通箱使用下文的 `PUT_TO_BIN` 合同。WES 调度以本盘通箱放料结果为依据，通箱及单层架的搬运由人工处理。
 
-WES 每次创建新的通箱取放意图时，在 A/B/C/D 中等概率随机选择一次。选择结果、目标映射和原命令关联一并持久保存；重复到料、技术重试或重启恢复均沿用原目标，不再次抽取。A/B/C/D 表示 bin_location。四个箱位的站点映射须齐备且与 ECS 一致，缺失时保留待办。
+WES 每次创建新的通箱取放意图时，在 A/B/C/D 中等概率随机选择一次。选择结果、workline 工作位编码和原命令关联一并持久保存；重复到料、技术重试或重启恢复均沿用原目标，不再次抽取。A/B/C/D 表示 `bin_location`，工作位编码作为 `location_id`。
 
 ```text
 已有原取放意图 → 恢复原箱位、原 target、原命令
-新通箱取放意图 → 校验 A/B/C/D 的 ECS 目标映射齐备
+新通箱取放意图 → 校验 workline 已登记 TRANSIT_BIN 工作位
                  随机选择一个箱位
-                 读取该箱位的完整 target
+                 组装固定的 ECS target
                  在同一事务中保存选择并登记一次 PUT_TO_BIN
 ```
 
@@ -1006,9 +1006,9 @@ WES 每次创建新的通箱取放意图时，在 A/B/C/D 中等概率随机选�
 | `params` 字段 | 类型 / 必填 | 约束 |
 | --- | --- | --- |
 | barcode / source_event_id | Barcode 与 UUID 字符串 / 均必填 | 原到料事件的有效条码和事件身份。 |
-| target.location_id | Identifier / 是 | 从 WMS target_locator.location_code 按已配置站点映射生成，示例两侧值相同。 |
+| target.location_id | Identifier / 是 | 当前 workline 的 `TRANSIT_BIN` 工作位编码。 |
 | target.location_type | enum / 是 | 固定 RETURN_RACK。 |
-| target.rack_id / rack_face / slot_id | 原定位字段 / 是 | 保留 WMS 原架、面和储位，面为 A／B。 |
+| target.rack_id / rack_face / slot_id | 原定位字段 / 是 | 内部保留 WMS 原架、面和储位。下发给 X-Ray 出口臂时，`rack_face` 的 `90` 转为 `A`，`270` 转为 `B`，其他值原样发送。 |
 | target.rack_layer / rack_column | integer / 是 | 层为 1～5，列为正整数。与 slot_id 对应同一已配置储位。 |
 | target.reel_diameter / reel_thickness | number / 均必填 | 本盘直径为 7／13／15 英寸，厚度为正毫米数，允许小数。 |
 
@@ -1023,7 +1023,7 @@ WES 每次创建新的通箱取放意图时，在 A/B/C/D 中等概率随机选�
 | 角色 / task_type | `OUTPUT_ARM / PUT_TO_BIN` |
 | 触发 | 本盘实际可取，WMS 选位返回 TRANSIT_BIN，与 PUT_TO_RACK 分支互斥。 |
 
-以下样例选中 D 箱位。目标站点由本线配置提供。
+以下样例选中 D 箱位。目标工作位由本线 `TRANSIT_BIN` 绑定提供。
 
 ```json
 {
@@ -1677,8 +1677,8 @@ ECS 对已接纳命令提供跨重启的接纳及结果恢复保证。同号同�
 | X-Ray、出口机械臂 | 工作线绑定键为 `XRAY`、`XRAY_OUTPUT_ARM`，设备编码示例为 XRAY01、ARM01。 |
 | 工作线编码 | 创建 X-Ray 线或为旧线选择 X-Ray 业务时，编码须同时满足管理 API 的长度限制和本接口的 `Identifier` 格式。已存在的非法编码收到设备事件时记录 `WORKLINE_CODE_INVALID`，本次事件不登记为料盘业务事实。 |
 | 机内和正常出口 | 机内封闭且无人工介入位。正常出口为机械臂固定取盘源。机内保持及安全互锁由 ECS 负责，等待异常使用最小排料请求，正常出口实际可取使用 MATERIAL_ARRIVED。 |
-| 通箱中转架 | 工作线可用 `TRANSIT_BIN` 登记单层架工作位。四个位置 A/B/C/D，WES 创建取放意图时等概率随机选一位并持久保存。用 `XRAY_TRANSIT_TARGETS` 按 `workline_code → A/B/C/D → target` 配置 2.11.2 定义的五个目标字段。未配置时保留本盘选位及出口等待，ECS 负责实际可放性和安全互锁。 |
-| 五层退料架 | 工作线绑定 `RETURN_RACK`。用 `XRAY_RETURN_RACKS` 按 workline_code 配置 `location_code`（与绑定一致）、ECS `location_id`、`templates`（ENTER、ROTATE、DEPART）及 `slots`（A/B → slot_id → rack_layer、rack_column）。原搬运结果须实际报告匹配的架号、工作位和面向。 |
+| 通箱中转架 | 工作线用 `TRANSIT_BIN` 登记单层架工作位编码。通箱由人工拉到工作位，WES 不管理通箱库存或箱体。WES 创建取放意图时在 A/B/C/D 中随机选一位并持久保存，使用该工作位编码作为 ECS `location_id`，并发送固定的 `ONE_LAYER_RACK`、`bin_type=1`、`bin_cell_location=8`。ECS 负责实际可放性和安全互锁。 |
+| 五层退料架 | 工作线绑定 `RETURN_RACK`。WMS 的有效 `target_locator` 直接提供货架、原始货架面和储位坐标。ECS `location_id` 使用该定位的 `location_code`，搬运使用 X-Ray 公共模板 `F01 / CK04 / F01`。原搬运结果须实际报告匹配的架号、工作位和面向。 |
 | 模板 | 使用 ECS／X-Ray 本地模板和 WMS 原十变量。模板实物、标识及变量长度属于设备配置。 |
 | 诊断 | Status 供观察设备状态。逐盘推进依赖已关联的原 Event、Result 和业务决定。 |
 | 保留 | 持有料盘、物理结果未知、未收妥报告和其他未结义务不自动过期。ECS 的已闭环命令、事件、Result 及去重关联至少在线保留 90 天，自最后闭环和回调获 ACK 的较晚时刻计算；未结依赖不因到期清理。WES 复用公共保留机制，清理不得破坏原命令恢复及去重证据。 |
@@ -1695,94 +1695,14 @@ ECS 对已接纳命令提供跨重启的接纳及结果恢复保证。同号同�
 | 公共货架调度 | 通过 RackDispatch／Transport 接入 X-Ray 作业来源、动作映射和数据库约束；业务接入见 [2.10](#xray-rack)，组件见 [调度服务](../../app/businesses/_components/rack_dispatch/service.py)。 |
 | 公共 ECS 投递 | 由公共 Sender 按 [3.3](#xray-recovery) 对 X-Ray 的原 ACK 读取超时执行同号重发，并通过公开读口提供原尝试结论和 Result。 |
 
-等待和结果消费可参考 [SMT 手工](../../app/businesses/smt_manual/manual_bin_flow.py)、[SMT 自动](../../app/businesses/smt_auto/inbound.py)。事务与唤醒沿 [业务包规范](business-packages.md)、[事务配方](business-transaction-recipes.md)。公共唤醒与 Beat 调用同一待办入口，按当前阶段的最早检查时间和稳定 ID 分页。未到期的有效 WAIT 暂缓续问。无原命令或报告待恢复的待核对盘退出常规扫描，收到本盘新 Event 后重新检查原证据。原命令或报告未结时继续恢复原身份。退料架准备按原作业推进，离场决定返回 WAIT 时沿原到期点续问。本地验证使用 [设备 MOCK 验收路径](business-development-single-api-acceptance.md)。本次报文调整需同步更新 WES 请求 DTO、请求组装、正式 WMS 合同及本地 Mock。切换前先收口旧合同的未结请求和报告；已冻结的原请求按登记时的合同、身份和正文恢复。启用专用 Mock 的工作线还需收口旧版已发标、尚未复核或放料的料盘。固定模式的 Mock 发标和架位占用记录保存在进程内。实现及验收结果独立记录。
+等待和结果消费可参考 [SMT 手工](../../app/businesses/smt_manual/manual_bin_flow.py)、[SMT 自动](../../app/businesses/smt_auto/inbound.py)。事务与唤醒沿 [业务包规范](business-packages.md)、[事务配方](business-transaction-recipes.md)。公共唤醒与 Beat 调用同一待办入口，按当前阶段的最早检查时间和稳定 ID 分页。未到期的有效 WAIT 暂缓续问。无原命令或报告待恢复的待核对盘退出常规扫描，收到本盘新 Event 后重新检查原证据。原命令或报告未结时继续恢复原身份。退料架准备按原作业推进，离场决定返回 WAIT 时沿原到期点续问。本次报文调整需同步更新 WES 请求 DTO、请求组装和正式 WMS 合同。切换前先收口旧合同的未结请求和报告；已冻结的原请求按登记时的合同、身份和正文恢复。实现及验收结果独立记录。
 
 <a id="xray-acceptance"></a>
 ## 5. 本地开发验收
 
-使用隔离配置及模拟对端，通过公共入口验证以下场景。验收结果另行记录。
+使用隔离配置及受控测试对端，通过公共入口验证以下场景。验收结果另行记录。
 
-### 5.1 X-Ray 专用 Mock WMS
-
-仅在 `ENVIRONMENT=local` 启用。复用 `POST /api/v1/wes/decisions`，在 Mock WMS 模式为 `accept` 时按工作线配置返回决定。`XRAY_WMS_MOCK_TARGETS` 默认是空 JSON 对象，每条线可配置固定或随机模式。
-
-#### 固定模式
-
-固定模式按扫描到的完整原码匹配，保留原始大小写和内容。
-
-| 入料 | 清点与贴标 | 正常出口 |
-| --- | --- | --- |
-| `PTEST-PART-01,Q3000,MTEST-MPN-01,D260101,LTEST-LOT-01,STEST-SERIAL-01` | 清点，标签 `QQTYPC` 取 ECS 上报的 `actual_qty`，CCD 核对本盘测试 `SPKG`。 | 五层退料架，使用第一盘配置的架位。 |
-| `PTEST-PART-02,Q50000,MTEST-MPN-02,D260102,LTEST-LOT-02,STEST-SERIAL-02` | 清点，标签数量同样使用 ECS 实测值。CCD 读错盘码或未读出时返回 `NG`。 | 同架同面，使用第二盘配置的架位。 |
-| 其他有效原码 | 免清点。 | 通箱，WES 按 `XRAY_TRANSIT_TARGETS` 选位。 |
-
-固定模式的配置结构为 `workline_code → 完整原码 → RackAccept`，每个 `RackAccept` 使用 [2.9](#xray-target) 的 `ACCEPT / RACK_SLOT` 报文 `data`。两盘使用同架同面的两个不同空位，工作位和坐标须与 `XRAY_RETURN_RACKS` 一致，盘径和厚度按实物填写。使用搬运架且点位可提交准备时，同一次 `ACCEPT` 即返回精确格位及 `target_preparation=REPLACE`。有在途准备且尚未授权本盘时可返回 `WAIT`。已授权的本盘等 RackDispatch 确认原搬运任务完成后，沿用原授权放料。
-
-现场已摆放测试架时，在该联调工作线的 `XRAY_RETURN_RACKS` 配置中填写 `fixed_test_rack` 为实物架号，仅配置当前可用的一面及格位，省略搬运模板。WES 核对指定架号、工作位、面向、格位及公共搬运责任后直接向 ECS 下发 `PUT_TO_RACK`。ECS 核验实际可放性并回传原放盘结果。固定架仅适用于启用本地 X-Ray Mock 的工作线。
-
-#### XRAY-DEMO 固定测试数据
-
-合成固定值收录于 [专用 MOCK 配置](../../deploy/xray-wms-mock.example.env)，仅用于 `XRAY-DEMO` 接口联调。五层固定架为 `610027`，配置 A 面（90°）第 1 行第 1 至 10 列，WES 工作位和 MOCK 的 `PUT_TO_RACK.target.location_id` 均为 `DEMO-RACK-POINT`。厚度和格位坐标为测试输入。
-
-| 完整原码 | `reel_diameter` | `reel_thickness` | `rack_face` | `slot_id` | `rack_layer` | `rack_column` |
-| --- | --- | --- | --- | --- | --- | --- |
-| `PTEST-PART-01,Q3000,MTEST-MPN-01,D260101,LTEST-LOT-01,STEST-SERIAL-01` | 7 | 8.1 mm | A | A-09 | 1 | 9 |
-| `PTEST-PART-02,Q50000,MTEST-MPN-02,D260102,LTEST-LOT-02,STEST-SERIAL-02` | 7 | 9.2 mm | A | A-10 | 1 | 10 |
-
-| 接口 | 联调值 |
-| --- | --- |
-| 出口臂 | `DEMO-OUTPUT-ARM`。使用现场 ECS 时，以设备 Status 登记该编码，命令与 Result 沿用同一编码。 |
-| 通箱 `PUT_TO_BIN` | 固定 `location_id=DEMO-BIN-POINT`，按 A/B/C/D 区分四个箱位。通箱实物及换箱由人工管理。 |
-| 通箱固定字段 | `location_type=ONE_LAYER_RACK`、`bin_type="1"`、`bin_cell_location=8`，`bin_location` 为 WES 选定的 A/B/C/D。ECS 的成功 Result 按原目标回报 `actual_target`。 |
-| ECS 回调 | WES 联调地址为 `http://wes.example.test`，Event 发送到 `/api/v1/callback/event`，Result 发送到 `/api/v1/callback/result`。 |
-
-该配置只在 `XRAY_WMS_MOCK_TARGETS` 登记 `XRAY-DEMO`。现场配置独立维护，实际搬运沿用原 WMS。
-
-#### 随机模式
-
-随机模式接受符合合同的任意原码。每次新进料独立抽取，5% 免清点、95% 清点。同一条码再次进料时按新请求抽取，重发则沿用首次决定。两条路径均返回 `TRANSIT_BIN`，WES 沿用 `XRAY_TRANSIT_TARGETS` 在 A/B/C/D 四个通箱位中选位。
-
-以 `XRAY-DEMO` 为例，将该线在 `XRAY_WMS_MOCK_TARGETS` 中的固定样例映射替换为以下配置，并为该线配置完整的四个通箱位。`8.1` mm 仅为示例，`reel_thickness` 须填写实测的正数厚度。
-
-```json
-{
-  "XRAY-DEMO": {
-    "random": {"reel_thickness": 8.1}
-  }
-}
-```
-
-清点标签的 `QQTYPC` 使用 WES 转发的设备实测 `actual_qty`，包括 0。完整条码可提供料号、厂家料号、日期和批次。短码等其他格式的原码使用测试占位值 `TEST-PART`、`TEST-MPN`、`260101`、`TEST-LOT`，原码和生成的 `SPKG` 仍关联到同一工作线。
-
-启用前，使用已启用该随机配置的本地联调环境，确认 `DATABASE_URL` 指向已完成应用迁移的目标数据库，再运行一次 `uv run python -m app.xray_mock.mock_storage`。在已配置的容器或 Python 运行环境中，可直接运行 `python -m app.xray_mock.mock_storage`。该命令创建随机模式保存原决定和发标记录的专用表，表由联调环境独立初始化，无需新增 Alembic 版本。
-
-#### 共用路由与重发
-
-共享联调环境在 `RELIABLE_TARGETS.targets` 追加以下两个专用目标，`base_url` 使用 WES API 的内网地址。只有 `XRAY_WMS_MOCK_TARGETS` 中登记的工作线会把四个 X-Ray 决策和 `put_report`、`ng_report` 发往 Mock。其他工作线、业务及 Transport 继续使用原目标。已登记的请求按原目标完成恢复。
-
-```json
-{
-  "xray-mock-wms-decisions": {
-    "protocol": "wms-decisions",
-    "base_url": "http://api:8000",
-    "explicit_only": true
-  },
-  "xray-mock-wms-facts": {
-    "protocol": "wms-facts",
-    "base_url": "http://api:8000",
-    "explicit_only": true
-  }
-}
-```
-
-专用决策端校验 WES 对原请求正文的签名，联调环境使用至少 32 字符的随机 `JWT_SECRET_KEY`。Mock 清点按 `operation_id` 生成测试 `SPKG`，并保存其与工作线、进料原码及清点数量的关联。CCD 复核使用 `barcode`、`new_barcode` 和 `actual_qty` 核对原发标记录。清点盘出口按实读新码查找原发标记录。
-
-- 固定模式的原决定、发标和测试架位占用保存在进程内，联调 API 使用单 worker。清点出料会标记已授权的测试架位。重复上料前先清空并核对两个架位，再重启 Mock 进程开启下一轮。
-- 随机模式保存首次决定、签名请求原正文的摘要和发标记录。相同 `operation_id`、相同原正文字节的已签名请求跨进程或重启后返回首次响应。同号改正文返回 `409 CONFLICT`。重启后以原发标记录继续核对 CCD 和出料。
-
-固定和随机模式分别保存决定与发标记录。启停 Mock、切换该线模式或改动固定架位参数前，先收口该线的在途料盘、请求和报告。
-
-### 5.2 回归场景
+### 5.1 回归场景
 
 | 场景 | 核对重点 |
 | --- | --- |
@@ -1792,7 +1712,6 @@ ECS 对已接纳命令提供跨重启的接纳及结果恢复保证。同号同�
 | Result／Event 乱序和冲突 | 清点双回调使用同一实测值，覆盖两种顺序及重复。按 2.3.3、2.6.1、2.8.3、2.14.3 关联成功／失败、数量、模式和实际去向事实。各自证据保留原身份。 |
 | 退料架工作位 | 覆盖补架、换面、换架、仅退架及回库。首盘显式准备或确认空位后只登记一次进场。已知占位、错工作位、配置变化或冲突责任时留证。原架、工作位和面一致后沿原选位授权取放。 |
 | 同点并发 | 多盘共享一次架准备。用隔离 PostgreSQL 验证取放与换面、离场互斥，回滚和 40001 后只登记一次原意图。 |
-| 随机 Mock | 同码独立进料分别抽取，同号重发和进程重启沿用原决定。清点使用实测数量，短码可发标，重启后可继续核对 CCD。两条路径均进入通箱。 |
 | 通箱 | 随机一次并冻结完整目标，重启沿用原箱位。覆盖接纳后满箱跨过 300 秒、人工处理、ECS 自动续作及原 Result 补报，实际目标一致才报告。 |
 | 技术异常与实际排出 | 技术失败不由 WES 另发 NG；排出事实按本次进机报告，命令按各自 Result 结算。覆盖 NG Event 与 FAILED／未知命令并存、Event 先到、Result 先到及重复，只形成一个冻结报告。 |
 | WMS 等待与恢复 | 未知响应恢复原请求；有效 WAIT 到最早续问点才新求值。多次不可用、重启或 STALLED 不换身份、不转业务 NG。 |

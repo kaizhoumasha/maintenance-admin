@@ -50,6 +50,17 @@ async def test_the_entry_requires_login(client):
     assert r.status_code == 401
 
 
+def test_local_opening_machine_mock_keeps_its_default_binding(monkeypatch):
+    from app.core import get_settings
+
+    app = FastAPI()
+    monkeypatch.setattr(get_settings(), "RELIABLE_TARGETS", {})
+    include_dev_routers(app, environment="local", command_bindings=())
+
+    mock = app.state.opening_machine_wms_mock
+    assert (mock.workline_code, mock.product_code) == ("OPEN-MOCK-01", "548")
+
+
 @pytest.mark.parametrize("scenario", scenarios(), ids=lambda s: s.name)
 async def test_every_scenario_example_registers_a_visible_pending_obligation(
     client, admin, wms, scenario

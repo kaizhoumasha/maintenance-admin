@@ -1,5 +1,5 @@
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 
 from pydantic import BaseModel
@@ -37,9 +37,11 @@ class WmsRequests:
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         owner_domain: str | None = None,
         contract_consumers: Callable[[tuple[str, str, str | None]], frozenset[str]] | None = None,
+        target_overrides: Mapping[str, str] | None = None,
     ):
         self._outbox, self.clock = outbox, clock
         self.owner_domain, self.contract_consumers = owner_domain, contract_consumers
+        self.target_overrides = dict(target_overrides or {})
 
     @property
     def outbox(self) -> Outbox:
@@ -63,6 +65,14 @@ class WmsRequests:
                     f"Expected explicit-only static target {explicit!r} for {protocol}"
                 )
             return explicit
+        override = self.target_overrides.get(protocol)
+        if override is not None:
+            config = self.outbox.targets.get(override)
+            if config is None or config.protocol != protocol or config.address_mode != "STATIC":
+                raise ValueError(
+                    f"Expected non-explicit target {override!r} for protocol {protocol!r}"
+                )
+            return override
         names = targets_for_protocol(self.outbox.targets, protocol)
         if len(names) != 1:
             raise RuntimeError(

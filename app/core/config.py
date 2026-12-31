@@ -1,14 +1,8 @@
 from functools import lru_cache
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
-
-
-class CallbackSigner(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-    app_id: str = Field(pattern=r"^[a-zA-Z0-9._-]+$")
-    app_secret: SecretStr = Field(min_length=32)
 
 
 class Settings(BaseSettings):
@@ -33,12 +27,9 @@ class Settings(BaseSettings):
     # Transport 任务创建后超过该时长仍无确定终态就输出卡住告警(暂定 2 小时,按现场 SOP 调整)
     TRANSPORT_STUCK_ALERT_MINUTES: int = Field(default=120, gt=0)
 
-    ECS_CALLBACK_SIGNERS: dict[str, CallbackSigner] = Field(default_factory=dict, repr=False)
     OPENING_ECS_LINES: dict[str, dict] = Field(default_factory=dict)
-    XRAY_TRANSIT_TARGETS: dict[str, dict[str, dict]] = Field(default_factory=dict)
-    XRAY_RETURN_RACKS: dict[str, dict] = Field(default_factory=dict)
+    OPENING_WMS_TARGETS: dict[str, str] = Field(default_factory=dict)
     XRAY_OUTLET_NG_LOCATIONS: dict[str, str] = Field(default_factory=dict)
-    XRAY_WMS_MOCK_TARGETS: dict[str, dict[str, dict]] = Field(default_factory=dict)
 
     RELIABLE_TARGETS: dict = {}
     RELIABLE_MAX_BODY_BYTES: int = 262144
@@ -73,10 +64,6 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _check_jwt_secret(self) -> "Settings":
-        if self.XRAY_WMS_MOCK_TARGETS and self.ENVIRONMENT != "local":
-            raise ValueError("X-Ray WMS mock is available only in the local integration mode")
-        if self.XRAY_WMS_MOCK_TARGETS and len(self.JWT_SECRET_KEY) < 32:
-            raise ValueError("X-Ray WMS mock requires JWT_SECRET_KEY with at least 32 characters")
         if self.ENVIRONMENT != "local" and len(self.JWT_SECRET_KEY) < 32:
             raise ValueError("JWT_SECRET_KEY 在非 local 环境至少 32 个字符(openssl rand -hex 32)")
         return self

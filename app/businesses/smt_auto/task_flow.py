@@ -205,6 +205,21 @@ class TaskFlow:
             and (work.terminal_basis or {}).get("kind") == "TASK_CANCELLED"
         ):
             return True
+        terminal = work.terminal_basis or {}
+        if terminal.get("kind") == "PICK_EMPTY_NG":
+            if terminal.get("bin_route") != "NG" or self.outbound is None:
+                return False
+            plates = list(
+                await session.scalars(
+                    select(AutoOutboundPlate).where(AutoOutboundPlate.bin_work_id == work.id)
+                )
+            )
+            if not plates:
+                return False
+            for plate in plates:
+                if plate.task_id != work.task_id or not await self.outbound.closed(session, plate):
+                    return False
+            return True
         has_plates = False
         for model, direction, reader in (
             (AutoInboundPlate, "inbound", self.inbound),

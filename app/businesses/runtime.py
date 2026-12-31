@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.businesses import catalog
 from app.businesses.definitions import BusinessDefinition
+from app.core import get_settings
 from app.integrations.ecs_command import EcsCommands
 from app.integrations.wms_request import WmsRequests
 from app.integrations.wms_transport import TransportService
@@ -64,22 +65,16 @@ def build_runtime(
                 outbox,
                 owner_domain=entry.DEFINITION.code,
                 contract_consumers=catalog.contract_consumers,
+                target_overrides=(
+                    get_settings().OPENING_WMS_TARGETS
+                    if entry.DEFINITION.code == "opening_machine"
+                    else None
+                ),
             ),
             TransportService(outbox, owner_domain=entry.DEFINITION.code),
             session_factory,
         )
-        build_service = entry.build_service
-        if entry.DEFINITION.code == "xray":
-            from app.core import get_settings
-
-            settings = get_settings()
-            if settings.ENVIRONMENT == "local" and settings.XRAY_WMS_MOCK_TARGETS:
-                from functools import partial
-
-                from app.xray_mock.composition import configure
-
-                build_service = partial(build_service, configure_wms=configure)
-        service = build_service(capabilities)
+        service = entry.build_service(capabilities)
         if service is None:
             raise ValueError(f"{entry.DEFINITION.code}: business factory must return a service")
         declared_components = catalog.components(entry)
