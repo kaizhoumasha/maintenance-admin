@@ -2,6 +2,193 @@
 from tests.businesses.smt_auto._outbound_support import *  # noqa: F401,F403
 
 
+async def _start_outbound_bin(host):
+    async with host.factory.begin() as session:
+        work = await session.get(AutoBinWork, host.work_id)
+        await host.work_plans.start_bin(
+            session, work_line_id=1, arrival_id=work.arrival_id, now_ms=20
+        )
+    await host.settle(
+        "outbound.bin.work_plan@v1",
+        dict(
+            result="READY",
+            cell_id="C1",
+            cell_index=1,
+            bin_type=8,
+            reel_layer=2,
+            reel_thickness=15.3,
+            size_inch=7,
+            reel_diameter=179,
+        ),
+    )
+    async with host.factory.begin() as session:
+        work = await session.get(AutoBinWork, host.work_id)
+        await host.work_plans.consume_bin(
+            session, work_line_id=1, arrival_id=work.arrival_id, now_ms=30
+        )
+        plate = await session.scalar(select(AutoOutboundPlate))
+        await host.outbound.advance(session, work_line_id=1, plate_id=plate.id, now_ms=40)
+        return work.arrival_id, plate.id, plate.pick_command_code
+
+
+def _enable_exception_notify(host):
+    from app.businesses._shared.exception_notify import ExceptionNotify
+
+    _, annexes = compile_commands(ExceptionNotify)
+    host.ecs.annexes.update(annexes)
+
+
+async def test_bin_pick_empty_notifies_wms_releases_and_routes_scan3_ng(outbound_host):
+    host = outbound_host
+    _enable_exception_notify(host)
+    arrival_id, plate_id, pick_code = await _start_outbound_bin(host)
+
+    assert (await host.arm_result(pick_code, status="FAILED", empty=True)).status_code == 200
+    async with host.factory.begin() as session:
+        plate = await host.outbound.advance(session, work_line_id=1, plate_id=plate_id, now_ms=50)
+        work = await session.get(AutoBinWork, host.work_id)
+        round_ = await session.scalar(
+            select(AutoOutboundDecisionRound).where(
+                AutoOutboundDecisionRound.plate_id == plate_id,
+                AutoOutboundDecisionRound.purpose == "EMPTY_DECIDE",
+            )
+        )
+        assert round_ is not None
+        assert round_.operation == "outbound.source.empty_decide@v1"
+        assert round_.unresolved
+        assert plate.pending is False
+        assert plate.physical_closure_basis == {
+            "kind": "PICK_EMPTY_NG",
+            "command_code": pick_code,
+        }
+        assert not await session.scalar(
+            select(EcsCommand.command_code).where(
+                EcsCommand.task_type == "EXCEPTION_NOTIFY",
+                EcsCommand.call_key.like(f"%{pick_code}"),
+            )
+        )
+        assert work.terminal_basis == {
+            "kind": "PICK_EMPTY_NG",
+            "bin_route": "NG",
+            "plate_id": plate_id,
+            "round_id": round_.id,
+        }
+        from app.businesses.smt_auto.task_flow import TaskFlow
+
+        flow = TaskFlow(
+            host.requests,
+            roller=host.roller,
+            dispatch=host.dispatch,
+            outbound=host.outbound,
+        )
+        assert (
+            await flow.release_bin(session, work_line_id=1, arrival_id=arrival_id, now_ms=51)
+            == "WAITING"
+        )
+        assert (await session.get(AutoBinWork, host.work_id)).release_command_code is None
+
+    await host.settle("outbound.source.empty_decide@v1", {"result": "SOURCE_DONE"})
+    async with host.factory.begin() as session:
+        from app.businesses.smt_auto.service import SmtAutoService
+
+        service = object.__new__(SmtAutoService)
+        service.wms = host.requests
+        service.dispatch = host.dispatch
+        service.roller = host.roller
+        service.inbound = SimpleNamespace(settings={})
+        service.outbound = host.outbound
+        assert (
+            await service.advance_original(
+                session,
+                "OUTBOUND_DECISION",
+                round_.operation_id,
+                operation=round_.operation,
+                now_ms=55,
+            )
+            is not None
+        )
+        plate = await session.get(AutoOutboundPlate, plate_id)
+        round_ = await session.get(AutoOutboundDecisionRound, round_.id)
+        assert not round_.unresolved
+        assert round_.consumed_at_ms == 55
+        assert round_.response_snapshot["data"] == {"result": "SOURCE_DONE"}
+        assert plate.final_decision_round_id == round_.id
+
+        assert (
+            await flow.release_bin(session, work_line_id=1, arrival_id=arrival_id, now_ms=60)
+            == "RELEASING"
+        )
+        release_code = (await session.get(AutoBinWork, host.work_id)).release_command_code
+        assert release_code
+
+    await host.result(release_code)
+    async with host.factory.begin() as session:
+        assert (
+            await flow.release_bin(session, work_line_id=1, arrival_id=arrival_id, now_ms=70)
+            == "RELEASED"
+        )
+
+    await host.scan(point="SCAN3", timestamp=80, bin_code="A000000001-C")
+    async with host.factory.begin() as session:
+        table = host.roller.tables["bin_return"]
+        row = (
+            (
+                await session.execute(
+                    select(table).where(
+                        table.c.work_line_id == 1,
+                        table.c.bin_code == "A000000001",
+                    )
+                )
+            )
+            .mappings()
+            .one()
+        )
+        assert row["scan3_command_code"]
+        command = await session.scalar(
+            select(EcsCommand).where(EcsCommand.command_code == row["scan3_command_code"])
+        )
+        assert command.task_type == "MOVE_LEFT"
+        scan3_code = command.command_code
+
+    await host.result(scan3_code)
+    async with host.factory.begin() as session:
+        assert await flow.advance(session, task_id="t", now_ms=100) == "CONFIRMING"
+        completion = await session.scalar(
+            select(AutoTaskRequest).where(
+                AutoTaskRequest.task_id == "t",
+                AutoTaskRequest.purpose == "COMPLETION",
+            )
+        )
+        assert completion is not None
+        assert completion.operation == "sorting.task.completion_confirm@v1"
+
+
+async def test_bin_pick_failed_keeps_exception_recovery_path(outbound_host):
+    host = outbound_host
+    _enable_exception_notify(host)
+    _, plate_id, pick_code = await _start_outbound_bin(host)
+
+    assert (
+        await host.arm_result(pick_code, status="FAILED", empty="PICK_FAILED")
+    ).status_code == 200
+    async with host.factory.begin() as session:
+        plate = await host.outbound.advance(session, work_line_id=1, plate_id=plate_id, now_ms=50)
+        assert plate.pending
+        assert plate.physical_closure_basis is None
+        assert await session.scalar(
+            select(EcsCommand.command_code).where(
+                EcsCommand.task_type == "EXCEPTION_NOTIFY",
+                EcsCommand.call_key.like(f"%{pick_code}"),
+            )
+        )
+        assert not await session.scalar(
+            select(AutoOutboundDecisionRound.id).where(
+                AutoOutboundDecisionRound.plate_id == plate_id,
+                AutoOutboundDecisionRound.purpose == "EMPTY_DECIDE",
+            )
+        )
+
+
 async def test_bin_scan_correction_supersedes_consumed_wait(outbound_host):
     host = outbound_host
     async with host.factory.begin() as session:

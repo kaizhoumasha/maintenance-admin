@@ -30,7 +30,7 @@ NonnegativeInt = Annotated[int, Field(ge=0, le=2**63 - 1)]
 PositiveInt = Annotated[int, Field(gt=0, le=2**63 - 1)]
 PositiveNumber = Annotated[FiniteFloat, Field(gt=0)]
 Diameter = Annotated[int, Field(ge=7, le=15)]
-Face = Literal["A", "B"]
+RackFace = Annotated[str, Field(pattern=r"^[^\x00]+$")]
 BinSlot = Literal["A", "B", "C", "D"]
 Mode = Literal["COUNTED", "BYPASS"]
 NgStage = Literal["ENTRY", "COUNT", "LABEL", "VERIFY"]
@@ -73,7 +73,7 @@ class LabelVariables(OmitAbsent, Strict):
 
 class RackPosition(Strict):
     rack_id: Identifier
-    rack_face: Face
+    rack_face: RackFace
     slot_id: Identifier
     rack_layer: Annotated[int, Field(ge=1, le=5)]
     rack_column: PositiveInt
@@ -94,14 +94,8 @@ class RackActual(RackPosition):
 
 
 class RackTarget(RackActual):
-    reel_diameter: Diameter | FiniteFloat
-    reel_thickness: PositiveNumber
-
-    @model_validator(mode="after")
-    def check_diameter(self) -> Self:
-        if self.reel_diameter not in (7, 13, 15):
-            raise ValueError("reel_diameter must be 7, 13 or 15")
-        return self
+    reel_diameter: FiniteFloat
+    reel_thickness: FiniteFloat
 
 
 class BinActual(Strict):
@@ -158,15 +152,9 @@ class TransitAccept(Strict):
 class RackAccept(OmitAbsent, Incoming):
     result: Literal["ACCEPT"]
     target_locator: RackLocator
-    reel_diameter: Diameter
-    reel_thickness: PositiveNumber
+    reel_diameter: FiniteFloat
+    reel_thickness: FiniteFloat
     target_preparation: Literal["ROTATE", "REPLACE"] | None = None
-
-    @model_validator(mode="after")
-    def check_diameter(self) -> Self:
-        if self.reel_diameter not in (7, 13, 15):
-            raise ValueError("reel_diameter must be 7, 13 or 15")
-        return self
 
 
 class CurrentRack(Strict):
@@ -174,7 +162,7 @@ class CurrentRack(Strict):
 
 
 class IncomingRack(CurrentRack):
-    target_face: Face
+    target_face: RackFace
 
 
 class RackPreparation(Strict):
@@ -189,7 +177,7 @@ class Replenish(RackPreparation):
 class Rotate(RackPreparation):
     result: Literal["ROTATE_REQUIRED"]
     current_rack: CurrentRack
-    target_face: Face
+    target_face: RackFace
 
 
 class Replace(RackPreparation):

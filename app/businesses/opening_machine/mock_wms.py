@@ -59,8 +59,8 @@ class OpeningMachineWmsMock:
     The mock keeps state in memory and is intentionally outside the formal catalog.
     """
 
-    workline_code: str
-    product_code: str
+    workline_code: str | None = None
+    product_code: str | None = None
     _tasks: dict[str, _Task] = field(default_factory=dict)
     _replies: dict[str, tuple[str, tuple[int, str, dict[str, Any]]]] = field(default_factory=dict)
 
@@ -96,7 +96,17 @@ class OpeningMachineWmsMock:
         if action == "submit":
             if task is not None:
                 raise ValueError("task exists")
-            envelope = staged.submit_task(**common, **values)
+            workline_code = values.get("workline_code") or self.workline_code
+            product_code = values.get("product_code") or self.product_code
+            if not workline_code or not product_code:
+                raise ValueError("workline_code and product_code are required")
+            staged = OpeningMachineWmsMock(workline_code, product_code)
+            submit_values = {
+                key: value
+                for key, value in values.items()
+                if key not in {"workline_code", "product_code"}
+            }
+            envelope = staged.submit_task(**common, **submit_values)
         elif task is None:
             raise KeyError(task_id)
         elif action == "update":
@@ -141,6 +151,8 @@ class OpeningMachineWmsMock:
         requested_sets, upper_qty, lower_qty = self._normalize_quantities(
             requested_sets, upper_qty, lower_qty
         )
+        if not self.workline_code or not self.product_code:
+            raise ValueError("workline_code and product_code are required")
         self._tasks[task_id] = _Task(
             task_id,
             self.workline_code,
@@ -283,10 +295,37 @@ class OpeningMachineWmsMock:
         if operation == TASK_STARTED:
             task = self._tasks.get(data.get("task_id"))
             target = data.get("execution_target_sets")
+            if task is None:
+                workline_code = data.get("workline_code")
+                product_code = data.get("product_code")
+                task_version = data.get("task_version")
+                if (
+                    not isinstance(data.get("task_id"), str)
+                    or not isinstance(workline_code, str)
+                    or not workline_code
+                    or not isinstance(product_code, str)
+                    or not product_code
+                    or not isinstance(task_version, int)
+                    or isinstance(task_version, bool)
+                    or task_version <= 0
+                    or not isinstance(target, int)
+                    or isinstance(target, bool)
+                    or target <= 0
+                ):
+                    return 409, "CONFLICT", {"reason_code": "OPENING_BINDING_MISMATCH"}
+                task = _Task(
+                    task_id=data["task_id"],
+                    workline_code=workline_code,
+                    product_code=product_code,
+                    task_version=task_version,
+                    requested_sets=target,
+                    upper_qty=target,
+                    lower_qty=target,
+                )
+                self._tasks[task.task_id] = task
             if (
-                task is None
-                or data.get("workline_code") != self.workline_code
-                or data.get("product_code") != self.product_code
+                data.get("workline_code") != task.workline_code
+                or data.get("product_code") != task.product_code
             ):
                 return 409, "CONFLICT", {"reason_code": "OPENING_BINDING_MISMATCH"}
             if (
@@ -345,9 +384,9 @@ class OpeningMachineWmsMock:
                 {
                     "decision": "ALLOW",
                     "carton_id": data["carton_id"],
-                    "product_code": self.product_code,
+                    "product_code": task.product_code,
                     "cover_type": data["expected_cover_type"],
-                    "material_code": f"{data['expected_cover_type']}-{self.product_code}",
+                    "material_code": f"{data['expected_cover_type']}-{task.product_code}",
                     "available_pcs": available,
                 },
             )
@@ -363,7 +402,7 @@ class OpeningMachineWmsMock:
                 not task
                 or not task.started
                 or task.cancelled
-                or fact.product_code != self.product_code
+                or fact.product_code != task.product_code
                 or self._validated.get((fact.task_id, fact.carton_id))
                 != (fact.cover_type, fact.outbound_qty)
                 or any(fact.carton_id in other.outbound_cartons for other in self._tasks.values())
@@ -378,7 +417,7 @@ class OpeningMachineWmsMock:
             return 200, "DECIDED", {"decision": "WAIT", "retry_after_ms": 5000}
         if operation in {CARTON_SUPPLY_REPORT, SUPPLY_REPORT}:
             task = self._tasks.get(data.get("task_id"))
-            if task is None or data.get("product_code") != self.product_code:
+            if task is None or data.get("product_code") != task.product_code:
                 return 409, "CONFLICT", {"reason_code": "STATE_CONFLICT"}
             if (
                 operation == SUPPLY_REPORT

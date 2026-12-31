@@ -22,8 +22,8 @@ def _include_object(object_, name, type_, reflected, compare_to):
     # stores the explicit enterprise_backend schema. The baseline owns creation,
     # so these equivalent representations must not produce endless autogenerate diffs.
     if type_ == "table" and reflected and compare_to is None and name == "xray_mock_decisions":
-        # The random X-Ray mock owns this local-only table outside Alembic.
-        # It must not make the formal application migration drift on local databases.
+        # The removed local-only X-Ray mock may have left this table in a development database.
+        # Keep it outside formal application migrations so cleanup remains explicit.
         return False
     return type_ != "foreign_key_constraint"
 

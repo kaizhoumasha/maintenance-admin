@@ -49,7 +49,4 @@ def build_service(capabilities):
             key: LineContract.model_validate(data)
             for key, data in settings.OPENING_ECS_LINES.items()
         },
-        signed_devices=None
-        if settings.ENVIRONMENT == "local"
-        else frozenset(settings.ECS_CALLBACK_SIGNERS),
     )

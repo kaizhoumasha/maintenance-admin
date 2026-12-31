@@ -1,7 +1,7 @@
 """X-Ray point intent and handoff. RackDispatch owns every rack action."""
 
 from dataclasses import dataclass
-from typing import Annotated, Literal, Self
+from typing import Literal, Self
 
 from pydantic import Field, model_validator
 from sqlalchemy import select
@@ -20,7 +20,7 @@ from app.core.strict_json import canonical_digest
 from app.integrations.wms_transport import TransportCaller
 from app.models import WorkLinePosition
 
-from .contracts import Face, Identifier, PositiveInt, RackTarget, Strict
+from .contracts import Identifier, RackTarget, Strict
 from .definition import DEFINITION
 from .models import RackPreparation, Reel, ReelOperation
 
@@ -28,37 +28,16 @@ OWNER = DEFINITION.code
 PREPARATIONS = {"REPLENISH_REQUIRED", "ROTATE_REQUIRED", "REPLACE_REQUIRED", "DEPART_REQUIRED"}
 
 
-class Slot(Strict):
-    rack_layer: Annotated[int, Field(ge=1, le=5)]
-    rack_column: PositiveInt
-
-
 class RackPoint(Strict):
     location_code: Identifier
-    location_id: Identifier
     templates: dict[Literal["ENTER", "ROTATE", "DEPART"], Identifier] = Field(default_factory=dict)
-    slots: dict[Face, dict[Identifier, Slot]]
-    fixed_test_rack: Identifier | None = None
 
     @model_validator(mode="after")
     def complete_mapping(self) -> Self:
-        if self.fixed_test_rack:
-            if self.templates or len(self.slots) != 1:
-                raise ValueError(
-                    "Fixed X-Ray test rack requires one face and no transport templates"
-                )
-        else:
-            if set(self.templates) != {"ENTER", "ROTATE", "DEPART"} or set(self.slots) != {
-                "A",
-                "B",
-            }:
-                raise ValueError("X-Ray rack requires three templates and both faces")
-            if self.templates["DEPART"] not in {"F01", "CTU03"}:
-                raise ValueError("X-Ray departure needs a template with the shared acceptance rule")
-        for slots in self.slots.values():
-            positions = {(slot.rack_layer, slot.rack_column) for slot in slots.values()}
-            if not slots or len(positions) != len(slots):
-                raise ValueError("X-Ray rack slots must identify distinct positions on each face")
+        if set(self.templates) != {"ENTER", "ROTATE", "DEPART"}:
+            raise ValueError("X-Ray rack requires three templates")
+        if self.templates["DEPART"] not in {"F01", "CTU03"}:
+            raise ValueError("X-Ray departure needs a template with the shared acceptance rule")
         return self
 
 
@@ -78,24 +57,26 @@ class PointState:
 
 
 class XrayRacks:
+    DEFAULT_TEMPLATES = {"ENTER": "F01", "ROTATE": "CK04", "DEPART": "F01"}
+
     def __init__(
-        self, dispatch: RackDispatch, configs: dict[str, RackPoint], fixed_rack_authorizers=None
+        self,
+        dispatch: RackDispatch,
+        templates: dict[str, str] | None = None,
     ):
         self.dispatch = dispatch
-        self.configs = configs
-        self.fixed_rack_authorizers = fixed_rack_authorizers or {}
-        if any(
-            config.fixed_test_rack and line not in self.fixed_rack_authorizers
-            for line, config in configs.items()
-        ):
-            raise ValueError("Fixed X-Ray test racks require an authorization policy")
+        self.templates = dict(templates or self.DEFAULT_TEMPLATES)
 
     async def lock_point(self, session, line, arm):
         if not line or not line.is_enabled or line.business_code != OWNER:
             return None
-        config = self.configs.get(line.line_code)
-        if not config or config.location_code != line.position_bindings.get("RETURN_RACK"):
+        location_code = line.position_bindings.get("RETURN_RACK")
+        if not location_code:
             return None
+        config = RackPoint(
+            location_code=location_code,
+            templates=self.templates,
+        )
         point = await session.scalar(
             select(WorkLinePosition)
             .where(
@@ -205,17 +186,7 @@ class XrayRacks:
             return "RACK_REDECIDE", None
 
         code = point.config.location_code
-        fixed = point.config.fixed_test_rack
-        if fixed:
-            authorize = self.fixed_rack_authorizers[reel.workline_code]
-            if not authorize(barcode, plan, fixed):
-                return "FIXED_TEST_RACK_TARGET_MISMATCH", None
-            if await self.dispatch.has_conflicting_responsibility(
-                session, point=code, rack_id=fixed
-            ) or await self.dispatch.has_position_conflict(session, point=code):
-                return "RACK_POSITION_CONFLICT", None
-            job = None
-        elif plan["result"] == "ACCEPT":
+        if plan["result"] == "ACCEPT":
             return await self._authorized_target(session, reel, point, intent, now_ms)
         elif plan["result"] == "REPLENISH_REQUIRED":
             rack_id = plan["incoming_rack"]["rack_id"]
@@ -290,8 +261,6 @@ class XrayRacks:
                 or await self.dispatch.has_position_conflict(session, point=code)
             ):
                 return "RACK_POSITION_CONFLICT", None
-        if self._slot(point, location) is None:
-            return "RACK_SLOT_MISMATCH", None
         return await self._prepare_target(session, reel, point, intent, now_ms, job)
 
     @staticmethod
@@ -316,22 +285,10 @@ class XrayRacks:
         )
         return any((basis or {}).get("binding") == binding for basis in bases)
 
-    @staticmethod
-    def _slot(point, location):
-        slot = point.config.slots.get(location["rack_face"], {}).get(location["slot_id"])
-        if slot and (slot.rack_layer, slot.rack_column) == (
-            location["rack_layer"],
-            location["rack_column"],
-        ):
-            return slot
-        return None
-
     def _put_target(self, point, plan, job):
         location = plan["target_locator"]
-        if self._slot(point, location) is None:
-            return "RACK_SLOT_MISMATCH", None
         target = RackTarget(
-            location_id=point.config.location_id,
+            location_id=location["location_code"],
             location_type="RETURN_RACK",
             **{
                 key: value
@@ -486,7 +443,7 @@ class XrayRacks:
                         reel.workline_code,
                         prep.point,
                         face,
-                        TransportCaller(reel.workline_code, prep.point),
+                        TransportCaller(str(reel.work_line_id), prep.point),
                         str(uuid7()),
                         {
                             "positions": {"RETURN_RACK": prep.point},

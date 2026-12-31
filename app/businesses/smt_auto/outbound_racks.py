@@ -168,7 +168,7 @@ class OutboundRacks:
             (item for item in plan_inputs if item.effective_request.get("target_rack")),
             None,
         )
-        if target_input and target_input.target_job_id is None and not target_jobs:
+        if target_input and target_input.target_job_id is None:
             target = target_input.effective_request["target_rack"]
             if set(target) == {"rack_id", "rack_face"}:
                 target_registered = bool(

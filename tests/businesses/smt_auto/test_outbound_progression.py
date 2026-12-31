@@ -70,6 +70,65 @@ async def test_material_decide_supplies_target_when_plan_has_no_target(decided_o
 
 
 @pytest.mark.parametrize(
+    "outbound_host",
+    [("ARM02", "ARM01", "NO_TARGET", ("610029", "P", "90"))],
+    indirect=True,
+)
+async def test_previous_releasing_target_does_not_block_new_target_transport(outbound_host):
+    host = outbound_host
+    from app.businesses._components.rack_dispatch.models import RackJob
+    from app.businesses.smt_auto.outbound_racks import OutboundRacks
+    from app.models import ReliableMessage
+
+    async with host.factory.begin() as session:
+        plan = await session.scalar(select(AutoTaskInput).where(AutoTaskInput.task_id == "t"))
+        plan.effective_request = {
+            "task_id": "t",
+            "plan_revision": 1,
+            "target_rack": {"rack_id": "610029", "rack_face": "90"},
+        }
+        binding = await resolve_binding(session, "ARM02")
+        old_origin = replace(
+            origin("AUTO_OUTBOUND_TARGET"),
+            work_line_id=1,
+            task_id="old-task",
+            workline_code="LINE",
+            rack_id="610029",
+            point="P",
+            initial_face="90",
+            resources=asdict(binding),
+        )
+        old_job_id = await host.dispatch.register(session, old_origin)
+        old_job = await session.get(RackJob, old_job_id)
+        old_job.state = "RELEASING"
+        old_job.release_requested = True
+
+        await OutboundRacks(host.outbound).advance(session, task_id="t", now_ms=20)
+
+        current_job = await session.scalar(
+            select(RackJob).where(
+                RackJob.task_id == "t",
+                RackJob.source_kind == "AUTO_OUTBOUND_TARGET",
+                RackJob.rack_id == "610029",
+            )
+        )
+        assert current_job is not None
+        assert current_job.id != old_job_id
+        assert old_job.state == "RELEASING"
+        assert old_job.pending is True
+        action = await host.dispatch.progress(session, job_id=current_job.id)
+        assert action.actions[-1].kind == "ENTER"
+        assert action.actions[-1].transport_task_id is not None
+        submit = await session.scalar(
+            select(ReliableMessage).where(
+                ReliableMessage.operation == "transport.task.submit@v1",
+                ReliableMessage.business_key == action.actions[-1].transport_task_id,
+            )
+        )
+        assert submit is not None
+
+
+@pytest.mark.parametrize(
     "outbound_host", [("ARM02", "ARM01", "NO_TARGET", ("target", "NEW", "A"))], indirect=True
 )
 async def test_arm01_picks_before_material_decide_supplies_target(decided_outbound):

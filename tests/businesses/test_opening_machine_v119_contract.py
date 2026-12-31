@@ -144,6 +144,7 @@ def test_v119_seed_devices_routes_and_positions_match_confirmed_status_contract(
     )
     assert all(routes[code]["ecs_origin"] == "http://10.24.209.31:8080" for code in devices)
     assert line["position_bindings"]["CARTON_INLET"] == "STATION_INPUT01"
+    assert line["position_bindings"]["CARTON_SCAN"] == "OP-STATION_SCAN1"
     assert set(line["position_bindings"].values()) <= set(positions)
     assert {
         "STATION_A",
@@ -165,6 +166,24 @@ def test_line_contract_only_requires_completion_device_and_board_size():
     assert LineContract(
         completion_device="OP-BUFFER01", pcs_per_board=2, exception_notify=True
     ).exception_notify
+
+
+def test_opening_service_uses_workline_binding_without_signing_config(monkeypatch):
+    from types import SimpleNamespace
+
+    import app.core
+
+    monkeypatch.setattr(
+        app.core,
+        "get_settings",
+        lambda: SimpleNamespace(
+            OPENING_ECS_LINES={},
+        ),
+    )
+
+    service = composition.build_service(SimpleNamespace())
+
+    assert not hasattr(service, "signed_devices")
 
 
 @pytest.mark.parametrize("side", ["upper", "lower"])

@@ -89,12 +89,6 @@ def include_dev_routers(
     items = scenarios()
     if items:
         app.include_router(_submit_router(items), prefix=prefix)
-    if settings.XRAY_WMS_MOCK_TARGETS:
-        from app.xray_mock.mock_wms import XrayWmsMock
-
-        app.state.xray_wms_mock = XrayWmsMock(
-            settings.XRAY_WMS_MOCK_TARGETS, settings.XRAY_RETURN_RACKS
-        )
     from app.businesses.opening_machine.mock_wms import OpeningMachineWmsMock
     from app.services.opening_mock import LINE
 

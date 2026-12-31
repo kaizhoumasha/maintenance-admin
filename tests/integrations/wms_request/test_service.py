@@ -7,7 +7,13 @@ from pydantic import AliasPath, ConfigDict, Field, RootModel, field_serializer, 
 from sqlalchemy import select
 
 from app.core.identifiers import uuid7
-from app.integrations.wms_request import InvalidRequestPayload, UnknownOperation
+from app.integrations.wms_request import (
+    DECISIONS_PROTOCOL,
+    FACTS_PROTOCOL,
+    InvalidRequestPayload,
+    UnknownOperation,
+    WmsRequests,
+)
 from app.integrations.wms_request.operation import lookup
 from app.models import ReliableMessage
 from app.reliable import DuplicateMessage, MessageStatus
@@ -780,3 +786,33 @@ async def test_original_business_owner_is_recorded_when_request_is_registered(
         )
         message = await session.get(ReliableMessage, ref.message_id)
         assert message.business_key == "business:first"
+
+
+def test_business_target_override_selects_only_configured_protocol(wms):
+    from app.reliable.config import TargetConfig
+
+    wms.outbox.targets["opening-wms-facts"] = TargetConfig(
+        "opening-wms-facts", "http://opening-mock.test", FACTS_PROTOCOL
+    )
+    scoped = WmsRequests(
+        wms.outbox,
+        owner_domain="opening_machine",
+        target_overrides={FACTS_PROTOCOL: "opening-wms-facts"},
+    )
+    assert scoped.target(FACTS_PROTOCOL) == "opening-wms-facts"
+    assert scoped.target(DECISIONS_PROTOCOL) == "wms-decisions"
+
+
+def test_business_target_override_rejects_wrong_protocol(wms):
+    from app.reliable.config import TargetConfig
+
+    wms.outbox.targets["opening-wms-facts"] = TargetConfig(
+        "opening-wms-facts", "http://opening-mock.test", FACTS_PROTOCOL
+    )
+    scoped = WmsRequests(
+        wms.outbox,
+        owner_domain="opening_machine",
+        target_overrides={DECISIONS_PROTOCOL: "opening-wms-facts"},
+    )
+    with pytest.raises(ValueError, match="Expected non-explicit target"):
+        scoped.target(DECISIONS_PROTOCOL)

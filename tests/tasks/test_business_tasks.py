@@ -115,11 +115,10 @@ def test_celery_entry_uses_task_factory_and_fixed_schedule(monkeypatch):
     assert "app.tasks.business_tasks" in celery_app.conf.include
 
 
-async def test_invalid_xray_configuration_does_not_block_manual_pending(callback_db, monkeypatch):
+async def test_xray_pending_does_not_block_manual_pending(callback_db, monkeypatch):
     from app.tasks import business_tasks as tasks
 
     settings = tasks.get_settings()
-    monkeypatch.setattr(settings, "XRAY_TRANSIT_TARGETS", {"XRAY-01": {"A": {}}})
     monkeypatch.setattr(
         settings,
         "RELIABLE_TARGETS",
@@ -148,8 +147,7 @@ async def test_invalid_xray_configuration_does_not_block_manual_pending(callback
         )
 
     try:
-        with pytest.raises(ValueError, match="XRAY_TRANSIT_TARGETS"):
-            await tasks.advance_pending(callback_db, "xray")
+        await tasks.advance_pending(callback_db, "xray")
 
         await tasks.advance_pending(callback_db, "smt_manual")
         async with callback_db() as session:

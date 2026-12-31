@@ -81,6 +81,19 @@ class Outbound:
         if not code or not key or not device_code:
             return None
         view = await self.ecs.get_by_call(session, owner=OWNER, call_key=key)
+        result = data = None
+        if (
+            view is not None
+            and view.command_code == code
+            and view.device_code == device_code
+            and view.task_type == "PICK_AND_PUT"
+            and view.result is not None
+        ):
+            try:
+                result = ResultEnvelope.model_validate(view.result)
+                data = ArmResult.model_validate(result.data)
+            except (ValidationError, TypeError):
+                pass
         if (
             view is not None
             and view.command_code == code
@@ -89,16 +102,18 @@ class Outbound:
             and view.status == "FAILED"
             and view.result is not None
         ):
-            if plate is not None:
-                await ensure_exception_cleared(
-                    self.ecs,
-                    session,
-                    plate,
-                    owner=OWNER,
-                    command_code=code,
-                    device_code=device_code,
-                )
-            return None
+            if not empty:
+                if data is None or data.pick_and_put_result != "PICK_EMPTY":
+                    if plate is not None:
+                        await ensure_exception_cleared(
+                            self.ecs,
+                            session,
+                            plate,
+                            owner=OWNER,
+                            command_code=code,
+                            device_code=device_code,
+                        )
+                return None
         if (
             view is None
             or view.command_code != code
@@ -109,19 +124,16 @@ class Outbound:
             or view.result is None
         ):
             return None
-        try:
-            result = ResultEnvelope.model_validate(view.result)
-            data = ArmResult.model_validate(result.data)
-            if phase == "put" and data.model_fields_set != {"actual_qty", "pick_and_put_result"}:
-                return None
-        except (ValidationError, TypeError):
+        if result is None or data is None:
+            return None
+        if phase == "put" and data.model_fields_set != {"actual_qty", "pick_and_put_result"}:
             return None
         if (
             result.command_code != code
             or result.device_code != view.device_code
             or result.result != ("FAILED" if empty else "SUCCESS")
             or data.actual_qty != (0 if empty else 1)
-            or data.pick_and_put_result != ("PICK_FAILED" if empty else "PUT_FINISHED")
+            or data.pick_and_put_result != ("PICK_EMPTY" if empty else "PUT_FINISHED")
         ):
             return None
         return result
@@ -1139,7 +1151,14 @@ class Outbound:
             round_.unresolved
             or round_.consumed_at_ms is None
             or round_.id != plate.final_decision_round_id
-            or plate.physical_closure_basis != self._empty_basis(plate, round_)
+            or plate.physical_closure_basis
+            not in (
+                self._empty_basis(plate, round_),
+                {
+                    "kind": "PICK_EMPTY_NG",
+                    "command_code": plate.pick_command_code,
+                },
+            )
         ):
             return None
         response = await read_decision(self.requests, session, round_)
@@ -1171,6 +1190,71 @@ class Outbound:
         plate.empty_observation = context
         plate.pick_consumed_at_ms = plate.pick_consumed_at_ms or now_ms
         round_ = rounds[-1] if rounds else None
+        pick_empty_ng = (
+            plate.bin_work_id is not None and result.data.get("pick_and_put_result") == "PICK_EMPTY"
+        )
+        if pick_empty_ng and round_ is None:
+            operation_id = str(uuid7())
+            ref = await self.requests.send(
+                session, EmptyDecide.model_validate(context), operation_id=operation_id
+            )
+            round_ = AutoOutboundDecisionRound(
+                task_id=plate.task_id,
+                purpose="EMPTY_DECIDE",
+                plate_id=plate.id,
+                stage_key=f"plate:{plate.id}:empty",
+                round_no=1,
+                operation=EMPTY,
+                operation_id=operation_id,
+                message_id=ref.message_id,
+                request_data=context,
+                unresolved=True,
+            )
+            session.add(round_)
+            await session.flush()
+            plate.physical_closure_basis = {
+                "kind": "PICK_EMPTY_NG",
+                "command_code": plate.pick_command_code,
+            }
+            plate.pending = False
+            work = await session.get(AutoBinWork, plate.bin_work_id)
+            if work is not None:
+                work.terminal_basis = {
+                    "kind": "PICK_EMPTY_NG",
+                    "bin_route": "NG",
+                    "plate_id": plate.id,
+                    "round_id": round_.id,
+                }
+                work.terminal_at_ms = now_ms
+            await session.flush()
+            return
+        if pick_empty_ng and round_ is not None and round_.unresolved:
+            response = await read_decision(self.requests, session, round_)
+            if response is None:
+                return
+            data = response.response_data
+            try:
+                decision = EMPTY_DECISION.validate_python(data)
+            except (ValueError, TypeError):
+                return
+            round_.response_snapshot = dict(
+                http_status=200,
+                code="DECIDED",
+                timestamp=response.response_timestamp,
+                data=data,
+            )
+            round_.response_recorded_at_ms = round_.consumed_at_ms = now_ms
+            round_.unresolved = False
+            if decision.result == "WAIT":
+                round_.wait_recorded_at_ms = now_ms
+                round_.retry_after_ms = decision.retry_after_ms
+                round_.next_eligible_at_ms = now_ms + decision.retry_after_ms
+            else:
+                plate.final_decision_round_id = round_.id
+                if decision.result == "SOURCE_DONE":
+                    plate.source_closed_basis = {"kind": "SOURCE_DONE", "round_id": round_.id}
+            await session.flush()
+            return
         if round_ is not None:
             if not round_.unresolved:
                 if await self._empty_closed(session, plate) == "SOURCE_DONE":
@@ -1523,6 +1607,15 @@ class Outbound:
         if (plate.physical_closure_basis or {}).get("kind") == "MANUAL_NG_OVERRIDE":
             work = await session.get(AutoBinWork, plate.bin_work_id)
             return bool(work and self._manual_plate(work, plate))
+        if (plate.physical_closure_basis or {}).get("kind") == "PICK_EMPTY_NG":
+            return (
+                plate.bin_work_id is not None
+                and plate.empty_observation is not None
+                and plate.pick_consumed_at_ms is not None
+                and plate.put_command_code is None
+                and not plate.pending
+                and await self._empty_closed(session, plate) == "SOURCE_DONE"
+            )
         if (
             task is not None
             and task.status == "CANCELLED"

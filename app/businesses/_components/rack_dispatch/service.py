@@ -331,9 +331,10 @@ class RackDispatch:
                 self.owner_domain == "xray"
                 and origin.workline_code
                 and origin.point
-                and origin.caller == TransportCaller(origin.workline_code, origin.point)
+                and origin.caller == TransportCaller(str(origin.work_line_id), origin.point)
                 and origin.task_id is None
-                and origin.initial_face in ("A", "B")
+                and isinstance(origin.initial_face, str)
+                and origin.initial_face
                 and isinstance(resources, dict)
                 and resources.get("positions") == {"RETURN_RACK": origin.point}
                 and isinstance(resources.get("templates"), dict)
@@ -950,6 +951,11 @@ class RackDispatch:
                     RackJob.pending,
                     RackJob.position_action_id.is_not(None),
                     RackJob.actual_position["location_code"].as_string() == point,
+                    or_(
+                        ignore_task_id is None,
+                        RackJob.task_id.is_(None),
+                        RackJob.task_id == ignore_task_id,
+                    ),
                 )
             )
         ).all()
@@ -1227,8 +1233,6 @@ class RackDispatch:
         if not job or job.state == "CLOSED_BY_SCOPE":
             return None
         if kind not in _templates(job):
-            return None
-        if job.source_kind in XRAY_SOURCES and face not in ("A", "B"):
             return None
         if job.source_kind in STRICT_SOURCES and face is not None:
             try:
@@ -2252,7 +2256,11 @@ class RackDispatch:
             and demand.state in ("NONE", "CONTINUE")
             and (none or job.state == "RELEASING")
         ):
-            if await self.has_position_conflict(session, point=job.point):
+            if await self.has_position_conflict(
+                session,
+                point=job.point,
+                ignore_task_id=job.task_id,
+            ):
                 job.review_reason = "OTHER_POSITION_CONFLICT"
             else:
                 await self._departure(session, job, actions, demand, handoff, now_ms)

@@ -7,7 +7,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, Request
 from fastapi.responses import Response
 
 from app.core.database import session_factory
-from app.core.ecs_callback_auth import authenticated_callback, authorized_owner
+from app.core.ecs_callback_auth import authorized_owner
 from app.core.identifiers import uuid7
 from app.core.ratelimit import RateLimit
 from app.core.request_body import read_body_capped
@@ -82,8 +82,6 @@ async def receive_event_request(
         body_available = True
         if len(raw) > MAX_BODY_BYTES:
             result = EcsResponse(413, {"code": 413, "message": "PAYLOAD_TOO_LARGE"}, "too_large")
-        elif not authenticated_callback(request, raw):
-            result = EcsResponse(403, {"code": 403, "message": "FORBIDDEN_SOURCE"}, "forbidden")
         else:
             authorize = getattr(request.app.state, "ecs_event_authorizer", None)
             if authorize is not None:

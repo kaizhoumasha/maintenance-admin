@@ -32,9 +32,7 @@ POSITIONS = {
 
 async def task_wait_reason(session, task_id: str) -> str | None:
     return await session.scalar(
-        select(OpeningTask.wait_reason).where(
-            OpeningTask.workline_code == LINE, OpeningTask.task_id == task_id
-        )
+        select(OpeningTask.wait_reason).where(OpeningTask.task_id == task_id)
     )
 
 
