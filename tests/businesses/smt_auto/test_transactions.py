@@ -154,3 +154,124 @@ async def test_changed_rack_lock_set_restarts_fresh_whole_transaction(phase):
     entry = AutoS1Transactions(Capabilities(None, None, None, Session), task_flow=Host())
     assert await entry.advance("TASK", "t", now_ms=9) == "confirmed"
     assert len({id(s) for s in sessions}) == 3
+
+
+async def test_workline_busy_rolls_back_without_retrying():
+    from app.businesses.smt_auto.locking import WorkLineBusy
+    from app.businesses.smt_auto.transactions import AutoS1Transactions
+
+    events, sessions = [], []
+
+    class Session:
+        async def __aenter__(self):
+            sessions.append(self)
+            events.append("open")
+            return self
+
+        async def __aexit__(self, *args):
+            events.append("close")
+
+        def get_bind(self):
+            return SimpleNamespace(dialect=SimpleNamespace(name="postgresql"))
+
+        @asynccontextmanager
+        async def begin(self):
+            events.append("begin")
+            try:
+                yield
+            except BaseException:
+                events.append("rollback")
+                raise
+            else:
+                events.append("commit")
+
+        async def connection(self, *, execution_options):
+            assert execution_options == {"isolation_level": "SERIALIZABLE"}
+            events.append("isolation")
+
+    class Host:
+        async def prepare_next(self, session, **kwargs):
+            raise WorkLineBusy(7)
+
+    entry = AutoS1Transactions(Capabilities(None, None, None, Session))
+    entry.host = Host()
+    with pytest.raises(WorkLineBusy) as caught:
+        await entry.advance("PREPARE_NEXT", 7, now_ms=9)
+
+    assert caught.value.work_line_id == 7
+    assert len(sessions) == 1
+    assert events == ["open", "begin", "isolation", "rollback", "close"]
+
+
+async def test_service_progression_requests_workline_nowait():
+    from app.businesses.smt_auto.transactions import AutoS1Transactions
+
+    class Session:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        def get_bind(self):
+            return SimpleNamespace(dialect=SimpleNamespace(name="sqlite"))
+
+        @asynccontextmanager
+        async def begin(self):
+            yield
+
+    class Service:
+        async def advance_original(self, session, kind, record_id, **kwargs):
+            assert (kind, record_id) == ("TASK", "task-1")
+            assert kwargs == {"now_ms": 9, "nowait": True}
+            return "DONE"
+
+    entry = AutoS1Transactions(Capabilities(None, None, None, Session), service=Service())
+    assert await entry.advance("TASK", "task-1", now_ms=9) == "DONE"
+
+
+async def test_service_progression_workline_busy_rolls_back_without_retrying():
+    from app.businesses.smt_auto.locking import WorkLineBusy
+    from app.businesses.smt_auto.transactions import AutoS1Transactions
+
+    events, sessions = [], []
+
+    class Session:
+        async def __aenter__(self):
+            sessions.append(self)
+            events.append("open")
+            return self
+
+        async def __aexit__(self, *args):
+            events.append("close")
+
+        def get_bind(self):
+            return SimpleNamespace(dialect=SimpleNamespace(name="postgresql"))
+
+        @asynccontextmanager
+        async def begin(self):
+            events.append("begin")
+            try:
+                yield
+            except BaseException:
+                events.append("rollback")
+                raise
+            else:
+                events.append("commit")
+
+        async def connection(self, *, execution_options):
+            assert execution_options == {"isolation_level": "SERIALIZABLE"}
+            events.append("isolation")
+
+    class Service:
+        async def advance_original(self, session, kind, record_id, **kwargs):
+            assert kwargs == {"now_ms": 9, "nowait": True}
+            raise WorkLineBusy(7)
+
+    entry = AutoS1Transactions(Capabilities(None, None, None, Session), service=Service())
+    with pytest.raises(WorkLineBusy) as caught:
+        await entry.advance("TASK", "task-1", now_ms=9)
+
+    assert caught.value.work_line_id == 7
+    assert len(sessions) == 1
+    assert events == ["open", "begin", "isolation", "rollback", "close"]

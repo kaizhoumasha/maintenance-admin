@@ -1,8 +1,10 @@
 """The actual AUTO composition recovers durable work through Redis and a real worker."""
 
 import asyncio
+import base64
 import json
 import os
+import re
 import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -25,6 +27,7 @@ from app.models import CallbackReceipt, Device, DeviceRoute, EcsCommand, Reliabl
 from app.reliable.config import TargetConfig
 from app.reliable.store import AttemptOutcome, MessageStore
 from app.reliable.types import MessageStatus
+from app.tasks.periodic_wakeup import IMMEDIATE_TRIGGER_KIND, TRIGGER_KIND_HEADER
 
 
 async def test_committed_auto_receiver_wakes_worker_and_beat_recovers_original_prepare(
@@ -183,6 +186,50 @@ celery_app.conf.beat_schedule = {key: celery_app.conf.beat_schedule[key]}
                 path.read_text()
             )
 
+    async def wait_for_worker_success(worker, task_id):
+        child, path = worker
+        received = f"Task business.advance_pending[{task_id}] received"
+        succeeded = f"Task business.advance_pending[{task_id}] succeeded"
+        try:
+            async with asyncio.timeout(poll_timeout_s):
+                while True:
+                    assert child.returncode is None, path.read_text()
+                    log = path.read_text()
+                    if received in log and succeeded in log:
+                        return
+                    await asyncio.sleep(poll_interval_s)
+        except TimeoutError as error:
+            raise AssertionError(
+                "timed out waiting for SCAN_COMPLETED wakeup worker execution\n"
+                f"{path.read_text()}"
+            ) from error
+
+    async def wait_for_periodic_success(worker, beat, excluded_task_id):
+        worker_child, worker_path = worker
+        beat_child, beat_path = beat
+        received_pattern = re.compile(r"Task business\.advance_pending\[([^]]+)\] received")
+        try:
+            async with asyncio.timeout(poll_timeout_s):
+                while True:
+                    assert worker_child.returncode is None, worker_path.read_text()
+                    assert beat_child.returncode is None, beat_path.read_text()
+                    worker_log = worker_path.read_text()
+                    beat_log = beat_path.read_text()
+                    periodic_sent = "Sending due task advance-business-smt_auto" in beat_log
+                    received_ids = set(received_pattern.findall(worker_log))
+                    for task_id in received_ids - {excluded_task_id}:
+                        if (
+                            periodic_sent
+                            and f"Task business.advance_pending[{task_id}] succeeded" in worker_log
+                        ):
+                            return task_id
+                    await asyncio.sleep(poll_interval_s)
+        except TimeoutError as error:
+            raise AssertionError(
+                "timed out waiting for Beat-triggered AUTO progression\n"
+                f"worker={worker_path.read_text()}\nbeat={beat_path.read_text()}"
+            ) from error
+
     async def poll_record(model, condition, predicate, *processes):
         async with asyncio.timeout(poll_timeout_s):
             while True:
@@ -248,7 +295,7 @@ run_with_factory(os.environ["DATABASE_URL"], deliver)
         async with (
             process("worker-restarted", *worker_args) as worker,
             process(
-                "beat",
+                "beat-restarted",
                 "-m",
                 "celery",
                 "-A",
@@ -257,9 +304,9 @@ run_with_factory(os.environ["DATABASE_URL"], deliver)
                 "-l",
                 "INFO",
                 "--schedule",
-                str(tmp_path / "beat"),
+                str(tmp_path / "beat-restarted"),
                 "--pidfile",
-                str(tmp_path / "beat.pid"),
+                str(tmp_path / "beat-restarted.pid"),
             ) as beat,
         ):
             task, recovered = await read_until(
@@ -269,9 +316,9 @@ run_with_factory(os.environ["DATABASE_URL"], deliver)
                 worker,
                 beat,
             )
-            await driver(
-                "scan2",
-                """
+        await driver(
+            "scan2",
+            """
 import asyncio
 import json
 import os
@@ -281,9 +328,12 @@ from sqlalchemy import select
 
 from app.business_wakeups import notify_business_committed
 from app.businesses import catalog
-from app.businesses.smt_auto.models import AutoBinWork
+from app.businesses.smt_auto import service as smt_auto_service
+from app.businesses.smt_auto.locking import WorkLineBusy
+from app.businesses.smt_auto.models import AutoBinWork, AutoOutboundDecisionRound, AutoTask
 from app.integrations.ecs_callback.receiver import receive_ecs_event
 from app.services.device_bindings import resolve_binding
+from app.models import ReliableMessage
 from app.tasks._db import run_with_factory
 from app.tasks.business_tasks import _runtime
 
@@ -305,11 +355,102 @@ async def deliver(factory):
         )
         assert work_id is not None
     host = runtime.services["smt_auto"]
-    await asyncio.gather(host.advance("BIN", work_id), host.advance("BIN", work_id))
+    barrier = asyncio.Barrier(2)
+    original_lock_line = smt_auto_service.lock_line
+
+    async def synchronized_lock_line(session, dispatch, work_line_id, **kwargs):
+        await asyncio.wait_for(barrier.wait(), timeout=10)
+        return await original_lock_line(session, dispatch, work_line_id, **kwargs)
+
+    smt_auto_service.lock_line = synchronized_lock_line
+    try:
+        outcomes = await asyncio.gather(
+            host.advance("BIN", work_id), host.advance("BIN", work_id), return_exceptions=True
+        )
+    finally:
+        smt_auto_service.lock_line = original_lock_line
+
+    busy = [outcome for outcome in outcomes if isinstance(outcome, WorkLineBusy)]
+    assert len(busy) == 1
+    assert sum(not isinstance(outcome, BaseException) for outcome in outcomes) == 1
+    assert all(
+        not isinstance(outcome, BaseException) or isinstance(outcome, WorkLineBusy)
+        for outcome in outcomes
+    )
+    async with factory.begin() as verify:
+        work = await verify.get(AutoBinWork, work_id)
+        rounds = tuple(
+            await verify.scalars(
+                select(AutoOutboundDecisionRound).where(
+                    AutoOutboundDecisionRound.bin_work_id == work_id
+                )
+            )
+        )
+        assert work is not None and work.pending is True
+        task = await verify.get(AutoTask, work.task_id)
+        assert task is not None and task.status == "PREPARING" and task.plan_revision == 0
+        assert len(rounds) == 1
+        round_ = rounds[0]
+        assert (
+            round_.purpose,
+            round_.round_no,
+            round_.operation,
+            round_.bin_work_id,
+            round_.unresolved,
+        ) == ("WORK_PLAN", 1, "outbound.bin.work_plan@v1", work_id, True)
+        messages = tuple(
+            await verify.scalars(
+                select(ReliableMessage).where(
+                    ReliableMessage.operation == round_.operation,
+                    ReliableMessage.operation_id == round_.operation_id,
+                )
+            )
+        )
+        assert len(messages) == 1 and messages[0].id == round_.message_id
 
 run_with_factory(os.environ["DATABASE_URL"], deliver)
 """,
-            )
+        )
+        assert await real_redis.llen(queue) == 1
+        queued_wakeup = await real_redis.lindex(queue, 0)
+        assert queued_wakeup is not None
+        queued_message = json.loads(queued_wakeup)
+        assert queued_message["headers"]["task"] == "business.advance_pending"
+        assert queued_message["headers"][TRIGGER_KIND_HEADER] == IMMEDIATE_TRIGGER_KIND
+        queued_body = json.loads(base64.b64decode(queued_message["body"]))
+        assert queued_body[0] == ["smt_auto"] and queued_body[1] == {}
+        scan_wakeup_task_id = queued_message["headers"]["id"]
+        async with (
+            process("worker-after-scan2", *worker_args) as worker,
+            process(
+                "beat-after-scan2",
+                "-m",
+                "celery",
+                "-A",
+                "auto_celery:celery_app",
+                "beat",
+                "-l",
+                "INFO",
+                "--schedule",
+                str(tmp_path / "beat-after-scan2"),
+                "--pidfile",
+                str(tmp_path / "beat-after-scan2.pid"),
+            ) as beat,
+        ):
+            for _ in range(int(10 / poll_interval_s)):
+                if not await real_redis.llen(queue):
+                    break
+                await asyncio.sleep(poll_interval_s)
+            assert await real_redis.llen(queue) == 0
+            await wait_for_worker_success(worker, scan_wakeup_task_id)
+            worker_log = worker[1].read_text()
+            assert worker_log.count(
+                f"Task business.advance_pending[{scan_wakeup_task_id}] received"
+            ) == 1
+            assert worker_log.count(
+                f"Task business.advance_pending[{scan_wakeup_task_id}] succeeded"
+            ) == 1
+            await wait_for_periodic_success(worker, beat, scan_wakeup_task_id)
             decision = await poll_record(
                 AutoOutboundDecisionRound,
                 AutoOutboundDecisionRound.task_id == task_id,
@@ -317,6 +458,30 @@ run_with_factory(os.environ["DATABASE_URL"], deliver)
                 worker,
                 beat,
             )
+            async with pg_sessions() as verify:
+                persisted_rounds = tuple(
+                    await verify.scalars(
+                        select(AutoOutboundDecisionRound).where(
+                            AutoOutboundDecisionRound.task_id == task_id
+                        )
+                    )
+                )
+                persisted_work = await verify.scalar(
+                    select(AutoBinWork).where(AutoBinWork.task_id == task_id)
+                )
+                persisted_messages = tuple(
+                    await verify.scalars(
+                        select(ReliableMessage).where(
+                            ReliableMessage.operation == persisted_rounds[0].operation,
+                            ReliableMessage.operation_id == persisted_rounds[0].operation_id,
+                        )
+                    )
+                )
+            assert len(persisted_rounds) == 1
+            assert persisted_rounds[0].id == decision.id
+            assert persisted_work is not None and persisted_work.pending is True
+            assert len(persisted_messages) == 1
+            assert persisted_messages[0].id == persisted_rounds[0].message_id
             await settle(
                 decision.message_id, decision.operation_id, 200, "DECIDED", {"result": "NO_WORK"}
             )
