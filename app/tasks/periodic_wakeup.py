@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import copy
-import logging
 from threading import Event, Thread
 from time import monotonic
 
@@ -15,9 +14,6 @@ from redis.retry import Retry
 
 from app.core.config import get_settings
 from app.core.identifiers import uuid7
-from app.diagnostics import log_exception
-
-logger = logging.getLogger(__name__)
 
 PERIODIC_TRIGGER_KIND = "periodic"
 IMMEDIATE_TRIGGER_KIND = "immediate"
@@ -29,16 +25,21 @@ COMPLETED_KEY_PREFIX = "celery:periodic-wakeup-completed:"
 CLAIM_KEY_PREFIX = "celery:periodic-wakeup-claim:"
 STOPPED_KEY_PREFIX = "celery:periodic-wakeup-stopped:"
 FENCE_KEY_PREFIX = "celery:periodic-wakeup-fence:"
+RECHECK_TASK = "business.recheck_stopped"
 RECHECK_SECONDS = 60
 LEASE_SECONDS = 300
 MAX_HEARTBEAT_SECONDS = 900
 
 _ACQUIRE = """
-local stopped = redis.call('get', KEYS[2])
-if stopped and stopped ~= ARGV[3] then return 0 end
-if not redis.call('set', KEYS[1], ARGV[1], 'EX', ARGV[2], 'NX') then return 0 end
-if stopped then redis.call('del', KEYS[2]) end
-return 1
+if redis.call('exists', KEYS[2]) == 1 then return 0 end
+return redis.call('set', KEYS[1], ARGV[1], 'EX', ARGV[2], 'NX')
+"""
+
+_RESUME_IF_STOPPED = """
+if redis.call('get', KEYS[1]) == ARGV[1] then
+    return redis.call('del', KEYS[1])
+end
+return 0
 """
 
 # Replace the publication token with a unique execution token in one operation.
@@ -139,7 +140,10 @@ class PeriodicWakeupLease:
     def stopped_token(self, business: str) -> str | None:
         return self.redis.get(stopped_key(business))
 
-    def acquire(self, business: str, token: str, *, resume_token: str | None = None) -> bool:
+    def resume_if_stopped(self, business: str, stopped: str) -> bool:
+        return bool(self.redis.eval(_RESUME_IF_STOPPED, 1, stopped_key(business), stopped))
+
+    def acquire(self, business: str, token: str) -> bool:
         return bool(
             self.redis.eval(
                 _ACQUIRE,
@@ -148,7 +152,6 @@ class PeriodicWakeupLease:
                 stopped_key(business),
                 token,
                 self.ttl,
-                resume_token or "",
             )
         )
 
@@ -204,6 +207,8 @@ def get_periodic_wakeup_lease() -> PeriodicWakeupLease:
 
 
 def periodic_business(entry) -> str | None:
+    if entry.task == RECHECK_TASK:
+        return RECHECK_TASK
     if entry.task != "business.advance_pending" or len(entry.args) != 1:
         return None
     business = entry.args[0]
@@ -215,7 +220,6 @@ class PeriodicWakeupScheduler(PersistentScheduler):
 
     def __init__(self, *args, **kwargs):
         self.periodic_lease = PeriodicWakeupLease(get_settings().REDIS_URL)
-        self.next_check: dict[str, float] = {}
         super().__init__(*args, **kwargs)
 
     def apply_async(self, entry, producer=None, advance=True, **kwargs):
@@ -225,28 +229,7 @@ class PeriodicWakeupScheduler(PersistentScheduler):
 
         token = str(uuid7())
         try:
-            stopped = self.periodic_lease.stopped_token(business)
-            if stopped:
-                from app.tasks.business_tasks import has_pending_work
-
-                now = monotonic()
-                if now < self.next_check.get(business, 0):
-                    return None
-                self.next_check[business] = now + RECHECK_SECONDS
-                try:
-                    if not has_pending_work(business):
-                        return None
-                except Exception as error:
-                    log_exception(
-                        logger,
-                        "Periodic wakeup recheck failed",
-                        error,
-                        component="celery",
-                        phase="recheck",
-                        context={"task": entry.task, "target": business},
-                    )
-                    return None
-            acquired = self.periodic_lease.acquire(business, token, resume_token=stopped)
+            acquired = self.periodic_lease.acquire(business, token)
         except RedisError:
             return None
         if not acquired:

@@ -1,5 +1,6 @@
 """Assemble task resources and delegate to the catalog-owned business pending entry."""
 
+import logging
 from dataclasses import dataclass
 from functools import partial
 
@@ -8,6 +9,7 @@ from redis.exceptions import RedisError
 from app.businesses import catalog
 from app.businesses.runtime import build_runtime
 from app.core import get_settings
+from app.diagnostics import log_exception
 from app.integrations.ecs_command import EcsCommands
 from app.integrations.ecs_command.lifecycle import EcsLifecycle
 from app.integrations.ecs_command.protocol import PROTOCOL, EcsCommandAdapter
@@ -22,10 +24,13 @@ from app.tasks.periodic_wakeup import (
     BUSINESS_HEADER,
     LEASE_TOKEN_HEADER,
     PERIODIC_TRIGGER_KIND,
+    RECHECK_TASK,
     TRIGGER_KIND_HEADER,
     get_periodic_wakeup_lease,
 )
 from app.xray_dispatch_trace import DispatchTrace, track_worker
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -86,13 +91,47 @@ async def advance_pending(
 
 
 def has_pending_work(business: str) -> bool:
-    """Read durable work after a missed notification, without advancing it in Beat."""
+    """Read durable work after a missed notification, without advancing it."""
 
     async def check(factory):
         checker = _runtime(factory, business).periodic_terminals.get(business)
         return checker is None or not await checker()
 
-    return run_with_factory(get_settings().DATABASE_URL, check, timeout=2)
+    return run_with_factory(get_settings().DATABASE_URL, check, timeout=5)
+
+
+@celery_app.task(name=RECHECK_TASK, ignore_result=True, bind=True)
+def recheck_stopped(self) -> None:
+    """Restore the normal scan on missed notifications or inconclusive checks."""
+    headers = self.request.headers or {}
+    token = headers.get(LEASE_TOKEN_HEADER)
+    if headers.get(BUSINESS_HEADER) != RECHECK_TASK or not isinstance(token, str):
+        return
+    lease = get_periodic_wakeup_lease()
+    owner = lease.claim(RECHECK_TASK, token)
+    if not owner:
+        return
+    try:
+        for business in catalog.progressions():
+            stopped = lease.stopped_token(business)
+            if not stopped:
+                continue
+            try:
+                if not has_pending_work(business):
+                    continue
+            except Exception as error:
+                # A slow or failed read must not permanently suppress durable work.
+                log_exception(
+                    logger,
+                    "Periodic wakeup recheck failed",
+                    error,
+                    component="celery",
+                    phase="recheck",
+                    context={"task": RECHECK_TASK, "target": business},
+                )
+            lease.resume_if_stopped(business, stopped)
+    finally:
+        lease.release(RECHECK_TASK, owner)
 
 
 @celery_app.task(name="business.advance_pending", ignore_result=True, bind=True)

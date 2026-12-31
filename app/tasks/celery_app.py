@@ -6,7 +6,12 @@ from app.core import get_settings
 from app.integrations.discovery import load_runtime_contracts
 from app.tasks._db import check_worker_database
 from app.tasks.diagnostics import install_celery_diagnostics
-from app.tasks.periodic_wakeup import PeriodicWakeupScheduler
+from app.tasks.periodic_wakeup import (
+    LEASE_SECONDS,
+    RECHECK_SECONDS,
+    RECHECK_TASK,
+    PeriodicWakeupScheduler,
+)
 from app.xray_dispatch_trace import SOURCE
 
 install_celery_diagnostics()
@@ -56,6 +61,11 @@ celery_app.conf.update(
                 },
             }
             for business in catalog.progressions()
+        },
+        "recheck-stopped-businesses": {
+            "task": RECHECK_TASK,
+            "schedule": RECHECK_SECONDS,
+            "options": {"ignore_result": True, "expires": LEASE_SECONDS},
         },
         "cleanup-callback-snapshots": {
             "task": "callback.cleanup_snapshots",

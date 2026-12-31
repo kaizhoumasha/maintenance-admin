@@ -268,11 +268,26 @@ async def callback_store(callback_db, monkeypatch, redis):
     return callback_db
 
 
+@pytest.fixture(autouse=True)
+def isolate_periodic_wakeup(request, monkeypatch):
+    """Ordinary after-commit notifications must never modify a developer's Redis."""
+    from unittest.mock import Mock
+
+    from app import business_wakeups
+
+    if "real_redis" not in request.fixturenames:
+        lease = Mock(spec_set=["resume"])
+        monkeypatch.setattr(business_wakeups, "get_periodic_wakeup_lease", lambda: lease)
+
+
 @pytest.fixture
-async def real_redis():
+async def real_redis(monkeypatch):
+    from app.core import get_settings
+
     url = os.environ.get("TEST_REDIS_URL")
     if not url:
         pytest.skip("设置 TEST_REDIS_URL 指向独立测试实例后运行 Redis 测试")
+    monkeypatch.setattr(get_settings(), "REDIS_URL", url)
     async with Redis.from_url(url, decode_responses=True) as instance:
         await instance.ping()
         yield instance

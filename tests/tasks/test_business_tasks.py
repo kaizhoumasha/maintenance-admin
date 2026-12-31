@@ -19,7 +19,12 @@ from app.models import ReliableMessage, WorkLine
 @pytest.fixture
 def publisher_app(monkeypatch):
     from app.tasks import business_tasks as tasks
+    from app.tasks import periodic_wakeup
 
+    def forbidden(*args, **kwargs):
+        raise AssertionError("in-memory publisher must not open a Redis wakeup connection")
+
+    monkeypatch.setattr(periodic_wakeup.Redis, "from_url", forbidden)
     app = Celery(
         "wakeup-publication-test",
         broker="memory://",
