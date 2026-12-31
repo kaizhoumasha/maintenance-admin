@@ -13,7 +13,7 @@ from app.businesses._components.pending_snapshot import (
     capture_pages,
     capture_query,
 )
-from app.businesses._components.rack_dispatch.service import RackDispatch
+from app.businesses._components.rack_dispatch.service import RackDispatch, expired_inbound_departure
 from app.businesses._components.sorting_task.service import SortingTask
 from app.core.clock import unix_ms
 from app.diagnostics import log_exception
@@ -238,6 +238,7 @@ class SmtAutoService(AutoTaskService):
                 AutoTask.status.in_(("COMPLETED", "CANCELLED")),
                 ~AutoTask.details_cleaned,
                 AutoTask.closed_at_ms <= now_ms - RETENTION_MS,
+                ~expired_inbound_departure(AutoTask.work_line_id, AutoTask.task_id),
             ),
         }
 

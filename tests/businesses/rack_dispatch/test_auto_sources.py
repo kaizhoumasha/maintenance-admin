@@ -351,7 +351,7 @@ async def test_auto_preparation_requires_exact_arrival_face(auto_rack, source, k
 
 
 @pytest.fixture
-async def auto_departure(callback_db):
+async def auto_departure(callback_db, request):
     service = _runtime(callback_db, "smt_auto").services["smt_auto"]
     dispatch = service.dispatch
     dispatch.task_admission = TaskGrant()
@@ -367,7 +367,9 @@ async def auto_departure(callback_db):
         )
         await db.flush()
         db.add(WorkLinePosition(work_line_id=12, position_code="P", capacity=None))
-        job, ready, depart = await register_departure(db, dispatch, SOURCES[2])
+        job, ready, depart = await register_departure(
+            db, dispatch, getattr(request, "param", SOURCES[2])
+        )
         message = await db.get(ReliableMessage, depart.submit_message_id)
         message.status = "EXPIRED"
         message.delivery_uncertain = True
@@ -654,3 +656,54 @@ async def test_saved_late_ack_resumes_auto_without_changing_expired_delivery(
         view = await service.dispatch.progress(db, job_id=job)
         assert view.closure_reason == "DEPARTURE_ACK"
         assert view.actions[-1].acceptance_basis["response_code"] == "DUPLICATE"
+
+
+@pytest.mark.parametrize("auto_departure", [SOURCES[0]], indirect=True)
+async def test_due_inbound_archive_waits_for_its_own_expired_departure(
+    callback_db, auto_departure, monkeypatch
+):
+    from app.businesses.smt_auto.models import AutoTask
+
+    service, job, _, depart = auto_departure
+    await service.advance("RACK", job)
+    assert await service.periodic_terminal()
+
+    async def closed_task(task_id):
+        async with callback_db.begin() as db:
+            db.add(
+                AutoTask(
+                    task_id=task_id,
+                    business_type="inbound",
+                    work_line_id=12,
+                    workline_code="LINE",
+                    issued_operation_id=str(uuid7()),
+                    issued_timestamp=1,
+                    issued_data={},
+                    dispatch_sequence=1,
+                    status="COMPLETED",
+                    pending=False,
+                    closed_at_ms=1,
+                    direct_obligations_closed_at_ms=1,
+                )
+            )
+
+    await closed_task("task")
+    assert await service.periodic_terminal()
+    assert await service.scan_pending() == 0
+    await closed_task("another-task")
+    assert not await service.periodic_terminal()
+    seen = []
+
+    async def record_archive(db, *, task_id, now_ms):
+        seen.append(task_id)
+        return False
+
+    monkeypatch.setattr(service.archive, "clean", record_archive)
+    await service.scan_pending()
+    assert seen == ["another-task"]
+    async with callback_db.begin() as db:
+        await accept_departure(db, depart)
+    assert (await service.advance("RACK", job)).closure_reason == "DEPARTURE_ACK"
+    seen.clear()
+    await service.scan_pending()
+    assert set(seen) == {"task", "another-task"}

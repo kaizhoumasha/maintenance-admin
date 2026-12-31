@@ -2739,6 +2739,23 @@ def _auto_rack():
     return (RackJob.owner_domain == "smt_auto") & RackJob.source_kind.in_(AUTO_SOURCES)
 
 
+def expired_inbound_departure(work_line_id, task_id):
+    """Archive cannot consume this handoff until the rack recheck clears its review."""
+    return (
+        select(RackJob.id)
+        .where(
+            RackJob.owner_domain == "smt_auto",
+            RackJob.source_kind == "AUTO_INBOUND_SOURCE",
+            RackJob.work_line_id == work_line_id,
+            RackJob.task_id == task_id,
+            RackJob.pending,
+            RackJob.state == "RELEASING",
+            RackJob.review_reason == DEPART_SUBMISSION_EXPIRED,
+        )
+        .exists()
+    )
+
+
 def pending_auto_message_ids():
     """Keep the HTTP attempts alongside their original pending AUTO messages."""
     message = func.coalesce(RackAction.message_id, RackAction.submit_message_id)
