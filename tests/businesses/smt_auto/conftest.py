@@ -407,10 +407,11 @@ async def s5_roller(direction_host, monkeypatch):
         CoarseSortingJob,
         RackPreparation,
     )
+    from app.businesses.smt_manual.models import ManualRequest
 
     metadata = MetaData(schema=Base.metadata.schema)
     tables = {key: table.to_metadata(metadata) for key, table in ROLLER_TABLES.items()}
-    for model in (CoarseSortingJob, CoarseSortingAction, RackPreparation):
+    for model in (CoarseSortingJob, CoarseSortingAction, RackPreparation, ManualRequest):
         model.__table__.to_metadata(metadata)
     async with host.factory.kw["bind"].begin() as connection:
         copy_history_tables(metadata)

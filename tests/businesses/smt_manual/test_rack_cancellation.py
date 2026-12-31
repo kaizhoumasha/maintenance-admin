@@ -295,6 +295,7 @@ async def test_closed_last_cancelled_rack_rechecks_owner_task_completion(
             )
         )
 
+    assert not await flow.host.periodic_terminal()
     state = await flow.host.advance("MANUAL_RACK", (await flow.rows("rack"))[0]["id"])
 
     assert state == "EXECUTING"

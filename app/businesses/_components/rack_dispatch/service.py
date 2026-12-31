@@ -1537,7 +1537,7 @@ class RackDispatch:
         result = await self._result(session, job, action)
         retained_rejection = None
         if allow_confirmed_cancelled_rejection and result:
-            retained_rejection = await self._retained_uncertain_rejection(session, action, result)
+            retained_rejection = await self.retained_uncertain_rejection(session, action, result)
         confirmed_rejection = (
             result and result.closure == "CLOSED" and result.closure_reason == "SUBMIT_REJECTION"
         )
@@ -1612,7 +1612,7 @@ class RackDispatch:
             handoff=asdict(handoff),
         )
 
-    async def _retained_uncertain_rejection(self, session, action, result):
+    async def retained_uncertain_rejection(self, session, action, result):
         if not (
             result.submission_delivery_uncertain is True
             and result.submission_message_id == action.submit_message_id

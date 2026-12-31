@@ -32,6 +32,7 @@ async def _protected_roots(session, roots, *, message_ids=()):
     )
     from app.businesses.coarse_sorting.retention import wms_message_references as coarse_references
     from app.businesses.smt_auto.retention import wms_message_references as auto_references
+    from app.businesses.smt_manual.retention import wms_message_references as manual_references
     from app.businesses.xray.retention import event_references as xray_events
     from app.businesses.xray.retention import message_references as xray_references
 
@@ -68,6 +69,7 @@ async def _protected_roots(session, roots, *, message_ids=()):
         return (
             *await coarse_references(session, **scope),
             *await auto_references(session, **scope),
+            *await manual_references(session, **scope),
             *await xray_references(session, **scope),
         )
 
@@ -201,11 +203,22 @@ async def _cleanup_http(factory, days, now, batch):
     positive(batch, "batch")
     await require_reconciled(factory)
     from app.businesses._components.rack_dispatch.service import pending_auto_message_ids
+    from app.businesses.smt_manual.retention import manual_http_ids, roller_delivery_keys
     from app.integrations.http_exchanges import cleanup_exchanges
+    from app.models import ReliableDeliveryAttempt as Attempt
 
     return (
         await cleanup_exchanges(
-            factory, days, now=now, limit=batch, protected_message_ids=pending_auto_message_ids()
+            factory,
+            days,
+            now=now,
+            limit=batch,
+            protected_message_ids=pending_auto_message_ids().union_all(
+                select(manual_http_ids().c.message_id),
+                select(Attempt.message_id).where(
+                    tuple_(Attempt.protocol, Attempt.business_key).in_(roller_delivery_keys())
+                ),
+            ),
         )
         or 0
     )
