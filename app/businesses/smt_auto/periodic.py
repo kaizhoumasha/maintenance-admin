@@ -116,6 +116,18 @@ async def _plate_wait(host, session, plate):
     )
 
 
+def _awaiting_transport(result):
+    return (
+        result.submission_state == "AVAILABLE"
+        and result.submission_delivery_status == "DONE"
+        and result.closure == "OPEN"
+        and result.closure_reason == "AWAITING_RESULT"
+        and not result.has_pending_outcome
+        and result.outcome is None
+        and result.position_observation is None
+    )
+
+
 async def _rack_wait(host, session, job, faces):
     if not job or not job.pending or job.state != "ACTIVE" or job.release_requested:
         return False
@@ -158,10 +170,7 @@ async def _rack_wait(host, session, job, faces):
             return (
                 action.id == job.current_action_id == job.actions[-1].id
                 and action.kind == "ENTER"
-                and result.submission_state == "AVAILABLE"
-                and result.submission_delivery_status == "DONE"
-                and result.outcome is None
-                and result.position_observation is None
+                and _awaiting_transport(result)
             )
         if action.phase != "APPLIED":
             return False
@@ -195,9 +204,7 @@ async def _face_wait(host, session, face, job):
         session, transport_task_id=task_id, client_request_id=client_id, caller=job.origin.caller
     )
     return (
-        result.submission_state == "AVAILABLE"
-        and result.submission_delivery_status == "DONE"
-        and not result.has_pending_outcome
+        _awaiting_transport(result)
         and move_result_state(
             result,
             owner=host.roller.context.domain,

@@ -826,6 +826,25 @@ async def test_supply_wait_rechecks_capacity_and_original_rack_result(outbound_h
 
     host = outbound_host
     service = periodic_service(host)
+
+    async def paused_with_uncertain_delivery(task_id):
+        read = service.capabilities.transport.get_result
+
+        async def uncertain(session, **identity):
+            result = await read(session, **identity)
+            if result.transport_task_id != task_id:
+                return result
+            return replace(
+                result,
+                submission_delivery_uncertain=True,
+                closure="UNDETERMINED",
+                closure_reason="DELIVERY_OR_RESULT_UNCERTAIN",
+            )
+
+        with monkeypatch.context() as patch:
+            patch.setattr(service.capabilities.transport, "get_result", uncertain)
+            return await service.periodic_terminal()
+
     async with host.factory.begin() as session:
         line = await session.get(WorkLine, 1)
         line.position_bindings = dict(
@@ -877,6 +896,7 @@ async def test_supply_wait_rechecks_capacity_and_original_rack_result(outbound_h
             dict(transport_task_id=entry.transport_task_id),
         )
     assert await service.periodic_terminal()
+    enter_paused = await paused_with_uncertain_delivery(entry.transport_task_id)
     async with host.factory.begin() as session:
         (
             await session.scalar(
@@ -939,6 +959,8 @@ async def test_supply_wait_rechecks_capacity_and_original_rack_result(outbound_h
             dict(transport_task_id=move.transport_task_id),
         )
     assert await service.periodic_terminal()
+    move_paused = await paused_with_uncertain_delivery(move.transport_task_id)
+    assert (enter_paused, move_paused) == (False, False)
     reader = service.capabilities.transport.get_result
 
     async def updated(session, **identity):
