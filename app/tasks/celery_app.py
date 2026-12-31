@@ -1,5 +1,6 @@
 from celery import Celery, bootsteps
 from celery.schedules import crontab
+from kombu import Queue
 
 from app.businesses import catalog
 from app.core import get_settings
@@ -7,9 +8,12 @@ from app.integrations.discovery import load_runtime_contracts
 from app.tasks._db import check_worker_database
 from app.tasks.diagnostics import install_celery_diagnostics
 from app.tasks.periodic_wakeup import (
+    IMMEDIATE_TRIGGER_KIND,
     LEASE_SECONDS,
+    PERIODIC_TRIGGER_KIND,
     RECHECK_SECONDS,
     RECHECK_TASK,
+    TRIGGER_KIND_HEADER,
     PeriodicWakeupScheduler,
 )
 from app.xray_dispatch_trace import SOURCE
@@ -40,7 +44,29 @@ class CheckRuntimeAuthority(bootsteps.StartStopStep):
 
 celery_app.steps["worker"].add(CheckRuntimeAuthority)
 
+IMMEDIATE_QUEUE = "business.immediate"
+PERIODIC_QUEUE = "business.periodic"
+RECOVERY_QUEUE = "business.recovery"
+
+
+def route_business(name, args, kwargs, options, **extra) -> str | None:
+    if name == RECHECK_TASK:
+        return RECOVERY_QUEUE
+    if name == "business.advance_pending":
+        kind = (options.get("headers") or {}).get(TRIGGER_KIND_HEADER)
+        if kind == IMMEDIATE_TRIGGER_KIND:
+            return IMMEDIATE_QUEUE
+        if kind == PERIODIC_TRIGGER_KIND:
+            return PERIODIC_QUEUE
+    return None
+
+
 celery_app.conf.update(
+    task_queues=tuple(
+        Queue(name, routing_key=name)
+        for name in ("celery", IMMEDIATE_QUEUE, PERIODIC_QUEUE, RECOVERY_QUEUE)
+    ),
+    task_routes=(route_business,),
     task_serializer="json",
     result_serializer="json",
     accept_content=["json"],

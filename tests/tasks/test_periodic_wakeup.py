@@ -395,13 +395,18 @@ def test_beat_restart_preserves_overdue_maintenance(publisher_app, tmp_path, mon
 
 
 @pytest.fixture
-def redis_lease(real_redis, monkeypatch):
+def lease_prefix():
+    return f"test:{uuid7()}:"
+
+
+@pytest.fixture
+def redis_lease(real_redis, monkeypatch, lease_prefix):
     import os
 
     from app.tasks import periodic_wakeup
 
     # The shared recheck uses a fixed business key even across parallel pytest workers.
-    prefix = f"test:{uuid7()}:"
+    prefix = lease_prefix
     for name in (
         "IMMEDIATE_KEY_PREFIX",
         "LEASE_KEY_PREFIX",
@@ -1061,3 +1066,68 @@ def test_late_broker_error_preserves_newer_reservation(
     [replacement] = queue_messages(publisher_app)
     assert consume(replacement, lambda: 1) == 1
     replacement.ack()
+
+
+def test_business_publications_bypass_legacy_backlog(publisher_app, redis_lease, monkeypatch):
+    from app import business_wakeups
+    from app.tasks.celery_app import celery_app
+    from app.tasks.periodic_wakeup import PeriodicWakeupScheduler
+
+    monkeypatch.setattr(business_wakeups, "get_periodic_wakeup_lease", lambda: redis_lease)
+    publisher_app.conf.update(
+        task_queues=celery_app.conf.task_queues,
+        task_routes=celery_app.conf.task_routes,
+    )
+    scheduler = PeriodicWakeupScheduler(app=publisher_app, lazy=True)
+    scheduler.periodic_lease = redis_lease
+    with publisher_app.connection_for_write() as connection, connection.Producer() as producer:
+        legacy = connection.SimpleQueue(publisher_app.conf.task_default_queue)
+        legacy.put("untouched")
+        business_wakeups.enqueue_business("smt_manual")
+        business_wakeups.enqueue_business("smt_auto", "test@v1", "op")
+        for key in ("advance-business-smt_manual", "recheck-stopped-businesses"):
+            entry = scheduler.Entry(
+                name=key, app=publisher_app, **celery_app.conf.beat_schedule[key]
+            )
+            scheduler.apply_async(entry, producer=producer, advance=False)
+        for name, arguments in [
+            ("business.immediate", [["smt_manual"], ["smt_auto", "test@v1", "op"]]),
+            ("business.periodic", [["smt_manual"]]),
+            ("business.recovery", [[]]),
+        ]:
+            with connection.SimpleQueue(name) as queue:
+                for expected in arguments:
+                    message = queue.get(block=False)
+                    assert message.payload[0][:3] == expected
+                    if name == "business.recovery":
+                        assert message.headers["task"] == "business.recheck_stopped"
+                        assert message.headers["expires"]
+                    message.ack()
+                assert queue.qsize() == 0
+        assert legacy.qsize() == 1
+        untouched = legacy.get(block=False)
+        assert untouched.payload == "untouched"
+        untouched.ack()
+        legacy.close()
+
+
+@pytest.mark.parametrize("kind", ["immediate", "periodic", "recovery"])
+def test_queued_legacy_lease_cannot_suppress_dedicated_publication(redis_lease, lease_prefix, kind):
+    from app.tasks import periodic_wakeup as wake
+
+    code = wake.RECHECK_TASK if kind == "recovery" else "smt_manual"
+    prefix = lease_prefix
+    redis = redis_lease.redis
+    if kind == "immediate":
+        key = f"{prefix}celery:immediate-wakeup:{code}"
+        redis.hset(key, "queued", "legacy")
+        redis.expire(key, 300)
+        assert redis_lease.reserve_immediate(code, "fresh") == ("fresh", True)
+        assert redis.hget(key, "queued") == "legacy"
+        assert not redis_lease.claim_immediate(code, "legacy")
+    else:
+        key = f"{prefix}celery:periodic-wakeup:{code}"
+        redis.set(key, "legacy", ex=300)
+        assert redis_lease.acquire(code, "fresh")
+        assert redis.get(key) == "legacy"
+        assert not redis_lease.claim(code, "legacy")

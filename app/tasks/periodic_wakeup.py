@@ -23,8 +23,10 @@ TRIGGER_KIND_HEADER = "trigger_kind"
 BUSINESS_HEADER = "business"
 LEASE_TOKEN_HEADER = "periodic_lease_token"
 IMMEDIATE_TOKEN_HEADER = "immediate_wakeup_token"
-IMMEDIATE_KEY_PREFIX = "celery:immediate-wakeup:"
-LEASE_KEY_PREFIX = "celery:periodic-wakeup:"
+# Legacy celery publications may still hold live leases behind a long backlog.
+# Keep stop/fence state shared, but let dedicated queues publish immediately.
+IMMEDIATE_KEY_PREFIX = "celery:immediate-wakeup:dedicated:"
+LEASE_KEY_PREFIX = "celery:periodic-wakeup:dedicated:"
 COMPLETED_KEY_PREFIX = "celery:periodic-wakeup-completed:"
 CLAIM_KEY_PREFIX = "celery:periodic-wakeup-claim:"
 STOPPED_KEY_PREFIX = "celery:periodic-wakeup-stopped:"

@@ -43,6 +43,7 @@ async def opening_stack(pg_url, real_redis, unused_tcp_port_factory, tmp_path):
     # The API publishes to the same private queue as Beat. Keep the real five-second schedule.
     (tmp_path / "opening_runtime.py").write_text(f"""from celery.signals import task_postrun
 from app.tasks.celery_app import celery_app
+celery_app.conf.update(task_queues=None, task_routes=None)
 celery_app.conf.update(task_default_queue="{queue}", task_always_eager=False)
 schedule_name = "advance-business-opening_machine"
 celery_app.conf.beat_schedule = {{schedule_name: celery_app.conf.beat_schedule[schedule_name]}}

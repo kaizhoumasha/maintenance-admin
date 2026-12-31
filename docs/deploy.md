@@ -86,7 +86,9 @@ dc config --images
 已有站点升级必须先停止应用并完成最终备份。首次部署到确认为空的独立数据卷时，可以跳过备份，但仍需保存部署记录。
 
 ```bash
-dc stop nginx api worker beat
+# 在原发布目录操作，包含该版本实际声明的所有 Worker。
+dc stop nginx beat api
+dc stop $(dc config --services | grep -E '^worker(-|$)')
 scripts/backup_pg.sh
 ```
 
@@ -119,12 +121,28 @@ sha256sum <record-dir>/<migration-id>/<backup-file>.dump
 
 ```bash
 dc run --rm --no-deps migrate alembic upgrade head
-dc up -d --no-build --pull never
+dc up -d --no-build --pull never worker worker-immediate worker-periodic worker-recovery
+dc exec -T worker celery -A app.tasks.celery_app inspect active_queues --timeout=5
+# 核验四个消费者各自订阅的队列后启动 API 和其他通知发布方，再启动 Beat。
+dc up -d --no-deps --no-build --pull never --wait api nginx
+dc exec -T api python -c "import urllib.request as u; u.urlopen('http://localhost:8000/ready')"
+dc up -d --no-deps --no-build --pull never beat
 dc ps -a
 python3 scripts/release_bundle.py check . --project "$COMPOSE_PROJECT_NAME"
 ```
 
-确认 `migrate` 成功退出，`api`、`worker`、`beat` 状态正常。已有历史库如果涉及 schema 重建、历史表退役或 SMT 主表切换，先按对应迁移手册执行，不要直接套用上面的通用 `upgrade head`。
+确认 `migrate` 成功退出，API、四个 Worker、单实例 Beat 状态正常。首次切换队列需要新版 Compose。核对包外覆盖配置中的启动命令、网络、源码挂载和数据库连接预算。各 Worker 默认并发 1，禁用 Redis 预取。
+
+| 服务 | 唯一消费队列 |
+|---|---|
+| worker | celery |
+| worker-immediate | business.immediate |
+| worker-periodic | business.periodic |
+| worker-recovery | business.recovery |
+
+旧 Worker 应先优雅退出。保留原队列和租约自然消化，勿清理、搬运或重发。验收时同时看四个队列、unacked、复查执行及同一业务扫描是否重叠。回退到单队列版本前先停 Beat 和发布方，让新消费者排空专用队列及在途任务，核实无补扫待发后再停 Worker。若无法排空，保留新版消费者和现有数据并排查。
+
+已有历史库如果涉及 schema 重建、历史表退役或 SMT 主表切换，先按对应迁移手册执行，不要直接套用上面的通用 `upgrade head`。
 
 ### 6. 验证服务
 
@@ -170,11 +188,14 @@ services:
       - ${DEPLOY_ROOT}/shared/source/app:/app/app:ro
       - ${DEPLOY_ROOT}/shared/source/migrations:/app/migrations:ro
       - ${DEPLOY_ROOT}/shared/source/scripts:/app/scripts:ro
-  worker:
+  worker: &worker-source
     volumes:
       - ${DEPLOY_ROOT}/shared/source/app:/app/app:ro
       - ${DEPLOY_ROOT}/shared/source/migrations:/app/migrations:ro
       - ${DEPLOY_ROOT}/shared/source/scripts:/app/scripts:ro
+  worker-immediate: *worker-source
+  worker-periodic: *worker-source
+  worker-recovery: *worker-source
   beat:
     volumes:
       - ${DEPLOY_ROOT}/shared/source/app:/app/app:ro
@@ -206,18 +227,18 @@ rsync -a --delete scripts/ <deploy-user>@${DEPLOY_HOST}:${DEPLOY_ROOT}/shared/so
 
 ### 3. 重建或重启应用进程
 
-首次启用挂载或修改挂载定义时，按顺序重建 `api`、`worker`、`beat`，每个服务正常后再处理下一个。挂载已经生效后，只同步源码并重启这三个服务。
+首次启用挂载或修改挂载定义时，按顺序重建所有 Worker、API、Beat，每个服务正常后再处理下一个。挂载已经生效后，只同步源码并重启受影响的服务。
 
 ```bash
 cd ${DEPLOY_ROOT}/current
 . ${DEPLOY_ROOT}/shared/compose.sh
 dc config --quiet
+dc up -d --no-deps --no-build --pull never --force-recreate worker worker-immediate worker-periodic worker-recovery
+dc ps worker worker-immediate worker-periodic worker-recovery
+dc exec -T worker celery -A app.tasks.celery_app inspect ping --timeout=5
 dc up -d --no-deps --no-build --pull never --force-recreate api
 dc ps api
 dc exec -T api python -c "import urllib.request as u; print(u.urlopen('http://localhost:8000/ready').read().decode())"
-dc up -d --no-deps --no-build --pull never --force-recreate worker
-dc ps worker
-dc exec -T worker celery -A app.tasks.celery_app inspect ping --timeout=5
 dc up -d --no-deps --no-build --pull never --force-recreate beat
 dc ps beat
 ```
@@ -228,10 +249,10 @@ dc ps beat
 cd ${DEPLOY_ROOT}/current
 . ${DEPLOY_ROOT}/shared/compose.sh
 dc config --quiet
+dc restart worker worker-immediate worker-periodic worker-recovery
 dc restart api
-dc restart worker
 dc restart beat
-dc ps api worker beat
+dc ps api worker worker-immediate worker-periodic worker-recovery beat
 dc exec -T api python -c "import urllib.request as u; print(u.urlopen('http://localhost:8000/ready').read().decode())"
 dc exec -T worker celery -A app.tasks.celery_app inspect ping --timeout=5
 ```
@@ -252,18 +273,18 @@ rsync -a --files-from=/tmp/changed-files.txt ./ \
 
 同步范围必须包括变更文件的运行时依赖。共享 helper、导入链、配置、模板或多个服务共同使用的模块发生变化时，扩大文件清单并重启所有受影响服务。涉及 migration、依赖、环境变量或 Compose 时，停止快速更新，改用固定制品发布。
 
-同步完成后按顺序重启 `api`、`worker`、`beat`，每个服务完成后再处理下一个：
+同步完成后按顺序重启所有 Worker、API、Beat，每个服务完成后再处理下一个：
 
 ```bash
 cd ${DEPLOY_ROOT}/current
 . ${DEPLOY_ROOT}/shared/compose.sh
 dc config --quiet
+dc restart worker worker-immediate worker-periodic worker-recovery
+dc exec -T worker celery -A app.tasks.celery_app inspect ping --timeout=5
 dc restart api
 dc exec -T api python -c "import urllib.request as u; print(u.urlopen('http://localhost:8000/ready').read().decode())"
-dc restart worker
-dc exec -T worker celery -A app.tasks.celery_app inspect ping --timeout=5
 dc restart beat
-dc ps api worker beat
+dc ps api worker worker-immediate worker-periodic worker-recovery beat
 ```
 
 这条流程不重建镜像，但会重启应用进程。数据库、Redis、nginx、WES 容器不应随之重启。
@@ -272,7 +293,7 @@ dc ps api worker beat
 
 回退使用已经保存的旧发布目录和旧镜像。禁止在服务器重新构建旧代码。
 
-1. 停止当前版本的 `nginx`、`api`、`worker`、`beat`。
+1. 先停当前版本的 nginx、Beat 和 API，再按第 5 节排空专用队列并停止所有 Worker。
 2. 确认回退点以及回退点之后的数据损失可以接受。
 3. 如果恢复数据库，使用已验收的备份恢复工具，并轮换 `JWT_SECRET_KEY`。恢复会丢失恢复点之后的写入。
 4. 进入旧发布目录，加载同一组 `shared` 配置和 Compose 覆盖文件。

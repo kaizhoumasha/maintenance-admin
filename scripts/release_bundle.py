@@ -14,7 +14,15 @@ from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-SERVICES = {"api", "worker", "beat", "migrate"}
+SERVICES = {
+    "api",
+    "worker",
+    "worker-immediate",
+    "worker-periodic",
+    "worker-recovery",
+    "beat",
+    "migrate",
+}
 PAYLOAD = (
     "docker-compose.yml",
     "docker-compose.release.yml",
@@ -252,7 +260,7 @@ def check(directory: Path, project: str) -> None:
             raise ValueError(f"{service} 未运行")
     if not all(counts.values()) or counts["beat"] != 1 or counts["migrate"] != 1:
         raise ValueError(f"应用服务缺失或 beat/migrate 非单实例: {counts}")
-    print("四个应用服务镜像一致,迁移成功,beat 单实例;健康与业务需另行验收")
+    print("所有应用服务镜像一致,迁移成功,beat 单实例;健康与业务需另行验收")
 
 
 def main() -> None:

@@ -1,10 +1,12 @@
 """Assemble task resources and delegate to the catalog-owned business pending entry."""
 
 import logging
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from functools import partial
 
 from redis.exceptions import RedisError
+from sqlalchemy import text
 
 from app.business_wakeups import finish_immediate
 from app.businesses import catalog
@@ -69,6 +71,28 @@ def _runtime(factory, business: str | None):
     )
 
 
+@asynccontextmanager
+async def _scan_guard(factory, business: str):
+    # Hold only a session lock, never a business transaction, across the scan.
+    # PostgreSQL queues contenders, so even exact notifications keep their identity.
+    async with factory() as guard:
+        if guard.get_bind().dialect.name != "postgresql":
+            yield
+            return
+        await guard.connection(execution_options={"isolation_level": "AUTOCOMMIT"})
+        try:
+            await guard.execute(
+                text(
+                    "SELECT pg_advisory_lock(hashtext('business.advance_pending'), hashtext(:code))"
+                ),
+                {"code": business},
+            )
+            yield
+        finally:
+            # A session lock must never return to the pool, even on cancellation.
+            await guard.invalidate()
+
+
 async def advance_pending(
     factory,
     business: str,
@@ -77,20 +101,21 @@ async def advance_pending(
     notified_at_ms=None,
     evaluate_terminal: bool = False,
 ) -> int | PendingAdvanceResult:
-    runtime = _runtime(factory, business)
-    if operation is not None:
-        result = await runtime.progressions[business](
-            operation=operation, operation_id=operation_id, notified_at_ms=notified_at_ms
+    async with _scan_guard(factory, business):
+        runtime = _runtime(factory, business)
+        if operation is not None:
+            result = await runtime.progressions[business](
+                operation=operation, operation_id=operation_id, notified_at_ms=notified_at_ms
+            )
+        else:
+            result = await runtime.progressions[business]()
+        if not evaluate_terminal:
+            return result
+        checker = runtime.periodic_terminals.get(business)
+        return PendingAdvanceResult(
+            progressed=result,
+            terminal=await checker() if checker is not None else False,
         )
-    else:
-        result = await runtime.progressions[business]()
-    if not evaluate_terminal:
-        return result
-    checker = runtime.periodic_terminals.get(business)
-    return PendingAdvanceResult(
-        progressed=result,
-        terminal=await checker() if checker is not None else False,
-    )
 
 
 def has_pending_work(business: str) -> bool:

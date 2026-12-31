@@ -66,6 +66,7 @@ async def test_committed_auto_receiver_wakes_worker_and_beat_recovers_original_p
 
 from app.tasks.celery_app import celery_app
 
+celery_app.conf.update(task_queues=None, task_routes=None)
 celery_app.conf.update(task_always_eager=False, task_default_queue=os.environ["AUTO_QUEUE"])
 key = "advance-business-smt_auto"
 celery_app.conf.beat_schedule = {key: celery_app.conf.beat_schedule[key]}

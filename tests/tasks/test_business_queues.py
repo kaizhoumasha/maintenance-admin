@@ -1,0 +1,79 @@
+"""Broker isolation and cross-worker serialization of pending scans."""
+
+import asyncio
+from types import SimpleNamespace
+
+import pytest
+
+from app.tasks import business_tasks as tasks
+from app.tasks.celery_app import celery_app
+
+
+@pytest.mark.parametrize(
+    ("name", "kind", "expected"),
+    [
+        ("business.advance_pending", "immediate", "business.immediate"),
+        ("business.advance_pending", "periodic", "business.periodic"),
+        ("business.recheck_stopped", "periodic", "business.recovery"),
+        ("transport.scan_stuck", None, "celery"),
+    ],
+)
+def test_worker_subscriptions_include_each_published_queue(name, kind, expected):
+    options = {"headers": {"trigger_kind": kind}} if kind else {}
+    assert expected in {q.name for q in celery_app.conf.task_queues or ()} | {
+        celery_app.conf.task_default_queue
+    }
+    assert celery_app.amqp.router.route(options, name)["queue"].name == expected
+
+
+@pytest.mark.parametrize("trigger", ["periodic", "immediate", "exact"])
+async def test_legacy_scan_serializes_only_its_own_business(pg_sessions, monkeypatch, trigger):
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    calls = []
+
+    async def scan(**kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            entered.set()
+            await release.wait()
+        return 1
+
+    async def check():
+        return False
+
+    runtime = SimpleNamespace(
+        progressions={"smt_auto": scan, "smt_manual": scan},
+        periodic_terminals={"smt_auto": check},
+    )
+    monkeypatch.setattr(tasks, "_runtime", lambda *_: runtime)
+    kwargs = {"operation": "test@v1", "operation_id": "op", "notified_at_ms": 42}
+    options = kwargs if trigger == "exact" else {"evaluate_terminal": trigger == "periodic"}
+    legacy = asyncio.create_task(tasks.advance_pending(pg_sessions, "smt_auto"))
+    await asyncio.wait_for(entered.wait(), 5)
+    other = asyncio.create_task(tasks.advance_pending(pg_sessions, "smt_auto", **options))
+    try:
+        assert await asyncio.wait_for(tasks.advance_pending(pg_sessions, "smt_manual"), 3) == 1
+        done, _ = await asyncio.wait([other], timeout=0.2)
+        assert not done, "a second scan entered before the original finished"
+        assert calls == [{}, {}]
+    finally:
+        release.set()
+        results = await asyncio.wait_for(asyncio.gather(legacy, other), 5)
+    assert results[1] == (tasks.PendingAdvanceResult(1, False) if trigger == "periodic" else 1)
+    assert calls[-1] == (kwargs if trigger == "exact" else {})
+
+
+async def test_scan_failure_allows_next_business_scan(pg_sessions, monkeypatch):
+    async def fail():
+        raise RuntimeError("scan failed")
+
+    async def succeed():
+        return 1
+
+    runtime = SimpleNamespace(progressions={"xray": fail})
+    monkeypatch.setattr(tasks, "_runtime", lambda *_: runtime)
+    with pytest.raises(RuntimeError, match="scan failed"):
+        await tasks.advance_pending(pg_sessions, "xray")
+    runtime.progressions["xray"] = succeed
+    assert await asyncio.wait_for(tasks.advance_pending(pg_sessions, "xray"), 3) == 1

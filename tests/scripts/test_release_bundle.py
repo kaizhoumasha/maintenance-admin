@@ -435,6 +435,9 @@ def test_load_preserves_fixed_tag_and_verifies_loaded_image(
     [
         "project-missing",
         "service-missing",
+        "worker-immediate",
+        "worker-periodic",
+        "worker-recovery",
         "wrong-image",
         "stopped",
         "migration-running",
@@ -460,18 +463,30 @@ def test_check_requires_matching_running_services_and_successful_single_migratio
                 "ExitCode": 0,
             },
         }
-        for service in ("api", "worker", "beat", "migrate")
+        for service in (
+            "api",
+            "worker",
+            "beat",
+            "migrate",
+            "worker-immediate",
+            "worker-periodic",
+            "worker-recovery",
+        )
     ]
     if failure == "service-missing":
         containers.pop(1)
+    elif failure.startswith("worker-"):
+        containers = [
+            c for c in containers if c["Config"]["Labels"]["com.docker.compose.service"] != failure
+        ]
     elif failure == "wrong-image":
         containers[0]["Image"] = "other"
     elif failure == "stopped":
         containers[1]["State"]["Running"] = False
     elif failure == "migration-running":
-        containers[-1]["State"]["Status"] = "running"
+        containers[3]["State"]["Status"] = "running"
     elif failure == "migration-failed":
-        containers[-1]["State"]["ExitCode"] = 1
+        containers[3]["State"]["ExitCode"] = 1
     elif failure.startswith("duplicate-"):
         containers.append(containers[2 if failure == "duplicate-beat" else 3])
     elif failure == "ignored-oneoff":
@@ -505,6 +520,9 @@ def test_check_requires_matching_running_services_and_successful_single_migratio
             match={
                 "project-missing": "没有找到",
                 "service-missing": "服务缺失",
+                "worker-immediate": "服务缺失",
+                "worker-periodic": "服务缺失",
+                "worker-recovery": "服务缺失",
                 "wrong-image": "不是清单",
                 "stopped": "未运行",
                 "migration-running": "迁移服务",
