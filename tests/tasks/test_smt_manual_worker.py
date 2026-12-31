@@ -16,6 +16,7 @@ from app import business_wakeups
 from app.models import DeviceRoute, EcsCommand, ReliableMessage, TransportTask, WorkLine
 from app.tasks.celery_app import celery_app
 from tests.helpers import manual_departure_obligation, manual_source_departure
+from tests.migration_helpers import cloned_revision_database
 
 
 async def eventually(read, predicate, *, deadline_seconds=20):
@@ -26,6 +27,14 @@ async def eventually(read, predicate, *, deadline_seconds=20):
             if predicate(last):
                 return last
             await asyncio.sleep(0.05)
+
+
+@pytest.fixture
+async def pg_worker_url(pg_url):
+    # A scan can commit a release after the last sender poll. Keep its ECS outbox
+    # private so that a later worker test cannot claim this fixture's command.
+    async with cloned_revision_database(pg_url, "head", downgrade_base=False) as url:
+        yield url
 
 
 @pytest.fixture
@@ -278,7 +287,12 @@ async def test_manual_worker_advances_wait_completion_and_roller_pending(
         )
     ).status_code == 202
     # A sweep may check TASK before applying the completion from the same snapshot.
-    # Run the next sweep after that work is idle, without starting Beat early.
+    # A prefetched wakeup can leave the queue before it appears in the worker log.
+    # Wait for the completion itself before requesting the next sweep without Beat.
+    await eventually(
+        lambda: flow.rows("manual_bin"),
+        lambda rows: any(r["task_id"] == tasks[0] and r["state"] == "RELEASED" for r in rows),
+    )
     await run.wait_idle()
     business_wakeups.enqueue_business("smt_manual")
     await eventually(lambda: flow.rows("confirmation"), lambda rows: len(rows) == 1)

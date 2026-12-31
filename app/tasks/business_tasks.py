@@ -6,6 +6,7 @@ from functools import partial
 
 from redis.exceptions import RedisError
 
+from app.business_wakeups import finish_immediate
 from app.businesses import catalog
 from app.businesses.runtime import build_runtime
 from app.core import get_settings
@@ -22,6 +23,8 @@ from app.tasks._db import run_with_factory
 from app.tasks.celery_app import celery_app
 from app.tasks.periodic_wakeup import (
     BUSINESS_HEADER,
+    IMMEDIATE_TOKEN_HEADER,
+    IMMEDIATE_TRIGGER_KIND,
     LEASE_TOKEN_HEADER,
     PERIODIC_TRIGGER_KIND,
     RECHECK_TASK,
@@ -141,6 +144,7 @@ def advance_business_pending(
     request = self.request
     headers = request.headers or {}
     periodic = headers.get(TRIGGER_KIND_HEADER) == PERIODIC_TRIGGER_KIND
+    immediate_token = headers.get(IMMEDIATE_TOKEN_HEADER)
     lease = None
     heartbeat = None
     if periodic:
@@ -155,6 +159,22 @@ def advance_business_pending(
         if not execution_token:
             return 0
         heartbeat = lease.heartbeat(business, execution_token)
+    elif (
+        headers.get(TRIGGER_KIND_HEADER) == IMMEDIATE_TRIGGER_KIND
+        and operation is None
+        and isinstance(immediate_token, str)
+    ):
+        try:
+            lease = get_periodic_wakeup_lease()
+            execution_token = lease.claim_immediate(business, immediate_token)
+        except RedisError:
+            # The notification is already delivered. Keep the original scan available.
+            lease = None
+            logger.warning("Immediate wakeup claim unavailable", extra={"business": business})
+        else:
+            if not execution_token:
+                return 0
+            heartbeat = lease.immediate_heartbeat(business, execution_token)
     terminal = False
     trace = DispatchTrace.read(request.id, request.headers) if business == "xray" else None
     try:
@@ -177,7 +197,9 @@ def advance_business_pending(
     finally:
         if heartbeat is not None:
             heartbeat.close()
-        if lease is not None:
+        if lease is not None and not periodic:
+            finish_immediate(lease, business, execution_token)
+        elif lease is not None:
             try:
                 lease.release(business, execution_token, terminal=terminal)
             except RedisError:

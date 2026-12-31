@@ -1,8 +1,10 @@
-"""Bounded publication for recurring business wakeups."""
+"""Bounded publication for recurring and immediate business wakeups."""
 
 from __future__ import annotations
 
 import copy
+from collections.abc import Callable
+from functools import partial
 from threading import Event, Thread
 from time import monotonic
 
@@ -20,6 +22,8 @@ IMMEDIATE_TRIGGER_KIND = "immediate"
 TRIGGER_KIND_HEADER = "trigger_kind"
 BUSINESS_HEADER = "business"
 LEASE_TOKEN_HEADER = "periodic_lease_token"
+IMMEDIATE_TOKEN_HEADER = "immediate_wakeup_token"
+IMMEDIATE_KEY_PREFIX = "celery:immediate-wakeup:"
 LEASE_KEY_PREFIX = "celery:periodic-wakeup:"
 COMPLETED_KEY_PREFIX = "celery:periodic-wakeup-completed:"
 CLAIM_KEY_PREFIX = "celery:periodic-wakeup-claim:"
@@ -29,6 +33,58 @@ RECHECK_TASK = "business.recheck_stopped"
 RECHECK_SECONDS = 60
 LEASE_SECONDS = 300
 MAX_HEARTBEAT_SECONDS = 900
+
+# A queued scan sees all earlier commits. Once claimed, the first new commit
+# reserves the next publication. Later commits join that same scan.
+_RESERVE_IMMEDIATE = """
+redis.call('del', KEYS[2], KEYS[3])
+local queued = redis.call('hget', KEYS[1], 'queued')
+if queued then return {queued, 0} end
+if redis.call('hexists', KEYS[1], 'owner') == 1 then
+    redis.call('hsetnx', KEYS[1], 'next', ARGV[1])
+    return {redis.call('hget', KEYS[1], 'next'), 0}
+end
+redis.call('hdel', KEYS[1], 'done')
+redis.call('hset', KEYS[1], 'queued', ARGV[1])
+redis.call('expire', KEYS[1], ARGV[2])
+return {ARGV[1], 1}
+"""
+
+_CLAIM_IMMEDIATE = """
+-- Allow a delayed delivery after expiry only if no newer scan owns the slot.
+if redis.call('exists', KEYS[1]) == 1 and
+   redis.call('hget', KEYS[1], 'queued') ~= ARGV[1] then return 0 end
+redis.call('hset', KEYS[1], 'owner', ARGV[2])
+redis.call('hdel', KEYS[1], 'queued')
+redis.call('expire', KEYS[1], ARGV[3])
+return 1
+"""
+
+_RENEW_IMMEDIATE = """
+if redis.call('hget', KEYS[1], 'owner') ~= ARGV[1] then return 0 end
+return redis.call('expire', KEYS[1], ARGV[2])
+"""
+
+_FINISH_IMMEDIATE = """
+if redis.call('hget', KEYS[1], 'owner') ~= ARGV[1] then return nil end
+local followup = redis.call('hget', KEYS[1], 'next')
+redis.call('del', KEYS[1])
+if followup then
+    redis.call('hset', KEYS[1], 'queued', followup)
+else
+    -- Reject duplicate deliveries without blocking a new publication.
+    redis.call('hset', KEYS[1], 'done', 1)
+end
+redis.call('expire', KEYS[1], ARGV[2])
+return followup
+"""
+
+_CANCEL_IMMEDIATE = """
+if redis.call('hget', KEYS[1], 'queued') == ARGV[1] then
+    return redis.call('del', KEYS[1])
+end
+return 0
+"""
 
 _ACQUIRE = """
 if redis.call('exists', KEYS[2]) == 1 then return 0 end
@@ -96,24 +152,22 @@ def claim_key(business: str, token: str) -> str:
     return f"{CLAIM_KEY_PREFIX}{business}:{token}"
 
 
-class PeriodicWakeupHeartbeat:
-    def __init__(self, lease: PeriodicWakeupLease, business: str, token: str):
-        self.lease = lease
-        self.business = business
-        self.token = token
+class WakeupHeartbeat:
+    def __init__(self, ttl: int, renew: Callable[[], bool]):
+        self.interval = max(1, ttl // 3)
+        self.renew = renew
         self.deadline = monotonic() + MAX_HEARTBEAT_SECONDS
         self.stop_event = Event()
-        self.thread = Thread(target=self._run, name="periodic-wakeup-lease", daemon=True)
+        self.thread = Thread(target=self._run, name="wakeup-lease", daemon=True)
         self.thread.start()
 
     def _run(self):
-        interval = max(1, self.lease.ttl // 3)
         while True:
             remaining = self.deadline - monotonic()
-            if remaining <= 0 or self.stop_event.wait(min(interval, remaining)):
+            if remaining <= 0 or self.stop_event.wait(min(self.interval, remaining)):
                 return
             try:
-                if not self.lease.renew(self.business, self.token):
+                if not self.renew():
                     return
             except RedisError:
                 continue
@@ -136,6 +190,43 @@ class PeriodicWakeupLease:
 
     def resume(self, business: str) -> None:
         self.redis.delete(stopped_key(business), fence_key(business))
+
+    def reserve_immediate(self, business: str, token: str) -> tuple[str, bool]:
+        selected, publish = self.redis.eval(
+            _RESERVE_IMMEDIATE,
+            3,
+            IMMEDIATE_KEY_PREFIX + business,
+            stopped_key(business),
+            fence_key(business),
+            token,
+            self.ttl,
+        )
+        return selected, bool(publish)
+
+    def claim_immediate(self, business: str, token: str) -> str | None:
+        owner = str(uuid7())
+        claimed = self.redis.eval(
+            _CLAIM_IMMEDIATE, 1, IMMEDIATE_KEY_PREFIX + business, token, owner, self.ttl
+        )
+        return owner if claimed else None
+
+    def immediate_heartbeat(self, business: str, owner: str) -> WakeupHeartbeat:
+        def renew():
+            return bool(
+                self.redis.eval(
+                    _RENEW_IMMEDIATE, 1, IMMEDIATE_KEY_PREFIX + business, owner, self.ttl
+                )
+            )
+
+        return WakeupHeartbeat(self.ttl, renew)
+
+    def finish_immediate(self, business: str, owner: str) -> str | None:
+        return self.redis.eval(
+            _FINISH_IMMEDIATE, 1, IMMEDIATE_KEY_PREFIX + business, owner, self.ttl
+        )
+
+    def cancel_immediate(self, business: str, token: str) -> None:
+        self.redis.eval(_CANCEL_IMMEDIATE, 1, IMMEDIATE_KEY_PREFIX + business, token)
 
     def stopped_token(self, business: str) -> str | None:
         return self.redis.get(stopped_key(business))
@@ -183,8 +274,8 @@ class PeriodicWakeupLease:
             )
         )
 
-    def heartbeat(self, business: str, token: str) -> PeriodicWakeupHeartbeat:
-        return PeriodicWakeupHeartbeat(self, business, token)
+    def heartbeat(self, business: str, token: str) -> WakeupHeartbeat:
+        return WakeupHeartbeat(self.ttl, partial(self.renew, business, token))
 
     def release(self, business: str, token: str, *, terminal: bool = False) -> bool:
         return bool(
