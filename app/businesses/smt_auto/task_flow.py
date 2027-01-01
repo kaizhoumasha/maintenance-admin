@@ -883,7 +883,7 @@ class TaskFlow:
         task = await session.get(AutoTask, task_id)
         if task is None:
             return "NOT_FOUND"
-        await lock_line(session, self.dispatch, task.work_line_id)
+        await lock_line(session, self.dispatch, task.work_line_id, task_id=task_id)
         await session.refresh(task)
         if task.status == "COMPLETED":
             return task.status

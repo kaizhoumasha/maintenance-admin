@@ -1,10 +1,12 @@
 """AUTO runtime and business-owned pending advancement."""
 
 import logging
+import random
 from contextlib import asynccontextmanager
 from time import perf_counter, time_ns
 
 from sqlalchemy import or_, select, text
+from sqlalchemy.exc import DBAPIError
 
 from app.businesses._components.bin_roller.ports import RollerWorkRef
 from app.businesses._components.bin_roller.service import ROLLER_SOURCES, BinRoller
@@ -19,6 +21,7 @@ from app.core.clock import unix_ms
 from app.diagnostics import log_exception
 from app.integrations.ecs_command import CommandOwner
 from app.models import WorkLine
+from app.reliable.lifecycle import database_failure_code
 
 from ._execution_facts import NeedsExceptionHandling, read_decision
 from .archive import RETENTION_MS, Archive
@@ -66,6 +69,12 @@ PLATE_MODELS = {
     "OUTBOUND_PLATE": AutoOutboundPlate,
     "OUTBOUND_REPORT": AutoOutboundPlate,
 }
+_BUSY_RETRY_MIN_MS = 250
+_BUSY_RETRY_MAX_MS = 750
+
+
+def _busy_retry_delay_ms() -> int:
+    return int(random.uniform(_BUSY_RETRY_MIN_MS, _BUSY_RETRY_MAX_MS))
 
 
 class AutoTaskQueue:
@@ -189,8 +198,20 @@ class SmtAutoService(AutoTaskService):
         )
 
     def _pending(self, now_ms, *, include_future_archive=False):
+        task_due = or_(AutoTask.next_check_at_ms.is_(None), AutoTask.next_check_at_ms <= now_ms)
+        bin_due = or_(
+            AutoBinWork.next_check_at_ms.is_(None), AutoBinWork.next_check_at_ms <= now_ms
+        )
+        inbound_plate_due = or_(
+            AutoInboundPlate.next_check_at_ms.is_(None), AutoInboundPlate.next_check_at_ms <= now_ms
+        )
+        outbound_plate_due = or_(
+            AutoOutboundPlate.next_check_at_ms.is_(None),
+            AutoOutboundPlate.next_check_at_ms <= now_ms,
+        )
         return {
             "TASK": select(AutoTask.task_id).where(
+                task_due,
                 or_(
                     AutoTask.status.in_(("QUEUED", "PREPARING", "EXECUTING")),
                     (AutoTask.status == "CANCELLED") & AutoTask.pending,
@@ -212,19 +233,24 @@ class SmtAutoService(AutoTaskService):
                         AutoTaskRequest.completion_result["result"].as_string() == "COMPLETED",
                     )
                     .exists(),
-                )
+                ),
             ),
-            "BIN": select(AutoBinWork.id).where(AutoBinWork.pending),
+            "BIN": select(AutoBinWork.id).where(AutoBinWork.pending, bin_due),
             "BIN_RELEASE_RESULT": select(AutoBinWork.id).where(
                 AutoBinWork.release_command_code.is_not(None),
                 AutoBinWork.release_consumed_at_ms.is_(None),
+                bin_due,
             ),
             "OUTBOUND_FACE": select(AutoOutboundSourceMember.id).where(
                 AutoOutboundSourceMember.arrived_at_ms.is_not(None),
                 AutoOutboundSourceMember.terminal_basis.is_(None),
             ),
-            "INBOUND_PLATE": select(AutoInboundPlate.id).where(AutoInboundPlate.pending),
-            "OUTBOUND_PLATE": select(AutoOutboundPlate.id).where(AutoOutboundPlate.pending),
+            "INBOUND_PLATE": select(AutoInboundPlate.id).where(
+                AutoInboundPlate.pending, inbound_plate_due
+            ),
+            "OUTBOUND_PLATE": select(AutoOutboundPlate.id).where(
+                AutoOutboundPlate.pending, outbound_plate_due
+            ),
             "INBOUND_REPORT": select(AutoInboundPlate.id).where(
                 AutoInboundPlate.report_message_id.is_not(None),
                 AutoInboundPlate.report_consumed_at_ms.is_(None),
@@ -280,6 +306,7 @@ class SmtAutoService(AutoTaskService):
                     kind, operation_id, now_ms=now_ms, operation=operation, timing=timing
                 )
             except WorkLineBusy:
+                await self._defer_busy(kind, operation_id, now_ms)
                 return 0
             if outcome is not None:
                 return int(not isinstance(outcome, str))
@@ -318,6 +345,7 @@ class SmtAutoService(AutoTaskService):
                             else:
                                 await self.advance(kind, record_id, now_ms=now_ms)
                         except WorkLineBusy:
+                            await self._defer_busy(kind, record_id, now_ms)
                             pass
                         except Exception as error:
                             log_exception(
@@ -331,6 +359,34 @@ class SmtAutoService(AutoTaskService):
                         total += 1
                         preceding_ms += (perf_counter() - started) * 1000
             return total
+
+    async def _defer_busy(self, kind, record_id, now_ms):
+        model = {
+            "TASK": AutoTask,
+            "BIN": AutoBinWork,
+            "INBOUND_PLATE": AutoInboundPlate,
+            "OUTBOUND_PLATE": AutoOutboundPlate,
+        }.get(kind)
+        factory = getattr(getattr(self, "capabilities", None), "session_factory", None)
+        if model is None or factory is None:
+            return
+        identity = AutoTask.task_id if model is AutoTask else model.id
+        try:
+            async with factory() as session, session.begin():
+                if not hasattr(session, "scalar"):
+                    return
+                row = await session.scalar(
+                    select(model).where(identity == record_id).with_for_update(nowait=True)
+                )
+                if row is None or not getattr(row, "pending", False):
+                    return
+                next_check = now_ms + _busy_retry_delay_ms()
+                if row.next_check_at_ms is None or row.next_check_at_ms < next_check:
+                    row.next_check_at_ms = next_check
+        except DBAPIError as error:
+            if database_failure_code(error) == "55P03":
+                return
+            raise
 
     async def _capture(self, snapshot, pending, queries):
         for kind, query in queries.items():
@@ -466,6 +522,11 @@ class SmtAutoService(AutoTaskService):
             work = await session.get(AutoBinWork, record_id)
             if work is None:
                 return "NOT_FOUND"
+            next_check_at_ms = getattr(work, "next_check_at_ms", None)
+            if next_check_at_ms is not None:
+                if next_check_at_ms > now_ms:
+                    return "WAITING"
+                work.next_check_at_ms = None
             await lock_workline(session, work.work_line_id, nowait=nowait)
             return await self.task_flow.consume_release(
                 session, work_line_id=work.work_line_id, arrival_id=work.arrival_id, now_ms=now_ms
@@ -523,6 +584,7 @@ class SmtAutoService(AutoTaskService):
         model = {
             "TASK": AutoTask,
             "BIN": AutoBinWork,
+            "BIN_RELEASE_RESULT": AutoBinWork,
             "OUTBOUND_FACE": AutoOutboundSourceMember,
             "CORRECT_RETURN_FACE_READY": AutoOutboundSourceMember,
             **PLATE_MODELS,
@@ -535,6 +597,12 @@ class SmtAutoService(AutoTaskService):
         task = await session.get(AutoTask, subject.task_id) if subject.task_id else None
         if task is None and kind != "BIN":
             return None if kind == "CORRECT_RETURN_FACE_READY" else "NOT_FOUND"
+        check_owner = task if kind == "TASK" else subject
+        next_check_at_ms = getattr(check_owner, "next_check_at_ms", None)
+        if next_check_at_ms is not None:
+            if next_check_at_ms > now_ms:
+                return "WAITING"
+            check_owner.next_check_at_ms = None
         line_id = subject.work_line_id if kind == "BIN" else task.work_line_id
         if timing is not None:
             timing["work_line_id"] = line_id
@@ -546,7 +614,7 @@ class SmtAutoService(AutoTaskService):
             line_id,
             roller=self.roller,
             timing=timing,
-            task_id=task.task_id if kind == "OUTBOUND_PLATE" else None,
+            task_id=task.task_id if task is not None else None,
             nowait=nowait,
         )
         await session.refresh(subject)
@@ -588,11 +656,19 @@ class SmtAutoService(AutoTaskService):
             )
         if kind == "BIN":
             await self.work_plans.consume_bin(
-                session, work_line_id=line_id, arrival_id=subject.arrival_id, now_ms=now_ms
+                session,
+                work_line_id=line_id,
+                arrival_id=subject.arrival_id,
+                now_ms=now_ms,
+                task_id=task.task_id if task is not None else None,
             )
             if configured:
                 await self.work_plans.start_bin(
-                    session, work_line_id=line_id, arrival_id=subject.arrival_id, now_ms=now_ms
+                    session,
+                    work_line_id=line_id,
+                    arrival_id=subject.arrival_id,
+                    now_ms=now_ms,
+                    task_id=task.task_id if task is not None else None,
                 )
             if not configured and not (task is not None and task.status == "CANCELLED"):
                 return "WAITING"
@@ -610,7 +686,11 @@ class SmtAutoService(AutoTaskService):
             return "WAITING"
         if kind == "INBOUND_PLATE":
             return await self.inbound.advance(
-                session, work_line_id=line_id, plate_id=record_id, now_ms=now_ms
+                session,
+                work_line_id=line_id,
+                plate_id=record_id,
+                now_ms=now_ms,
+                task_id=task.task_id,
             )
         if timing is not None:
             original_put = subject.put_command_code

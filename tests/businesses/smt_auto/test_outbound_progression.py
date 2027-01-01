@@ -27,6 +27,31 @@ async def test_old_task_put_does_not_block_current_task_pick(decided_outbound):
     assert (allowed, handoff) == (True, None)
 
 
+async def test_plate_progression_passes_task_scope_to_admission_lock(decided_outbound, monkeypatch):
+    host = decided_outbound
+    from app.businesses.smt_auto.service import SmtAutoService
+
+    service = object.__new__(SmtAutoService)
+    service.dispatch = host.dispatch
+    service.roller = host.roller
+    service.outbound = SimpleNamespace(advance_locked=AsyncMock(return_value="ADVANCED"))
+    service._configured = AsyncMock(return_value=False)
+    captured = {}
+
+    async def lock_line(session, dispatch, work_line_id, **kwargs):
+        captured.update(work_line_id=work_line_id, **kwargs)
+        return {}
+
+    monkeypatch.setattr("app.businesses.smt_auto.service.lock_line", lock_line)
+    async with host.factory.begin() as session:
+        await service.advance_original(
+            session, "OUTBOUND_PLATE", host.plate_id, now_ms=60, nowait=True
+        )
+
+    assert captured["work_line_id"] == 1
+    assert captured["task_id"] == "t"
+
+
 async def test_material_decide_supplies_target_when_plan_has_no_target(decided_outbound):
     host = decided_outbound
     async with host.factory.begin() as session:

@@ -372,8 +372,8 @@ class Inbound:
                 return False
             round_ = previous
 
-    async def advance(self, session, *, work_line_id, plate_id, now_ms):
-        bindings = await lock_line(session, self.dispatch, work_line_id)
+    async def advance(self, session, *, work_line_id, plate_id, now_ms, task_id=None):
+        bindings = await lock_line(session, self.dispatch, work_line_id, task_id=task_id)
         plate = await session.get(AutoInboundPlate, plate_id)
         if plate is None:
             return None

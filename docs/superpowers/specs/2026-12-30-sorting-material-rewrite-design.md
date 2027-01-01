@@ -39,7 +39,19 @@
 
 请求共同包含任务身份、扫码条码、扫码时间和 `thickness_mm`。putaway 额外包含目标 BIN、实际来源和 `source_racks[]`。outbound BIN 包含 `bin_code + cell_id`。outbound RackSlot 包含 `rack_id + rack_face + slot_id`。
 
-### 2.2 联调服务器历史数据快照
+### 2.2 正式 wire 和 payload 冻结
+
+重构只改变 WES 内部持久化、状态机、调度和并发实现，不改变已经与 WMS、ECS 确定的正式 wire/payload。以下内容必须保持原样。
+
+- operation 名称、HTTP endpoint、envelope、`operation_id`、时间字段和 ACK 分类。
+- 三类 `material.decide` 的请求字段、字段名、字段类型、必填性、数组结构和额外字段处理规则。
+- `work_plan`、`empty_decide`、movement report、task prepare、completion confirm 的正式 payload。
+- ECS command/result 的 `task_type`、`command_code`、`call_key`、设备参数、Result data 结构和成功数量约束。
+- ECS/WMS 已确定的 `next_source_action`、`target_locator`、`ng_locator`、`source_disposition` 和扫码事件字段。
+
+WES 可以改变内部路由。例如 outbound `BARCODE_INVALID` 继续接收现有 `REJECT` wire，并在内部按既定 NG 流程执行。它不能通过新增字段、改名字段、改变枚举、改变必填性或要求 WMS/ECS 发送新 payload 来实现该行为。无法用现有正式 payload 表达的行为必须先作为兼容性问题登记，不能在重构中擅自扩展协议。
+
+### 2.3 联调服务器历史数据快照
 
 只读核查得到的 operation 记录数量如下。
 
@@ -110,7 +122,7 @@ JSON 只用于以下内容。
 1. 用一条清晰的数据链表达计划货架面、真实 BIN 和物料执行。
 2. 让三类 `material.decide` 共享相同的授权、执行、报告和收口机制。
 3. 保留并且只消费一次 `next_source_action`。
-4. 将 outbound `BARCODE_INVALID` 固定为 NG 流程。
+4. 在不改变既有 wire/payload 的前提下，将 outbound `BARCODE_INVALID` 的内部执行固定为 NG 流程。
 5. 让父级取消不伪造物理完成，也不阻塞已在途证据消费。
 6. 让每个业务状态都能回溯到 WMS、ECS 或 movement report 的显式证据。
 7. 允许同一任务在不同 `plan_revision` 中再次出现同一货架面或同一 BIN，但同一 `plan_revision` 不重复创建同一个 BIN work。
@@ -328,6 +340,7 @@ JSON 只用于以下内容。
 索引如下。
 
 - `(task_id, plan_revision, status)`
+- `(task_id, pending, next_check_at_ms, rack_assignment_id)`
 - `(work_line_id, status, pending, next_check_at_ms)`
 - `(rack_id, rack_face, status)`
 
@@ -376,6 +389,12 @@ JSON 只用于以下内容。
 唯一约束如下。`UNIQUE(work_line_id, arrival_id)` 保证物理 arrival 幂等。已关联 task 的 BIN 另有部分唯一约束 `UNIQUE(task_id, plan_revision, bin_code)` 和 `UNIQUE(task_id, plan_revision, bin_member_ref)`，防止同一计划版本重复创建 BIN member。
 
 约束要求 `association=TASK` 时 `task_id`、`plan_revision`、`sorting_rack_id`、`bin_member_ref` 和 `bin_code` 都非空。`NO_TASK`、`EXCEPTION` 只记录物理 arrival 和异常依据，不得被物料流程当作 WMS BIN member。
+
+索引如下。
+
+- `(task_id, plan_revision, status)`，只用于已关联 task 的 BIN work。
+- `(task_id, pending, next_check_at_ms, sorting_bin_id)`。
+- `(work_line_id, status, pending, next_check_at_ms)`，仅用于物理 arrival 和跨 task 的受控恢复检查。
 
 状态规则如下。
 
@@ -552,10 +571,10 @@ ACK、command 创建、transport 创建、设备 online、预计到位都不能�
 推荐索引如下。
 
 - `(task_id, plan_revision, flow_kind, business_status)`
-- `(pending, next_check_at_ms, material_id)`
-- `(source_kind, source_rack_id, source_bin_code, source_cell_id)`
-- `(decision_state, decision_next_eligible_at_ms)`
-- `(report_state, pending, next_check_at_ms)`
+- `(task_id, pending, next_check_at_ms, material_id)`
+- `(task_id, source_kind, source_rack_id, source_bin_code, source_cell_id)`
+- `(task_id, decision_state, decision_next_eligible_at_ms)`
+- `(task_id, report_state, pending, next_check_at_ms)`
 - `(flow_kind, execution_state, pick_state, put_state)`
 
 推荐唯一约束如下。
@@ -628,7 +647,7 @@ outbound.rackslot.material.decide@v1
 - `UNIQUE(task_id, purpose, stage_key, round_no)`。
 - 同一 `task_id + purpose + stage_key` 最多一个 `unresolved` round。
 - `(task_id, subject_kind, stage_key, round_no DESC)`。
-- `(unresolved, next_eligible_at_ms, decision_round_id)`。
+- `(task_id, unresolved, next_eligible_at_ms, decision_round_id)`。
 
 WMS 的 `operation_id` 是 WMS 请求幂等 identity，不使用第一阶段 PICK 的 `command_code` 作为 material.decide 主键。PICK command、PUT command、WMS operation 和本地 material 各自保留身份，通过显式外键或引用关联。
 
@@ -690,7 +709,9 @@ retry_after_ms?
 
 完整原文保存在 `sorting_decision_rounds.response_snapshot`。putaway 的 `target` 和 `next_source_action` 结构与 outbound 的 `target_locator` 不同，不能互相套用。RackSlot 的源身份和 outbound BIN 的 `bin_code/cell_id` 也不能互相填充。
 
-当前正式文档把 outbound `BARCODE_INVALID` 描述为重新扫码。该规则已被本 SPEC 的冻结决策替代。实现新 schema 和新服务时，WMS/ECS 契约必须同步改为 outbound `BARCODE_INVALID -> REJECT -> NG PUT -> outbound movement_report`，不能保留旧分支。
+每个 operation 使用自己的 request/response adapter。adapter 必须对正式字段做类型和分支校验，保留原始 snapshot，并把参与内部路由的已知字段投影到明确列。未知额外字段按现有正式契约忽略其业务含义，但不得因为通用模型的 `extra="ignore"` 丢失原始 snapshot，也不得把一个方向的字段静默投影到另一个方向。`business_exception_code` 既要保留在 snapshot，也要在正式响应提供时投影到 `sorting_materials.business_exception_code`。
+
+当前正式文档把 outbound `BARCODE_INVALID` 描述为重新扫码。本 SPEC 冻结的是 WES 内部执行策略，不能改动现有 WMS/ECS wire/payload。实现新 schema 和新服务时，继续使用现有 `REJECT` response 和既有字段，在 WES 内部将 outbound `BARCODE_INVALID` 路由为 `NG PUT -> outbound movement_report`。如果现有 response 无法可靠识别该分支，必须保持原重扫行为并单独走协议变更流程。
 
 ### 7.4 外部 operation 的业务主体
 
@@ -820,7 +841,7 @@ SCAN2 release 的成功消费是唯一的 BIN 业务完成转换。SCAN3/SCAN4 �
 
 ### 9.4 outbound `BARCODE_INVALID`
 
-- 写入当前 material 的 `business_exception_code=BARCODE_INVALID`。
+- 从既有 WMS `REJECT` response snapshot 读取已经定义的异常标识，并在内部记录 `business_exception_code=BARCODE_INVALID`。不得为此向正式 response 增加字段或改变字段必填性。
 - 以 `REJECT` 进入 NG 目标。
 - 不创建第二个 material，不重做 PICK，不等待第二次扫码。
 - NG PUT 成功后发送 outbound movement report。
@@ -858,9 +879,33 @@ SCAN2 release 的成功消费是唯一的 BIN 业务完成转换。SCAN3/SCAN4 �
 - worker 崩溃、Redis 短暂失败或 periodic lease 超时不能丢失数据库中的 `pending`。60 秒 recheck 负责恢复被错误停发的 business。
 - periodic terminal 只有在数据库 pending 扫描、RackDispatch pending（包括 `DEPARTURE_SUBMISSION_EXPIRED` 的恢复检查）、BinRoller pending 和未消费平台证据都为空时才能停发。离场提交暂停后，恢复条件必须重新从原始 RackDispatch job/action 读取，不能新建一条替代 job。
 
-业务事务按仓库已有锁序执行。需要物理推进的写事务在第一条 SQL 前设置 `SERIALIZABLE`，只读候选扫描和 SCAN2 release 使用 `REPEATABLE READ`。锁顺序固定为 WorkLine、按 ID 排序的 Devices、按 ID 排序的 RackJobs、按固定类型和主键排序的业务主体、按 ID 排序的 RackActions，最后写入当前 material 或 round。`40001` 包括 commit 阶段都必须在新的 session 中完整重试，最多三次。
+业务事务按仓库已有锁序执行。需要物理推进的短写事务在第一条 SQL 前设置 `SERIALIZABLE`，只读候选扫描优先使用索引覆盖的 `READ COMMITTED`，需要一致证据快照的 SCAN2 release 和只读快照使用 `REPEATABLE READ`。不能把 WMS/ECS/Transport 网络等待、序列化请求或响应解析放在持有 WorkLine、Device、RackDispatch 或业务行锁的事务中。锁顺序固定为 WorkLine、按 ID 排序的 Devices、按 ID 排序的 RackJobs、按固定类型和主键排序的业务主体、按 ID 排序的 RackActions，最后写入当前 material 或 round。
+
+`40001` 包括 commit 阶段都必须在新的 session 中完整重试，最多三次。重试必须保留原 operation、operation_id、call_key、command_code 和 outbox identity，并使用有限指数退避和随机抖动，退避上限由运行时配置固定，不能无限等待或现场重建身份。`55P03` 表示短时物理资源繁忙，不是业务失败。捕获后必须回滚当前事务、保留 `pending`，写入带抖动的 `next_check_at_ms` 并重新入队或等待下一轮，不能把 task、material 或证据置为 `FAILED`，也不能在同一会话继续执行。
 
 新业务必须通过 `BinRoller` 和 `RackDispatch` 的公开 port 读写物理事实，不直接查询或写组件内部表。ECS 负责设备、货架和传输安全锁，WES 只登记业务授权和证据引用。
+
+### 11.0.1 任务级隔离和候选扫描
+
+所有新业务表都必须带 `task_id`，唯一例外是尚未绑定任务的物理 arrival，其 `task_id` 允许为空。任何候选查询、更新、pending sweep 和回调关联都必须先按明确的 `task_id`、主体 identity 或 operation identity 过滤，禁止按“最近 task”“工作线唯一 task”“最近 BIN code”猜测归属。外部回调必须从不可变 operation identity 解析 task_id，再读取该 task 的行。
+
+business-level wakeup、Redis lease 和 Beat fallback 继续沿用近期实现，但它们只负责合并唤醒和发现有限候选页，不能把整条工作线的业务行放进一个长事务。候选页提交后，按 task_id 分区执行短事务，每个 work item 使用独立 session 和自身行/identity claim。task 聚合状态变更才短时锁定 task 行，不能用 task-wide lock 串行化同一 task 的所有 material。不同 task 可以并行推进，同一 task 的不同 material 也可以并行推进。相同 material、相同 BIN member、相同 rack member 的消费仍由唯一键和短事务锁保证幂等。
+
+候选扫描使用 `(task_id, pending, next_check_at_ms, <主键>)` 及对应的 operation/状态索引，采用分页和 `SKIP LOCKED` 只跳过当前被其他 worker 处理的业务候选，不把跳过视为失败。终态 task 从候选集合排除，但其未决物理证据仍按原 identity 消费。旧 task 的 unresolved 行不得阻塞新 task 的 WMS material decide 或 ECS intent。只有 RackDispatch、BinRoller、WorkLine 或 Device 明确返回的实际物理 `BUSY/WAIT` 才能延迟新 task，延迟必须是可重试的 pending，而不是旧业务状态造成的资格拒绝。
+
+### 11.0.2 双机械臂流水
+
+在 ECS command contract 允许两个 command 同时存在的前提下，物料 N 到达扫码平台并保存扫码事实后，WES 可以并行推进以下两条独立链路。
+
+```text
+物料 N 到达 SCAN_PLATFORM
+  ├─ 请求 N 的 material.decide；收到 ACCEPT/REJECT 后登记并下发 N 的 PUT 或 NG PUT
+  └─ 同时请求下一来源的 WORK_PLAN；取得 READY 后登记并下发物料 N+1 的 PICK
+```
+
+PICK 与 PUT 使用不同的 command identity、`call_key` 和 evidence 引用。N+1 的 PICK 不得等待 N 的 PUT Result 或 movement report，N 的 PUT 也不得复用 N+1 的来源参数。`next_source_action` 仍是 putaway 的一次性授权，必须原子消费，不能因为并发提前消费或重复消费。WES 只负责授权、身份、状态和证据，ECS/PLC 负责防呆、防撞和底层互锁。
+
+每个 material 行只允许自身 PICK 先到达扫码平台，再由自身 material.decide 授权 PUT。任务级“当前 material”单槽、全局 material 锁或“上一盘完成后才能请求下一盘”的前置条件都禁止。若某个 ECS command contract 不允许 PICK 和 PUT 同时在途，必须在实施前登记为物理契约阻塞点，不能由 WES 伪造并发支持。
 
 ### 11.1 幂等键
 
@@ -915,20 +960,19 @@ SCAN2 release 的成功消费是唯一的 BIN 业务完成转换。SCAN3/SCAN4 �
 
 本次没有兼容迁移。迁移目标是一个干净的新运行时。
 
-:codex-annotation{index="1" id="8a579649-5816-419e-8e5f-441a4cd2a370"}
-
 ### 13.1 发布步骤
 
 1. 停止旧 API、worker、beat，禁止旧代码继续写入。
 2. 对联调数据库做完整备份，并核对备份可读性。
-3. 确认 callback receipt、reliable outbox、ECS Result、WMS response、Transport/RackDispatch evidence 已进入停机窗口，且没有仍需被旧进程消费的外部消息。
-4. 优先使用全新数据库或与旧数据完全隔离的新 schema。新 schema 只创建本 SPEC 的表和明确需要的外部 evidence 引用。
-5. 如果联调环境必须复用原数据库，只能执行带 owner scope、allowlist 和 retention hold 检查的清理脚本。`sorting_task`、callback receipt、reliable message、ECS/WMS/Transport evidence 等共享表禁止直接 `TRUNCATE`，禁止删除仍被任何未解决 command、result、report、RackDispatch action 或 retention hold 引用的行。
-6. 执行全新 Alembic migration，目标为唯一 head。清理脚本和 migration 必须在事务中先做前置计数、删除后计数和引用完整性检查，任一步失败都回滚并禁止启动新服务。
-7. 启动新 API、worker、beat。
-8. 检查 Alembic head、API `/ready`、worker ping、periodic wakeup lease 和 pending 扫描器。
-9. 只通过正式入口创建新任务，不导入旧任务、不回填旧计划、不恢复旧 command/result/report。
-10. 按第 14 节验收新链路。
+3. 只读核对当前所有 `sorting_tasks` 都处于 `COMPLETED` 或 `CANCELLED`，且 `pending=false`、没有未解决 task request、ECS/WMS/Transport evidence、RackDispatch action 或 BinRoller arrival。只要存在一个非终态或未解决外部义务，停止切换，不创建新 schema。
+4. 确认 callback receipt、reliable outbox、ECS Result、WMS response、Transport/RackDispatch evidence 已进入停机窗口，且没有仍需被旧进程消费的外部消息。
+5. 优先使用全新数据库或与旧数据完全隔离的新 schema。新 schema 只创建本 SPEC 的表和明确需要的外部 evidence 引用。
+6. 如果联调环境必须复用原数据库，只能执行带 owner scope、allowlist 和 retention hold 检查的清理脚本。`sorting_task`、callback receipt、reliable message、ECS/WMS/Transport evidence 等共享表禁止直接 `TRUNCATE`，禁止删除仍被任何未解决 command、result、report、RackDispatch action 或 retention hold 引用的行。
+7. 执行全新 Alembic migration，目标为唯一 head。清理脚本和 migration 必须在事务中先做前置计数、删除后计数和引用完整性检查，任一步失败都回滚并禁止启动新服务。
+8. 启动新 API、worker、beat。
+9. 检查 Alembic head、API `/ready`、worker ping、periodic wakeup lease 和 pending 扫描器。
+10. 只通过正式入口创建新任务，不导入旧任务、不回填旧计划、不恢复旧 command/result/report。
+11. 按第 14 节验收新链路。
 
 ### 13.2 明确禁止
 
@@ -992,18 +1036,27 @@ SCAN2 release 的成功消费是唯一的 BIN 业务完成转换。SCAN3/SCAN4 �
 - API `/ready` 正常，worker ping 正常，Alembic 只有一个 head。
 - 新任务的第一条链路可以从 plan_delta 开始，不依赖旧记录。
 
+### 14.7 性能和并发
+
+- 两个不同 `task_id` 的 pending work 可以同时推进，一个 task 的 `55P03` 或 `40001` 不会把另一个 task 标为失败或阻塞其 WMS/ECS intent。
+- pending 扫描按 task 和有限分页执行，不扫描并锁定整条工作线的历史 detail rows；查询计划命中 task-scoped index。
+- `40001` 重试使用新 session、原 identity 和有上限的 jitter，`55P03` 只产生可重试 pending，不产生业务失败。
+- 物料 N 到达扫码平台后，N 的 material.decide/PUT 与 N+1 的 WORK_PLAN/PICK 可以同时在途；两套 ECS command identity、Result 和证据互不覆盖。
+- 任一 WMS/ECS/Transport 网络慢或失败时，数据库物理资源锁已释放，重试只恢复原 pending work。
+
 ## 15. 实施顺序
 
 1. 建立新业务 schema、约束、索引和平台 evidence 引用。
 2. 实现任务和 `sorting_racks` 写入。
 3. 实现货架到位后的 `bin.inbound_batch` 消费和 `sorting_bins`。
 4. 实现 SCAN2 release 到 BIN `COMPLETED`。
-5. 实现统一 material executor 和 decision round。
-6. 分别接入 putaway、outbound BIN、outbound RackSlot 的请求/响应适配器。
-7. 实现 ECS PICK/PUT result 消费和 movement report。
-8. 实现 `next_source_action` 原子消费。
-9. 实现父级取消的停止新动作、继续消费在途证据和最终收口。
-10. 执行单元、集成、联调和物理现场验收。
+5. 实现 task-scoped pending scan、短事务锁边界、40001/55P03 恢复和有限并发执行器。
+6. 实现统一 material executor 和 decision round。
+7. 分别接入 putaway、outbound BIN、outbound RackSlot 的请求/响应适配器。
+8. 实现 ECS PICK/PUT result 消费、双机械臂流水和 movement report。
+9. 实现 `next_source_action` 原子消费。
+10. 实现父级取消的停止新动作、继续消费在途证据和最终收口。
+11. 执行单元、集成、联调和物理现场验收。
 
 每一步都必须先有行为测试，再接入下一层。实现过程中不得为了兼容旧任务而增加分支、旧表读路径或双写路径。
 
@@ -1011,7 +1064,7 @@ SCAN2 release 的成功消费是唯一的 BIN 业务完成转换。SCAN3/SCAN4 �
 
 以下不是本 SPEC 的业务未决项，但在编码前必须落实为契约或测试。
 
-1. 当前文档中的 outbound `BARCODE_INVALID` 仍是重扫描述，实施前必须把 WMS/ECS 联调契约改成 NG，并明确 `business_exception_code` 的传递位置。
+1. 当前正式文档仍描述 outbound `BARCODE_INVALID` 的重扫路径。重构不能修改该正式 wire/payload。实现前必须确认现有 REJECT response 已包含足够的既有字段，WES 仅在内部把该结果路由到 NG。若现有 payload 无法无损区分该分支，先保留原行为并提交协议兼容变更，不能在本次重构中添加字段。
 2. 三类决定的响应结构不同，适配器不能共享一个会丢失字段的 Pydantic response model。共享的是生命周期和投影协议。
 3. 当前历史没有 putaway 和 RackSlot 决定样本，首次联调必须把完整 request/response 快照纳入验收证据。
 4. movement report 的 operation identity 必须由各自 WMS 契约提供，不能复用第一阶段 PICK `command_code`。
@@ -1021,3 +1074,37 @@ SCAN2 release 的成功消费是唯一的 BIN 业务完成转换。SCAN3/SCAN4 �
 ## 17. 结论
 
 新系统以 `sorting_racks -> sorting_bins -> sorting_materials -> sorting_decision_rounds` 作为核心业务链，以平台 ECS/WMS evidence 作为外部交互证据。三类 material.decide 共用执行主体，保留自身请求和响应差异。`next_source_action` 是一次性授权，必须原子消费。outbound `BARCODE_INVALID` 进入 NG。父级取消独立记录，不伪造物理完成。旧数据清理后从空 schema 开始，旧任务不恢复、不继续，后续联调只验证新链路。
+
+## GSTACK REVIEW REPORT
+
+审查目标是本文件，基线为 `origin/develop` / `HEAD=2a06bbf`。审查范围覆盖当前 SMT-AUTO 事务、锁、pending progression、三类 material.decide adapter、现有集成契约以及本 SPEC 的数据模型、状态机、并发和发布步骤。没有修改业务代码，没有运行 migration，没有访问或修改数据库。
+
+### Findings
+
+| Review | Trigger | Why | Runs | Status | Findings |
+|---|---|---|---:|---|---|
+| Architecture | 任务级隔离和双臂流水 | 原方案需要明确旧 task 不阻塞新 task，以及 N/N+1 的并发边界 | 1 | RESOLVED | 已加入 task-scoped candidate scan、短事务、task-level lease、55P03 重入队和双机械臂流水约束 |
+| Code Quality | `app/businesses/smt_auto/locking.py:121-143` | 当前 `task_id` 缺省时会锁定工作线下多个 task 的业务行，重写若复用此模式会扩大锁范围 | 1 | RESOLVED IN SPEC | SPEC 明确禁止按整条工作线锁 detail rows，要求先按 task_id 分页并独立 session 执行 |
+| Performance | `app/tasks/business_tasks.py:75-120`、`app/businesses/smt_auto/transactions.py:37-106` | 当前 progression advisory lock 包住完整扫描，物理推进默认 SERIALIZABLE，且 40001 重试无 jitter，无法直接满足跨 task 并行和低冲突目标 | 1 | RESOLVED IN SPEC | SPEC 保留现有 wakeup/lease，但要求 advisory lock 只保护有限候选发现，物理推进按 task 分区，SERIALIZABLE 仅用于必要短事务，重试使用有上限 jitter |
+| Test gaps | `app/businesses/smt_auto/locking.py:34-43`、`app/businesses/smt_auto/service.py:279-283` | 现有 55P03 转成 `WorkLineBusy` 后会跳过本轮，重写必须证明它保留 pending 并在后续重试，不得变成业务失败 | 1 | RESOLVED IN SPEC | 已加入 55P03 的回滚、next_check、重入队和跨 task 不阻塞验收场景 |
+| Contract compatibility | `app/businesses/smt_auto/outbound_contracts.py:62-71,97-105` | 正式 response 示例含 `business_exception_code`，当前模型未显式声明且 `extra="ignore"`，直接复用会丢失 outbound BARCODE_INVALID 的内部路由依据 | 1 | RESOLVED IN SPEC | 已要求按 operation 使用独立 adapter，保留原 snapshot，并把已知字段投影到明确列，不改变 wire/payload |
+
+### Code evidence quotes
+
+- 锁范围：`app/businesses/smt_auto/locking.py:121-124` contains `task_scope = select(AutoTask.task_id).where(AutoTask.work_line_id == work_line_id)` followed by the optional task filter. `app/businesses/smt_auto/locking.py:137-143` then locks each model for the resulting task set.
+- progression guard：`app/tasks/business_tasks.py:116-120` calls `async with _scan_guard(...)` and then constructs the runtime inside that guard, so the progression implementation decides how long the advisory lock is held.
+- isolation and retry：`app/businesses/smt_auto/transactions.py:55-65` selects `"SERIALIZABLE"` for every kind outside the explicit read/report set. `app/businesses/smt_auto/transactions.py:103-106` retries only when `database_failure_code(error) == "40001"`, with no backoff in this layer.
+- response loss risk：`app/businesses/smt_auto/outbound_contracts.py:62-71` defines `BinReject` and `RackReject` without a `business_exception_code` field. `app/businesses/smt_auto/outbound_contracts.py:97-105` validates with `extra="ignore"`, so the raw input must be retained separately if that field is needed for routing.
+
+### Evidence and implementation gates
+
+- 当前代码确实存在工作线范围的锁和 business-level progression guard。它们是重写时需要避免的实现模式，不代表新 SPEC 允许继续沿用。
+- 当前正式文档和 response 示例包含 `business_exception_code`。实施时必须用真实 response snapshot 验证适配器可以读取该字段，不能只验证 Pydantic 分支是否通过。
+- 必须在 ECS/ECS mock 的正式 command contract 上验证 PICK 与 PUT 可以同时在途。若契约不允许，双臂并发目标在物理契约层阻塞，不能由 WES 伪造。
+- 新数据库切换继续以所有现有 sorting task 已为 `COMPLETED` 或 `CANCELLED`，且没有未解决外部义务为硬前置条件。
+
+### Verdict
+
+**VERDICT: SPEC 可进入实现准备，先按本审查中新增的性能、隔离、适配和并发约束建立测试清单。**
+
+NO UNRESOLVED DECISIONS

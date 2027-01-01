@@ -218,6 +218,105 @@ async def test_sweep_skips_workline_busy_and_continues(monkeypatch):
     assert calls == ["busy", "ready"]
 
 
+async def test_busy_pending_is_not_failed_and_can_be_retried_after_contention(monkeypatch):
+    service = _service_for_pending_test()
+    service._pending = lambda _now_ms: {}
+
+    class SnapshotSession:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return False
+
+        def get_bind(self):
+            return SimpleNamespace(dialect=SimpleNamespace(name="sqlite"))
+
+        @asynccontextmanager
+        async def begin(self):
+            yield
+
+    service.capabilities = SimpleNamespace(session_factory=SnapshotSession)
+
+    async def runnable_auto_ids(*args, **kwargs):
+        return ()
+
+    service.dispatch = SimpleNamespace(runnable_auto_ids=runnable_auto_ids)
+    monkeypatch.setattr(service_module, "ROLLER_KINDS", ())
+    monkeypatch.setattr(service_module, "RACK_SOURCES", ())
+
+    class Snapshot:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+        def rewind(self):
+            return None
+
+        def kinds(self):
+            return ("BIN",)
+
+        def read_batch(self, kind, limit):
+            if not hasattr(self, "read"):
+                self.read = True
+                return ("bin-1",)
+            return ()
+
+    monkeypatch.setattr(service_module, "PendingSnapshot", Snapshot)
+    attempts = []
+
+    async def advance(kind, record_id, **kwargs):
+        attempts.append(record_id)
+        if len(attempts) == 1:
+            raise WorkLineBusy(5)
+        return "ADVANCED"
+
+    service.advance = advance
+    assert await service.scan_pending() == 1
+    assert attempts == ["bin-1"]
+
+    # A later Beat/sweep sees the same pending identity and can make progress.
+    assert await service.scan_pending() == 1
+    assert attempts == ["bin-1", "bin-1"]
+
+
+@pytest.mark.parametrize("auto_receiver", ["sqlite"], indirect=True)
+async def test_busy_defer_persists_only_the_pending_identity_and_is_due_later(
+    auto_receiver, monkeypatch
+):
+    from app.businesses.smt_auto.service import SmtAutoService
+
+    flow = auto_receiver
+    async with flow.factory.begin() as setup:
+        work = AutoBinWork(
+            work_line_id=flow.line_id,
+            arrival_id="busy-arrival",
+            device_code="scan2",
+            raw_bin_code="BIN-C",
+            bin_code="BIN",
+            scanned_at=1,
+            association="TASK",
+            pending=True,
+        )
+        setup.add(work)
+        await setup.flush()
+        work_id = work.id
+
+    service = object.__new__(SmtAutoService)
+    service.capabilities = SimpleNamespace(session_factory=flow.factory)
+    monkeypatch.setattr(service_module.random, "uniform", lambda _start, _stop: 300)
+    await service._defer_busy("BIN", work_id, 1000)
+
+    async with flow.factory.begin() as verify:
+        row = await verify.get(AutoBinWork, work_id)
+        assert row.pending is True
+        assert row.next_check_at_ms == 1300
+        assert not (await verify.scalars(service._pending(1299)["BIN"])).all()
+        assert (await verify.scalars(service._pending(1300)["BIN"])).all() == [work_id]
+
+
 async def test_report_progressions_lock_workline_nowait_before_consuming(monkeypatch):
     service = object.__new__(service_module.SmtAutoService)
     calls = []

@@ -803,6 +803,8 @@ async def test_put_ack_keeps_successor_runnable_until_pick_handoff(decided_outbo
     async with host.factory.begin() as session:
         second = await host.outbound.advance(session, work_line_id=1, plate_id=second.id, now_ms=80)
         assert second.source_arrival_snapshot["pick_command"]["platform_handoff"]["code"] == put
+        assert second.pick_command_code != put
+        assert (await session.get(AutoOutboundPlate, host.plate_id)).put_result_ref is None
     await host.arm_ack(second.pick_command_code)
     assert await check()
     async with host.factory.begin() as session:

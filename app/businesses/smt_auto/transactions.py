@@ -1,6 +1,8 @@
 """Independent AUTO transactions with bounded whole-transaction retries."""
 
+import asyncio
 import logging
+import random
 from time import perf_counter
 
 from sqlalchemy.exc import DBAPIError
@@ -12,6 +14,14 @@ from app.reliable.lifecycle import EvidencePersistenceError, database_failure_co
 from .task_service import AutoTaskService
 
 logger = logging.getLogger(__name__)
+
+_RETRY_BASE_MS = 25
+_RETRY_MAX_MS = 100
+
+
+def _retry_delay_ms(attempt: int) -> float:
+    base = min(_RETRY_MAX_MS, _RETRY_BASE_MS * (2**attempt))
+    return min(_RETRY_MAX_MS, base + random.uniform(0, base))
 
 
 class AutoS1Transactions:
@@ -150,6 +160,10 @@ class AutoS1Transactions:
             if metrics is not None:
                 elapsed_ms = (perf_counter() - started) * 1000
                 retry_elapsed_ms += elapsed_ms
+            delay_ms = _retry_delay_ms(attempt)
+            await asyncio.sleep(delay_ms / 1000)
+            retry_elapsed_ms += delay_ms
+            if metrics is not None:
                 logger.info(
                     "SMT AUTO outbound advance retry %s",
                     {
@@ -157,5 +171,6 @@ class AutoS1Transactions:
                         "attempt": attempt + 1,
                         "reason": retry,
                         "elapsed_ms": elapsed_ms,
+                        "delay_ms": delay_ms,
                     },
                 )

@@ -129,10 +129,11 @@ class WorkPlans:
         now_ms,
         trigger_plate_id=None,
         locked_bindings=None,
+        task_id=None,
     ):
         current_bindings = locked_bindings
         if current_bindings is None:
-            current_bindings = await self._lock_line(session, work_line_id)
+            current_bindings = await self._lock_line(session, work_line_id, task_id=task_id)
         subject = await session.scalar(
             select(AutoBinWork)
             .where(AutoBinWork.work_line_id == work_line_id, AutoBinWork.arrival_id == arrival_id)
@@ -278,8 +279,8 @@ class WorkPlans:
         await session.flush()
         return round_
 
-    async def consume_bin(self, session, *, work_line_id, arrival_id, now_ms):
-        await self._lock_line(session, work_line_id)
+    async def consume_bin(self, session, *, work_line_id, arrival_id, now_ms, task_id=None):
+        await self._lock_line(session, work_line_id, task_id=task_id)
         subject = await session.scalar(
             select(AutoBinWork)
             .where(AutoBinWork.work_line_id == work_line_id, AutoBinWork.arrival_id == arrival_id)
@@ -521,8 +522,8 @@ class WorkPlans:
                 return False
         return True
 
-    async def _lock_line(self, session, work_line_id):
-        return await lock_line(session, self.dispatch, work_line_id)
+    async def _lock_line(self, session, work_line_id, *, task_id=None):
+        return await lock_line(session, self.dispatch, work_line_id, task_id=task_id)
 
     async def _source(self, session, task, member, *, inbound, current_bindings):
         if self.dispatch is None or not member.rack_job_id or not member.preparation_action_id:
