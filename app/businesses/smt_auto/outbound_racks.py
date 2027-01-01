@@ -54,21 +54,22 @@ class OutboundRacks:
             )
         return job_id
 
+    async def _advance_pending_jobs(self, session, task, now_ms):
+        for job in await self.dispatch.jobs(
+            session,
+            work_line_id=task.work_line_id,
+            source_kinds=("AUTO_OUTBOUND_RETURN", "AUTO_OUTBOUND_TARGET"),
+            task_id=task.task_id,
+            pending=True,
+        ):
+            await self.ports.advance(session, job_id=job.id, now_ms=now_ms)
+
     async def advance(self, session, *, task_id, now_ms):
         task = await session.get(AutoTask, task_id)
         if task is None or task.business_type != "outbound":
             return
         bindings = await lock_line(session, self.dispatch, task.work_line_id)
-        jobs = list(
-            await self.dispatch.jobs(
-                session,
-                work_line_id=task.work_line_id,
-                source_kinds=("AUTO_OUTBOUND_RETURN", "AUTO_OUTBOUND_TARGET"),
-            )
-        )
-        for job in jobs:
-            if job.origin.task_id == task_id:
-                await self.ports.advance(session, job_id=job.id, now_ms=now_ms)
+        await self._advance_pending_jobs(session, task, now_ms)
         line = await session.get(WorkLine, task.work_line_id)
         binding = next((b for b in bindings.values() if b and b.device_role == "RACK_ARM"), None)
         if (
@@ -310,11 +311,5 @@ class OutboundRacks:
             elif preparation is None:
                 continue
             break
-        for job in await self.dispatch.jobs(
-            session,
-            work_line_id=task.work_line_id,
-            source_kinds=("AUTO_OUTBOUND_RETURN", "AUTO_OUTBOUND_TARGET"),
-        ):
-            if job.origin.task_id == task_id:
-                await self.ports.advance(session, job_id=job.id, now_ms=now_ms)
+        await self._advance_pending_jobs(session, task, now_ms)
         await session.flush()

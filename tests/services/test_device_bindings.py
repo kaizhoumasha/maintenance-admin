@@ -166,6 +166,55 @@ async def test_device_has_only_one_logical_role(db):
         )
 
 
+async def test_ecs_v119_work_completion_device_resolves_work_role_for_events(db):
+    line, device = await line_device(db, code="OP-WORK01", line_code="OPEN-LINE-01")
+    from app.models import WorkLine
+
+    line_model = await db.get(WorkLine, line.id)
+    line_model.business_code = "opening_machine"
+    line_model.device_bindings = {"WORK": device.device_code, "COMPLETION": device.device_code}
+    await db.commit()
+
+    from app.services.device_bindings import resolve_binding
+
+    binding = await resolve_binding(db, device.device_code)
+
+    assert binding is not None
+    assert binding.device_role == "WORK"
+
+    from dataclasses import asdict
+
+    from app.businesses.opening_machine.ecs_command import TaskCompleted
+    from app.integrations.ecs_command import CommandOwner, compile_commands
+    from app.integrations.ecs_command.declaration import command_declaration
+    from app.integrations.ecs_command.routing import RouteAuthorization
+    from app.services.device_bindings import resolve_binding_snapshot
+    from app.services.device_routes import DeviceRoutes, authorize_new_command
+
+    assert await resolve_binding_snapshot(db, device.device_code, asdict(binding)) == binding
+    await authorize_new_command(
+        db, CommandOwner("opening_machine"), device.device_code, TaskCompleted
+    )
+    bindings, annexes = compile_commands(TaskCompleted)
+    routes = DeviceRoutes(bindings, annexes=annexes)
+    frozen = await routes.resolve_declared(
+        db, device.device_code, command_declaration(TaskCompleted)
+    )
+    wire = {**asdict(frozen), "retry_window": frozen.retry_window.total_seconds()}
+    assert await routes.authorize_frozen(db, wire) == RouteAuthorization.ALLOW
+
+
+async def test_shared_work_completion_does_not_authorize_other_businesses(db):
+    from app.models import WorkLine
+    from app.services.device_bindings import resolve_binding
+
+    line, device = await line_device(db)
+    model = await db.get(WorkLine, line.id)
+    model.device_bindings = {"WORK": device.device_code, "COMPLETION": device.device_code}
+    await db.commit()
+    assert await resolve_binding(db, device.device_code) is None
+
+
 async def test_cached_membership_cannot_bypass_a_new_role_binding(db):
     from sqlalchemy.ext.asyncio import AsyncSession
 

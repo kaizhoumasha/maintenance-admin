@@ -36,7 +36,7 @@ from .request.outbound_material_movement_report_v1 import MovementReport
 from .request.outbound_rackslot_material_decide_v1 import MaterialDecide as RackDecide
 from .work_plan_contracts import DECISIONS as PLANS
 from .work_plan_contracts import Wait, size_inch_value
-from .work_plans import WorkPlans, outbound_locator_closed
+from .work_plans import WorkPlans, outbound_locator_closed, recorded_bin_recheck
 
 OWNER = CommandOwner("smt_auto")
 REPORT = "outbound.material.movement_report@v1"
@@ -487,6 +487,8 @@ class Outbound:
             if await self._recorded_wait(session, previous):
                 if previous.normal_continuation != round_.normal_continuation:
                     return False
+            elif previous.wait_recorded_at_ms is not None:
+                return False
             elif round_.normal_continuation:
                 return bool(
                     not previous.unresolved
@@ -1127,6 +1129,8 @@ class Outbound:
             or snapshot.get("timestamp") != response.response_timestamp
         ):
             return False
+        if recorded_bin_recheck(round_, response):
+            return True
         try:
             wait = Wait.model_validate(data)
         except (ValueError, TypeError):
@@ -1216,7 +1220,7 @@ class Outbound:
                 "kind": "PICK_EMPTY_NG",
                 "command_code": plate.pick_command_code,
             }
-            plate.pending = False
+            plate.pending = True
             work = await session.get(AutoBinWork, plate.bin_work_id)
             if work is not None:
                 work.terminal_basis = {
@@ -1253,6 +1257,7 @@ class Outbound:
                 plate.final_decision_round_id = round_.id
                 if decision.result == "SOURCE_DONE":
                     plate.source_closed_basis = {"kind": "SOURCE_DONE", "round_id": round_.id}
+                    plate.pending = False
             await session.flush()
             return
         if round_ is not None:
@@ -1966,13 +1971,30 @@ class Outbound:
         return True
 
     async def target_reports_closed(self, session, *, job_id):
-        plates = await session.scalars(
-            select(AutoOutboundPlate).where(AutoOutboundPlate.target_rack_job_id == job_id)
+        plates = list(
+            await session.scalars(
+                select(AutoOutboundPlate).where(AutoOutboundPlate.target_rack_job_id == job_id)
+            )
         )
+        if any(plate.report_consumed_at_ms is None for plate in plates):
+            return False
         for plate in plates:
-            if plate.report_consumed_at_ms is None or not await self.closed(session, plate):
+            if not await self.closed(session, plate):
                 return False
         return True
+
+    async def _covered_supply_progress(self, session, task, supplies):
+        if self.roller is None:
+            return None
+        progress = await self.roller.get_supply_progress(
+            session, work_line_id=task.work_line_id, task_id=task.task_id
+        )
+        expected = {(m.plan_revision, m.rack_id, m.rack_face) for m in supplies}
+        if {
+            (p.source.plan_revision, p.source.rack_id, p.source.rack_face) for p in progress
+        } != expected or len(progress) != len(expected):
+            return None
+        return progress
 
     async def target_demand(self, session, *, job, rows):
         """Only original, fully covered production demand may release a TRANSFER rack."""
@@ -2036,6 +2058,16 @@ class Outbound:
             ).retention_basis(session, task, now_ms=task.closed_at_ms)
             if proof is not None and await self.target_clear(session, job_id=job.id):
                 return "NONE"
+        # An executing task can release this target only for a verified REPLACE.
+        # Missing coverage can yield UNKNOWN, so retain the full path in that case.
+        if task.status == "EXECUTING" and not any(
+            p.put_call_key is None and p.final_decision_round_id is not None for p in plates
+        ):
+            if (
+                not supplies
+                or await self._covered_supply_progress(session, task, supplies) is not None
+            ):
+                return "CONTINUE"
         plate_ids = {p.id for p in plates}
         plates_by_id = {plate.id: plate for plate in plates}
         current_material_round_ids = {
@@ -2112,15 +2144,8 @@ class Outbound:
         if not bins and not members:
             return "CONTINUE"
         if supplies:
-            if self.roller is None:
-                return "UNKNOWN"
-            progress = await self.roller.get_supply_progress(
-                session, work_line_id=task.work_line_id, task_id=task.task_id
-            )
-            expected = {(m.plan_revision, m.rack_id, m.rack_face) for m in supplies}
-            if {
-                (p.source.plan_revision, p.source.rack_id, p.source.rack_face) for p in progress
-            } != expected or len(progress) != len(expected):
+            progress = await self._covered_supply_progress(session, task, supplies)
+            if progress is None:
                 return "UNKNOWN"
             from .task_flow import supply_member_closed
 

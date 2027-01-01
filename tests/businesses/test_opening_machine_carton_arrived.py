@@ -51,6 +51,7 @@ def _context(session, notes, role="WORK"):
         session=session,
         work_line_id=101,
         device_role=role,
+        timestamp=0,
         note=lambda reason_code, **detail: notes.append((reason_code, detail)),
     )
 
@@ -87,6 +88,70 @@ async def test_carton_arrived_at_work_updates_location_and_task_binding():
     assert task.upper_carton_id == "C-001"
     assert task.pending is True
     assert notes == []
+
+
+@pytest.mark.asyncio
+async def test_carton_arrived_uses_contract_identity_when_event_time_precedes_command_record():
+    carton = SimpleNamespace(
+        source_command_code="pick-early-event",
+        carton_id="C-EARLY-EVENT",
+        barcode="BC-EARLY-EVENT",
+        cover_type="UPPER",
+        location="OP-BUFFER01",
+        state="RESERVED",
+        task_id="TASK-EARLY-EVENT",
+    )
+    action = _applied("TASK-EARLY-EVENT", "C-EARLY-EVENT", "OPEN_CARTON", "open-early-event")
+    action.request_data = {
+        "source_command_code": "pick-early-event",
+        "issued_at_ms": 200,
+    }
+    task = SimpleNamespace(upper_carton_id=None, lower_carton_id=None, pending=False)
+    notes = []
+    context = _context(_Session(carton, action, task), notes)
+    context.timestamp = 100
+
+    await carton_arrived(
+        context,
+        CartonArrivedData(
+            location="OP-WORK01",
+            carton_id="C-EARLY-EVENT",
+            cover_type="UPPER",
+            barcode="BC-EARLY-EVENT",
+            source_command_code="pick-early-event",
+        ),
+    )
+
+    assert "work_arrived" not in action.request_data
+    assert task.pending is False
+    assert notes == [("OPENING_ACTION_NOT_ELIGIBLE", {"carton_id": "C-EARLY-EVENT"})]
+
+
+@pytest.mark.parametrize(("pcs", "state"), [(0, "CONSUMED"), (5, "AT_WORK")])
+async def test_work_arrival_after_settlement_projects_carton_without_another_deduction(pcs, state):
+    carton = SimpleNamespace(
+        source_command_code="pick",
+        carton_id="C",
+        barcode="BC",
+        cover_type="UPPER",
+        location="OP-WORK01",
+        state="RESERVED",
+        available_pcs=pcs,
+    )
+    action = _applied("T", "C", "OPEN_CARTON", "open")
+    action.request_data = {"settled": True, "source_command_code": "pick"}
+    task = SimpleNamespace(upper_carton_id=None, pending=False)
+    notes = []
+    await carton_arrived(
+        _context(_Session(carton, action, task), notes),
+        CartonArrivedData(
+            location="OP-WORK01", cover_type="UPPER", barcode="BC", source_command_code="pick"
+        ),
+    )
+    assert notes == []
+    assert (carton.state, carton.available_pcs) == (state, pcs)
+    assert task.upper_carton_id == "C" and task.pending
+    assert action.request_data["work_arrived"] and not action.pending
 
 
 @pytest.mark.asyncio
@@ -129,6 +194,18 @@ def test_carton_arrived_accepts_each_contract_buffer_number(buffer_no):
     )
 
     assert payload.buffer_no == buffer_no
+
+
+def test_carton_arrived_accepts_barcode_without_carton_id():
+    payload = CartonArrivedData(
+        location="OP-WORK01",
+        cover_type="UPPER",
+        barcode="BC-BARCODE-ONLY",
+        source_command_code="pick-1",
+    )
+
+    assert payload.carton_id is None
+    assert payload.barcode == "BC-BARCODE-ONLY"
 
 
 @pytest.mark.parametrize("buffer_no", [0, 5])
@@ -325,7 +402,8 @@ async def test_carton_arrived_unknown_carton_is_acknowledged():
 
 
 @pytest.mark.asyncio
-async def test_carton_arrived_persists_cache_state_in_database(tmp_path, sqlite_tables):
+@pytest.mark.parametrize("with_id", [True, False])
+async def test_carton_arrived_persists_cache_state_in_database(tmp_path, sqlite_tables, with_id):
     async with AsyncExitStack() as stack:
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'carton-arrived.db'}")
         stack.push_async_callback(engine.dispose)
@@ -334,6 +412,21 @@ async def test_carton_arrived_persists_cache_state_in_database(tmp_path, sqlite_
 
         async with session_factory.begin() as session:
             session.add(_line())
+            if not with_id:
+                session.add(
+                    OpeningCarton(
+                        id="old",
+                        carton_id="BC-CACHE",
+                        barcode="OTHER",
+                        task_id="old",
+                        product_code="548",
+                        cover_type="UPPER",
+                        available_pcs=0,
+                        location="OP-WORK01",
+                        state="CONSUMED",
+                        source_command_code="old",
+                    )
+                )
             action = _applied("TASK-CACHE", "C-CACHE", "OPEN_CARTON", "open-cache")
             action.request_data = {
                 "settled": True,
@@ -375,7 +468,7 @@ async def test_carton_arrived_persists_cache_state_in_database(tmp_path, sqlite_
                 _context(session, notes, "REMAINING_BUFFER"),
                 CartonArrivedData(
                     location="OP-BUFFER01",
-                    carton_id="C-CACHE",
+                    carton_id="C-CACHE" if with_id else None,
                     cover_type="UPPER",
                     barcode="BC-CACHE",
                     source_command_code="open-cache",

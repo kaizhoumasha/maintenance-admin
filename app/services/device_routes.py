@@ -1,8 +1,22 @@
 """Workline/database adapter for the independent ECS role routes."""
 
+from dataclasses import replace
+
 from app.integrations.ecs_command import RoleRoutes
 from app.models import Device, DeviceRoute
 from app.services.device_bindings import resolve_binding
+
+
+async def _command_binding(session, device_code):
+    binding = await resolve_binding(session, device_code)
+    if (
+        binding is not None
+        and getattr(binding, "business_code", None) == "opening_machine"
+        and getattr(binding, "device_role", None) == "WORK"
+        and getattr(binding, "device_bindings", {}).get("COMPLETION") == device_code
+    ):
+        return replace(binding, device_role="COMPLETION")
+    return binding
 
 
 async def resolve_route(session, binding):
@@ -18,7 +32,7 @@ class DeviceRoutes(RoleRoutes):
         super().__init__(
             bindings,
             annexes=annexes,
-            resolve_binding=resolve_binding,
+            resolve_binding=_command_binding,
             resolve_route=resolve_route,
         )
 
@@ -28,7 +42,7 @@ async def authorize_new_command(session, owner, device_code: str, command_model:
     from app.integrations.ecs_command.declaration import command_declaration
     from app.models import WorkLine
 
-    binding = await resolve_binding(session, device_code)
+    binding = await _command_binding(session, device_code)
     if binding is None:
         raise ValueError("Business command requires a configured device binding")
     line = await session.get(WorkLine, binding.work_line_id, populate_existing=True)

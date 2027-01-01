@@ -712,3 +712,36 @@ async def test_queued_plan_is_state_conflict_without_prepare_wait(session):
     assert not list(
         await session.scalars(select(AutoTaskInput).where(AutoTaskInput.operation_id == "p"))
     )
+
+
+@pytest.mark.parametrize("invalid", ["response", "unresolved", "consumption", "workline", None])
+async def test_consumed_prepare_restores_acceptance_only_with_original_proof(session, invalid):
+    task = await issue(session)
+    await prepared(session, "task")
+    task.status = "EXECUTING"
+    task.prepare_accepted_at_ms = None
+    original = await session.scalar(select(AutoTaskRequest))
+    original.response_snapshot = dict(
+        http_status=202,
+        code="RECEIVED" if invalid == "response" else "PREPARE_ACCEPTED",
+        data={},
+        timestamp=45,
+    )
+    original.consumed_at_ms = None if invalid == "consumption" else 0
+    original.unresolved = invalid == "unresolved"
+    if invalid == "workline":
+        original.request_data = {"task_id": "task", "workline_code": "other"}
+    await session.flush()
+    from types import SimpleNamespace
+
+    from app.integrations.wms_request.results import WmsRequestResult
+
+    async def missing(session, **identity):
+        assert invalid == "unresolved"
+        return WmsRequestResult(**identity, availability="NOT_FOUND")
+
+    service = AutoTaskService(wms=SimpleNamespace(get_result=missing))
+    await service.advance_prepare(session, task_id="task", now_ms=200)
+    assert task.prepare_accepted is (invalid is None)
+    assert task.prepare_accepted_at_ms == (0 if invalid is None else None)
+    assert task.prepare_response_timestamp == (45 if invalid is None else None)
