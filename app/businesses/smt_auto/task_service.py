@@ -197,7 +197,7 @@ class AutoTaskService:
             )
         )
 
-    async def prepare_next(self, session, *, work_line_id, now_ms):
+    async def prepare_next(self, session, *, work_line_id, now_ms, candidate_id=None):
         """Caller owns transaction/isolation; the line lock serializes its execution slot."""
         line = await session.get(
             WorkLine, work_line_id, with_for_update=True, populate_existing=True
@@ -209,6 +209,7 @@ class AutoTaskService:
             owner_domain="smt_auto",
             now_ms=now_ms,
             wms=self.wms,
+            candidate_id=candidate_id,
         )
         if prepared is None:
             return None

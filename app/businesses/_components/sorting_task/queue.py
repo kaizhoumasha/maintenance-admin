@@ -51,7 +51,23 @@ def queue_changes(
     return changes
 
 
-async def prepare_next(session, table, *, line, owner_domain, now_ms, wms):
+def queue_head(table, *, work_line_id, workline_code, owner_domain, now_ms):
+    """Select the dispatchable head before applying worker backoff or row locks."""
+    return (
+        select(table.c.task_id)
+        .where(
+            table.c.work_line_id == work_line_id,
+            table.c.owner_domain == owner_domain,
+            table.c.workline_code == workline_code,
+            table.c.status == "QUEUED",
+            or_(table.c.not_before_ms.is_(None), table.c.not_before_ms <= now_ms),
+        )
+        .order_by(table.c.dispatch_sequence, table.c.issued_timestamp, table.c.task_id)
+        .limit(1)
+    )
+
+
+async def prepare_next(session, table, *, line, owner_domain, now_ms, wms, candidate_id=None):
     """Under the host's line lock, select one candidate and enqueue its original prepare."""
     if line is None or not line.is_enabled or line.business_code != owner_domain:
         return None
@@ -64,19 +80,20 @@ async def prepare_next(session, table, *, line, owner_domain, now_ms, wms):
         .limit(1)
     ):
         return None
-    task_id = await session.scalar(
-        select(table.c.task_id)
-        .where(
-            table.c.work_line_id == line.id,
-            table.c.owner_domain == owner_domain,
-            table.c.workline_code == line.line_code,
-            table.c.status == "QUEUED",
-            or_(table.c.not_before_ms.is_(None), table.c.not_before_ms <= now_ms),
-        )
-        .order_by(table.c.dispatch_sequence, table.c.issued_timestamp, table.c.task_id)
-        .limit(1)
-        .with_for_update()
+    head = queue_head(
+        table,
+        work_line_id=line.id,
+        workline_code=line.line_code,
+        owner_domain=owner_domain,
+        now_ms=now_ms,
     )
+    if candidate_id is not None:
+        # Check queue order without locking a different task or skipping a busy head.
+        head = select(table.c.task_id).where(
+            table.c.task_id == candidate_id,
+            table.c.task_id == head.correlate(None).scalar_subquery(),
+        )
+    task_id = await session.scalar(head.with_for_update(nowait=candidate_id is not None))
     if task_id is None:
         return None
     operation_id = retry_value(

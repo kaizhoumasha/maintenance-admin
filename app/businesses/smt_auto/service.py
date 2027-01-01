@@ -17,6 +17,7 @@ from app.businesses._components.pending_snapshot import (
     capture_query,
 )
 from app.businesses._components.rack_dispatch.service import RackDispatch
+from app.businesses._components.sorting_task.queue import queue_head
 from app.businesses._components.sorting_task.service import SortingTask
 from app.core.clock import unix_ms
 from app.diagnostics import log_exception
@@ -215,6 +216,19 @@ class SmtAutoService(AutoTaskService):
         )
         if include_future:
             task_due = bin_due = inbound_plate_due = outbound_plate_due = True
+        else:
+            head = (
+                queue_head(
+                    AutoTask.__table__.alias(),
+                    work_line_id=AutoTask.work_line_id,
+                    workline_code=AutoTask.workline_code,
+                    owner_domain="smt_auto",
+                    now_ms=now_ms,
+                )
+                .correlate(AutoTask)
+                .scalar_subquery()
+            )
+            task_due &= or_(AutoTask.status != "QUEUED", AutoTask.task_id == head)
         return {
             "TASK": select(AutoTask.task_id).where(
                 task_due,
@@ -784,7 +798,9 @@ class SmtAutoService(AutoTaskService):
         if kind == "TASK":
             if task.status == "QUEUED":
                 if configured:
-                    return await self.prepare_next(session, work_line_id=line_id, now_ms=now_ms)
+                    return await self.prepare_next(
+                        session, work_line_id=line_id, now_ms=now_ms, candidate_id=task.task_id
+                    )
                 return "WAITING"
             if task.status == "CANCELLED" or (
                 task.status in ("PREPARING", "EXECUTING")

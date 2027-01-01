@@ -1938,3 +1938,67 @@ async def test_material_decision_only_contends_for_active_sources(ready_inbound,
             dict(rack_id="rack", location_code="P"),
             dict(rack_id="other", location_code="Q"),
         ]
+
+
+@pytest.mark.parametrize("direction_host", ["postgres"], indirect=True)
+@pytest.mark.parametrize("successor", ["other", "same", "none"])
+async def test_next_source_contention_releases_line_and_preserves_grant(ready_inbound, successor):
+    import asyncio
+
+    from app.businesses.smt_auto.locking import WorkLineBusy
+    from app.businesses.smt_auto.service import SmtAutoService
+
+    host = ready_inbound
+    service = SmtAutoService(replace(host.dispatch.capabilities, ecs=host.ecs))
+    service.inbound = host.inbound
+    first = await service.advance("INBOUND_PLATE", host.plate_id, now_ms=40)
+    assert (await host.arm_result(first.pick_command_code, scan=True)).status_code == 200
+    await service.advance("INBOUND_PLATE", host.plate_id, now_ms=50)
+    target = dict(
+        bin_code="A000000001",
+        cell_id="DEST",
+        bin_type=9,
+        cell_index=2,
+        reel_layer=0,
+        reel_thickness=20,
+        size_inch=13,
+        reel_diameter=330.2,
+        reel_totalthickness=0,
+    )
+    answer = dict(result="ACCEPT", target=target)
+    if successor != "none":
+        source = {**first.source_locator, **first.source_params}
+        if successor == "other":
+            source.update(rack_id="other", location_code="Q")
+        answer["next_source_action"] = source
+    await host.settle("putaway.material.decide@v1", answer)
+    async with host.factory.begin() as holder:
+        other = await holder.scalar(
+            select(AutoInboundSourceMember.id)
+            .where(AutoInboundSourceMember.rack_id == "other")
+            .with_for_update()
+        )
+        assert other
+        advance = service.advance("INBOUND_PLATE", host.plate_id, now_ms=60)
+        if successor == "other":
+            with pytest.raises(WorkLineBusy):
+                await asyncio.wait_for(advance, 1.5)
+            plate = await holder.get(AutoInboundPlate, host.plate_id)
+            assert plate.pending and plate.final_decision_round_id is None
+            assert plate.put_command_code is None and plate.next_source_material_id is None
+            assert await holder.scalar(select(func.count()).select_from(EcsCommand)) == 1
+        else:
+            assert (await asyncio.wait_for(advance, 1.5)).put_command_code
+        assert await holder.get(WorkLine, 1, with_for_update={"nowait": True})
+    result = await service.advance("INBOUND_PLATE", host.plate_id, now_ms=70)
+    again = await service.advance("INBOUND_PLATE", host.plate_id, now_ms=80)
+    assert result.put_command_code and result.put_command_code == again.put_command_code
+    assert result.next_source_material_id == again.next_source_material_id
+    async with host.factory() as session:
+        if successor != "none":
+            child = await session.get(AutoInboundPlate, result.next_source_material_id)
+            assert child.pick_command_code and child.pick_command_code != result.put_command_code
+            assert (child.sorting_rack_id == other) == (successor == "other")
+        assert await session.scalar(select(func.count()).select_from(EcsCommand)) == (
+            2 if successor == "none" else 3
+        )

@@ -807,9 +807,11 @@ PENDING/AT_SCAN2 -> CANCELLED
 
 未投送的早扫保留原回调和到位证据。只有早扫已唯一指向一个待投送成员、同任务同线同设备同码发生更新的扫码、且原批次清单和实际投送游标或已登记搬运指令能证明授权时，才受理新扫码并关联原成员。早扫记录保存新到位引用，以 `SUPERSEDED` 退出复核，不伪造取消或 ECS 放行。原通行记录仍可消费尚未到达的 SCAN1 Result。未获授权的重复扫码仍幂等，冲突继续复核。
 
-扫码时间必须严格晚于同一成员在本任务、本线、同设备和同原始箱码下的早扫观察。即使中间插入其他 BIN，迟到或等时事件仍关联原通行记录，不另建通行、不占用成员、不发 WORK_PLAN。之后的有效重扫仍可正常登记一次首问。
+对唯一指向同一成员的早扫，按任务、工作线、原成员 ID、设备和原始箱码复用首次通行与复核记录。首次回调、到位时间和 SCAN1 责任保持原样。授权前后续扫码只在时间更新时写入 `exception_basis.latest_scanned_at`，缺省取首次观察时间。每次回调按原协议保留证据。即使中间穿插其他 BIN，迟到或等时事件也不得另建通行、占用成员或触发 WORK_PLAN。仅在获得投送授权后收到严格晚于已观察最大时间的扫码，才可关联该成员。未撤回成员正常登记一次首问。若更高版本已对同码 BIN 取得投送授权，必须重新核对授权成员的唯一性。仅有新成员获授权时，绑定新成员并保留旧版独立复核，禁止借新到位解除旧版观察。
 
-精确撤回时，只有原始 READY 清单、任务、供给面版本、BIN 和撤回输入均匹配，且早扫唯一指向该已撤回成员，才可在供给面关闭事务中解除早扫复核。要求投送游标为零，无搬运步骤、在途请求、生产到位或放行指令。观察保留原成员和撤回输入引用，成员保持 CANCELLED，不计入实际投送数，原 SCAN1 待办继续消费。缺少上述依据时仍保留复核。
+未投送时精确撤回，只有原始 READY 清单、任务、供给面版本、BIN 和撤回输入均匹配，且早扫唯一指向该已撤回成员，才可在供给面关闭事务中解除早扫复核。要求投送游标为零，无搬运步骤、在途请求、生产到位或放行指令。观察保留原成员和撤回输入引用，成员保持 CANCELLED，不计入实际投送数，原 SCAN1 待办继续消费。缺少上述依据时仍保留复核。
+
+已投送或原搬运指令已登记时，撤回本身不能解除早扫复核。收到有效重扫后，须核实原 READY 清单和投送范围、同一任务同一版本的货架分配、原 BIN 及其 `PLAN_MEMBERS` 撤回输入与货架撤回引用一致，且没有已登记的放行指令。将新到位绑定到原 CANCELLED 成员，原观察以 SUPERSEDED 退出复核并引用新到位。不得新增 WORK_PLAN、PICK、放行或虚构 Result。原 SCAN1 继续独立消费。缺少撤回证据时保留复核并复用原通行。其余条件满足时允许登记 completion_confirm，成功后同线下一任务可进入准备。
 
 SCAN2 release 的成功消费是唯一的 BIN 业务完成转换。SCAN3/SCAN4 只能写独立退箱证据。
 
@@ -918,6 +920,8 @@ SMT-AUTO 按原 task_id、成员版本和选择器停止受影响对象的新增
 business-level wakeup、Redis lease 和 Beat fallback 继续沿用近期实现，但它们只负责合并唤醒和发现有限候选页，不能把整条工作线的业务行放进一个长事务。候选页提交后，按 task_id 分区执行短事务，每个 work item 使用独立 session 和自身行/identity claim。task 聚合状态变更才短时锁定 task 行，不能用 task-wide lock 串行化同一 task 的所有 material。不同 task 可以并行推进，同一 task 的不同 material 也可以并行推进。相同 material、相同 BIN member、相同 rack member 的消费仍由唯一键和短事务锁保证幂等。
 
 候选扫描使用 `(task_id, pending, next_check_at_ms, <主键>)` 及对应的 operation/状态索引，采用分页和 `SKIP LOCKED` 只跳过当前被其他 worker 处理的业务候选，不把跳过视为失败。终态 task 从候选集合排除，但其未决物理证据仍按原 identity 消费。旧 task 的 unresolved 行不得阻塞新 task 的 WMS material decide 或 ECS intent。只有 RackDispatch、BinRoller、WorkLine 或 Device 明确返回的实际物理 `BUSY/WAIT` 才能延迟新 task，延迟必须是可重试的 pending，而不是旧业务状态造成的资格拒绝。
+
+AUTO 发现 QUEUED 候选时，按所属工作线和业务域先排除未到 WMS `not_before_ms` 的任务，再按 `dispatch_sequence`、`issued_timestamp`、`task_id` 选择队首。Worker 的 `next_check_at_ms` 只控制本次是否推进该队首，不能让队尾越过退避中的队首。队首被锁时本轮跳过，终态检查仍保留未来待办。推进时在工作线锁内复核候选仍为队首，只对该任务使用 NOWAIT，过期候选不替其他任务登记 PREPARE。MANUAL 保持原选取和加锁行为。
 
 ### 11.0.2 双机械臂流水
 
@@ -1070,6 +1074,8 @@ PICK 与 PUT 使用不同的 command identity、`call_key` 和 evidence 引用�
 - pending 扫描按 task 和有限分页执行，不扫描并锁定整条工作线的历史 detail rows；查询计划命中 task-scoped index。
 - `40001` 重试使用新 session、原 identity 和有上限的 jitter，`55P03` 只产生可重试 pending，不产生业务失败。
 - 入库 DECIDE 仅对本任务未撤回的候选来源按主键顺序取 NOWAIT 锁。有效来源被占用时整次推进回滚并释放工作线，保留原待办。禁止用 SKIP LOCKED 拼接不完整的 source_racks。解除争用后只登记一次完整决策，已撤回来源被锁不影响推进。
+- 消费 putaway ACCEPT 中的 `next_source_action` 时，按本任务、原货架分配、货架号、RackJob 和准备动作精确复核后继来源，使用 NOWAIT。跨架争用时回滚本次消费和双臂指令登记，立即释放工作线，保留原决定待重试。解锁后仅消费一次授权，各登记一次本盘 PUT 和后继 PICK。同架或没有后继时，其他货架被锁不影响当前 PUT。
+- 同线队首被锁时，直接推进队尾和完整扫描均不得持有工作线等待队首。解除争用后仅最先到期且排序在前的任务进入 PREPARING。
 - 物料 N 到达扫码平台后，N 的 material.decide/PUT 与 N+1 的 WORK_PLAN/PICK 可以同时在途；两套 ECS command identity、Result 和证据互不覆盖。
 - 任一 WMS/ECS/Transport 网络慢或失败时，数据库物理资源锁已释放，重试只恢复原 pending work。
 

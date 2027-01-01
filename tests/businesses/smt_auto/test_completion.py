@@ -1989,3 +1989,239 @@ async def test_withdrawal_only_resolves_unique_unfed_early_scan(s5_roller, scena
     async with host.factory.begin() as session:
         assert await flow.advance(session, task_id="t", now_ms=190) == "COMPLETED"
         assert await service.prepare_next(session, work_line_id=1, now_ms=200) == "next"
+
+
+@pytest.mark.parametrize("direction_host", ["sqlite", "postgres"], indirect=True)
+@pytest.mark.parametrize("interleaved", [False, True])
+@pytest.mark.parametrize("repeat", [False, True])
+async def test_rescan_must_follow_latest_unauthorized_observation(s5_roller, interleaved, repeat):
+    from app.businesses.smt_auto.models import SortingDecisionRound
+    from app.integrations.ecs_callback import get_event
+    from app.models import CallbackReceipt
+
+    host = s5_roller
+    await completed_supply(host, count=2, delivered=False)
+    early = await host.scan(timestamp=105)
+    if interleaved:
+        await host.scan(timestamp=106, bin_code="A000000002-C")
+    if repeat:
+        await host.scan(timestamp=110)
+        await host.scan(timestamp=107)
+    async with host.factory() as session:
+        assert await session.scalar(select(SortingDecisionRound)) is None
+        ids = await session.scalars(
+            select(CallbackReceipt.receipt_id).where(CallbackReceipt.operation == "ecs.event")
+        )
+        events = [(await get_event(session, event_id=key)).record for key in ids]
+        arrivals = {e.envelope["timestamp"]: e.application_ref.subject_id for e in events}
+        if repeat:
+            assert arrivals[110] == arrivals[107] == early.arrival_id
+        reviews = await session.scalars(
+            select(AutoBinWork).where(
+                AutoBinWork.bin_code == early.bin_code, AutoBinWork.status == "REVIEW"
+            )
+        )
+        assert reviews.one().scanned_at == 105
+
+    await start_feed_move(host)
+    await host.scan(timestamp=108)
+    async with host.factory() as session:
+        if repeat:
+            assert await session.scalar(select(SortingDecisionRound)) is None
+    await host.scan(timestamp=115)
+    async with host.factory() as session:
+        plan = (await session.scalars(select(SortingDecisionRound))).one()
+        assert plan.bin_work_id == early.exception_basis["pending_member_id"]
+        assert plan.request_data["scanned_at"] == (115 if repeat else 108)
+        assert (await session.get(AutoBinWork, early.id)).status == "SUPERSEDED"
+
+
+async def withdraw_supply_after_feed(host, service, *, delivered):
+    from app.businesses._components.sorting_task.contracts import Cancel
+    from app.integrations.wms_callback import CallbackContext
+
+    # Recover the original feed cursor independently of the later withdrawal.
+    repo = host.roller.repository(1)
+    async with host.factory.begin() as session:
+        face_id = await session.scalar(select(host.roller.tables["face_work"].c.id))
+        await repo.update(
+            session,
+            "face_work",
+            face_id,
+            phase="RETURN_WINDOW" if delivered == 5 else "WAIT_FEED_DECISION",
+            feed_cursor=delivered,
+            step_id=None,
+            current_transport_task_id=None,
+            current_client_request_id=None,
+        )
+        if delivered == 5:
+            await repo.close(session, "face_work", face_id, "COMPLETED")
+    async with host.factory.begin() as session:
+        cancel = Cancel(
+            task_id="t",
+            cancel_scope="PLAN_MEMBERS",
+            bin_source_racks=[dict(plan_revision=1, rack_id="R", rack_face=["90"])],
+        )
+        ctx = CallbackContext(
+            session,
+            1,
+            "cancel",
+            120,
+            cancel.model_dump(mode="json"),
+            operation="sorting.task.cancel@v1",
+        )
+        await service.accept_task_cancel(ctx, cancel)
+        if delivered < 5:
+            await repo.close(session, "face_work", face_id, "COMPLETED")
+
+
+@pytest.mark.parametrize("direction_host", ["sqlite", "postgres"], indirect=True)
+@pytest.mark.parametrize("interleaved", [False, True])
+@pytest.mark.parametrize("scenario", ["normal", "early", "missing_proof"])
+async def test_delivered_withdrawn_bin_rescan_checks_original_withdrawal(
+    s5_roller, scenario, interleaved
+):
+    from app.businesses.smt_auto.models import SortingDecisionRound
+    from app.businesses.smt_auto.task_flow import TaskFlow
+    from app.businesses.smt_auto.task_service import AutoTaskService
+
+    host = s5_roller
+    await completed_supply(host, count=5, delivered=False)
+    await start_feed_move(host)
+    code = "A000000005-C"
+    early_scan = scenario != "normal"
+    if early_scan:
+        early = await host.scan(timestamp=105, bin_code=code)
+        assert early.production_hold_reason == "UNRESOLVED_BATCH"
+    service = AutoTaskService(roller=host.roller, wms=host.requests)
+    flow = TaskFlow(
+        host.requests, roller=host.roller, dispatch=host.dispatch, work_plans=host.work_plans
+    )
+    await withdraw_supply_after_feed(host, service, delivered=5)
+    if scenario == "missing_proof":
+        async with host.factory.begin() as session:
+            member = await session.get(AutoBinWork, early.exception_basis["pending_member_id"])
+            member.cancel_basis = None
+    if interleaved:
+        await host.scan(timestamp=189, bin_code="A000000002-C")
+    if early_scan:
+        await host.scan(timestamp=104, bin_code=code)
+        async with host.factory() as session:
+            assert (await session.get(AutoBinWork, early.id)).status == "REVIEW"
+            member = await session.get(AutoBinWork, early.exception_basis["pending_member_id"])
+            assert member.arrival_id is None
+    await host.scan(timestamp=190, bin_code=code)
+    await host.scan(timestamp=195, bin_code=code)
+    async with host.factory.begin() as session:
+        assert await session.scalar(select(SortingDecisionRound)) is None
+        if scenario == "missing_proof":
+            assert await flow.advance(session, task_id="t", now_ms=210) == "WAITING"
+            assert (await session.get(AutoBinWork, early.id)).status == "REVIEW"
+            passage = host.roller.tables["bin_passage"]
+            rows = await session.scalars(
+                select(passage.c.id).where(passage.c.bin_code == "A000000005")
+            )
+            assert rows.all() == [early.arrival_id]
+            return
+        assert await flow.advance(session, task_id="t", now_ms=210) == "CONFIRMING"
+        member = (
+            await session.scalars(
+                select(AutoBinWork).where(
+                    AutoBinWork.bin_code == "A000000005", AutoBinWork.origin_kind == "RACK_BATCH"
+                )
+            )
+        ).one()
+        assert member.status == "CANCELLED" and not member.pending
+        assert member.scanned_at == 190 and member.release_command_code is None
+        if early_scan:
+            observation = await session.get(AutoBinWork, early.id)
+            assert observation.status == "SUPERSEDED"
+            assert observation.exception_basis["superseded_by_arrival_id"] == member.arrival_id
+        session.add(
+            AutoTask(
+                task_id="next",
+                business_type="outbound",
+                work_line_id=1,
+                workline_code="LINE",
+                issued_operation_id="issued2",
+                issued_timestamp=2,
+                issued_data={},
+                status="QUEUED",
+                dispatch_sequence=2,
+            )
+        )
+    await complete_result(host, {"result": "COMPLETED"})
+    async with host.factory.begin() as session:
+        assert await flow.advance(session, task_id="t", now_ms=220) == "COMPLETED"
+        assert await service.prepare_next(session, work_line_id=1, now_ms=230) == "next"
+
+
+@pytest.mark.parametrize("direction_host", ["sqlite", "postgres"], indirect=True)
+async def test_early_scan_cannot_absorb_new_authorized_revision(s5_roller):
+    from app.businesses._components.bin_roller.ports import SourceFaceRef
+    from app.businesses._components.bin_roller.request.bin_inbound_batch_v1 import InboundBatch
+    from app.businesses._components.sorting_task.contracts import PlanDelta
+    from app.businesses.smt_auto.task_service import AutoTaskService
+    from app.integrations.wms_callback import CallbackContext
+
+    host = s5_roller
+    await completed_supply(host, count=5, delivered=False)
+    await start_feed_move(host)
+    early = await host.scan(timestamp=105, bin_code="A000000005-C")
+    face = host.roller.tables["face_work"]
+    repo = host.roller.repository(1)
+    service = AutoTaskService(roller=host.roller, wms=host.requests)
+    await withdraw_supply_after_feed(host, service, delivered=4)
+    operation_id = str(uuid7())
+    async with host.factory.begin() as session:
+        plan = PlanDelta(
+            task_id="t",
+            plan_revision=2,
+            added_bin_source_racks=[dict(rack_id="R2", rack_face=["90"])],
+        )
+        ctx = CallbackContext(
+            session,
+            2,
+            "plan2",
+            125,
+            plan.model_dump(mode="json"),
+            operation="sorting.task.plan_delta@v1",
+        )
+        await service.accept_task_plan_delta(ctx, plan)
+        message = await host.requests.send(
+            session,
+            InboundBatch(task_id="t", rack_id="R2", rack_face="90"),
+            operation_id=operation_id,
+        )
+        other = await session.scalar(select(face.c.id).where(face.c.plan_revision == 2))
+        await repo.update(
+            session,
+            "face_work",
+            other,
+            phase="RETURN_WINDOW",
+            feed_cursor=1,
+            feed_operation_id=operation_id,
+            feed_message_id=message.message_id,
+        )
+    bins = [
+        dict(
+            bin_code="A000000005",
+            source_locator=dict(type="RACK_BIN_SLOT", rack_id="R2", rack_face="90", slot_id="S1"),
+        )
+    ]
+    await complete_result(host, dict(result="READY", bins=bins))
+    async with host.factory.begin() as session:
+        assert await host.roller.production.accept_inbound_batch(
+            session,
+            task_id="t",
+            work_line_id=1,
+            source=SourceFaceRef(2, "R2", "90"),
+            operation_id=operation_id,
+            members=bins,
+        )
+    work = await host.scan(timestamp=140, bin_code="A000000005-C")
+    assert work and work.plan_revision == 2 and work.status == "AT_SCAN2"
+    async with host.factory() as session:
+        original = await session.get(AutoBinWork, early.exception_basis["pending_member_id"])
+        assert original.status == "CANCELLED" and original.arrival_id is None
+        assert (await session.get(AutoBinWork, early.id)).status == "REVIEW"

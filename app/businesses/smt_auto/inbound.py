@@ -526,10 +526,20 @@ class Inbound:
         ):
             plate.review_reason = "NEXT_SOURCE_NOT_AVAILABLE"
             return None
-        member = await session.get(
-            AutoInboundSourceMember, proof["rack_assignment_id"], with_for_update=True
+        # The successor may belong to a different rack than the locked parent.
+        # On contention roll back both intents and retry the original decision.
+        member = await session.scalar(
+            select(AutoInboundSourceMember)
+            .where(
+                AutoInboundSourceMember.task_id == task.task_id,
+                AutoInboundSourceMember.id == proof["rack_assignment_id"],
+                AutoInboundSourceMember.rack_id == rack,
+                AutoInboundSourceMember.rack_job_id == proof["rack_job_id"],
+                AutoInboundSourceMember.preparation_action_id == proof["preparation_action_id"],
+            )
+            .with_for_update(nowait=True)
         )
-        if member is None or member.task_id != task.task_id:
+        if member is None:
             plate.review_reason = "NEXT_SOURCE_NOT_AVAILABLE"
             return None
         if member.withdrawn_at_ms is not None:

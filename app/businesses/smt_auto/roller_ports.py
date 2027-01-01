@@ -345,28 +345,39 @@ class RollerPorts:
             member=work.inbound_snapshot,
         )
 
-    async def authorized_rescan(self, session, *, task_id, arrival_id):
-        """Only a newly dispatched member can separate an unassigned early scan."""
-        early = await session.scalar(
-            select(AutoBinWork).where(
-                AutoBinWork.task_id == task_id,
-                AutoBinWork.arrival_id == arrival_id,
-                AutoBinWork.status == "REVIEW",
-                AutoBinWork.production_hold_reason == "UNRESOLVED_BATCH",
-                AutoBinWork.release_command_code.is_(None),
+    async def is_early_scan(self, session, *, task_id, arrival_id):
+        """Let original_scan2_visit handle adjacent and interleaved early scans alike."""
+        return (
+            await session.scalar(
+                select(AutoBinWork.id).where(
+                    AutoBinWork.task_id == task_id,
+                    AutoBinWork.arrival_id == arrival_id,
+                    AutoBinWork.status == "REVIEW",
+                    AutoBinWork.production_hold_reason == "UNRESOLVED_BATCH",
+                    AutoBinWork.release_command_code.is_(None),
+                    AutoBinWork.exception_basis["pending_member_id"].as_integer().is_not(None),
+                )
             )
+            is not None
         )
-        member_id = (early.exception_basis or {}).get("pending_member_id") if early else None
-        if member_id is None:
-            return False
-        member = await session.get(AutoBinWork, member_id)
-        return bool(
-            member
-            and member.task_id == task_id
-            and member.bin_code == early.bin_code
-            and member.status == "PENDING"
-            and member.arrival_id is None
-            and await self._authorized(session, member)
+
+    @staticmethod
+    def _latest_scan(early):
+        return early.exception_basis.get("latest_scanned_at", early.scanned_at)
+
+    @staticmethod
+    async def _withdrawal_matches(session, member):
+        basis = member.cancel_basis or {}
+        rack = await session.get(AutoSupplyMember, member.sorting_rack_id)
+        return (
+            member.cancelled_at_ms is not None
+            and member.release_command_code is None
+            and basis.get("kind") == "PLAN_MEMBERS"
+            and rack is not None
+            and rack.task_id == member.task_id
+            and rack.plan_revision == member.plan_revision
+            and rack.withdrawn_by_input_id is not None
+            and rack.withdrawn_by_input_id == basis.get("input_id")
         )
 
     async def original_scan2_visit(
@@ -387,7 +398,6 @@ class RollerPorts:
                     & (AutoBinWork.production_hold_reason == "UNRESOLVED_BATCH")
                     & (AutoBinWork.device_code == device_code)
                     & (AutoBinWork.raw_bin_code == f"{bin_code}-C")
-                    & (AutoBinWork.scanned_at >= scanned_at)
                     & AutoBinWork.release_command_code.is_(None)
                 ),
             )
@@ -396,14 +406,33 @@ class RollerPorts:
         # The normal first visit is authorized once in accept_scan2.
         visits = rows.all()
         candidates = [row for row in visits if row.status != "REVIEW"]
-        # The immediately preceding event can belong to a different BIN. Reuse
-        # the original passage before creating a new one for a stale rescan.
-        pending = {row.id for row in candidates if row.status == "PENDING"}
+        unarrived = {
+            row.id: row
+            for row in candidates
+            if row.status in ("PENDING", "CANCELLED")
+            and row.arrival_id is None
+            and row.origin_kind == "RACK_BATCH"
+        }
         for early in visits:
-            if (
-                early.status == "REVIEW"
-                and (early.exception_basis or {}).get("pending_member_id") in pending
-            ):
+            if early.status != "REVIEW":
+                continue
+            member = unarrived.get((early.exception_basis or {}).get("pending_member_id"))
+            if member is None:
+                continue
+            if scanned_at <= self._latest_scan(early):
+                return early.arrival_id
+            # An older unserved assignment cannot absorb a new authorized visit.
+            # accept_scan2 still requires exactly one authorized member.
+            for other in unarrived.values():
+                if other.plan_revision > member.plan_revision and await self._authorized(
+                    session, other
+                ):
+                    return None
+            if member.status == "CANCELLED" and not await self._withdrawal_matches(session, member):
+                return early.arrival_id
+            if not await self._authorized(session, member):
+                # Preserve the first scan and its passage as original evidence.
+                early.exception_basis = {**early.exception_basis, "latest_scanned_at": scanned_at}
                 return early.arrival_id
         if not any(row.arrival_id is not None for row in candidates):
             return None
@@ -538,7 +567,7 @@ class RollerPorts:
                 association=association,
             )
             session.add(member)
-        if member.origin_kind == "RACK_BATCH" and member.status == "PENDING":
+        if member.origin_kind == "RACK_BATCH" and member.status in ("PENDING", "CANCELLED"):
             observations = await session.scalars(
                 select(AutoBinWork)
                 .where(
@@ -554,7 +583,7 @@ class RollerPorts:
                 .order_by(AutoBinWork.scanned_at.desc(), AutoBinWork.id.desc())
             )
             for early in observations:
-                if early.scanned_at >= arrival.scanned_at:
+                if self._latest_scan(early) >= arrival.scanned_at:
                     return early.arrival_id
                 # Only resolve the observation. Its passage may still own a SCAN1 Result.
                 early.status, early.production_hold_reason = "SUPERSEDED", None

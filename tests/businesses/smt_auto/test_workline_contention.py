@@ -723,3 +723,71 @@ async def test_report_skips_contended_material_row(decided_outbound):  # noqa: F
             await asyncio.wait_for(
                 service.advance("OUTBOUND_REPORT", h.plate_id, now_ms=55), timeout=1.25
             )
+
+
+async def queued_pair(host):
+    service = service_module.SmtAutoService(host.dispatch.capabilities)
+    service.roller = host.roller
+    async with host.factory.begin() as session:
+        line = await session.get(WorkLine, 1)
+        line.position_bindings = dict(INBOUND_LEFT="L", INBOUND_RIGHT="R")
+        (await session.get(AutoTask, "t")).status = "COMPLETED"
+        await session.delete(await session.scalar(select(AutoBinWork)))
+        for sequence, key in enumerate(("head", "tail"), 2):
+            session.add(
+                AutoTask(
+                    task_id=key,
+                    business_type="outbound",
+                    work_line_id=1,
+                    workline_code="LINE",
+                    issued_operation_id=f"issued{sequence}",
+                    issued_timestamp=sequence,
+                    issued_data={},
+                    status="QUEUED",
+                    dispatch_sequence=sequence,
+                )
+            )
+    return service
+
+
+@pytest.mark.parametrize("direction_host", ["postgres"], indirect=True)
+@pytest.mark.parametrize("hold_head", [False, True])
+@pytest.mark.parametrize("sweep", [False, True])
+async def test_queued_task_only_prepares_its_own_turn_without_waiting(s5_roller, hold_head, sweep):
+    host = s5_roller
+    service = await queued_pair(host)
+    async with host.factory.begin() as holder:
+        if hold_head:
+            await holder.get(AutoTask, "head", with_for_update=True)
+        if sweep:
+            await asyncio.wait_for(service.scan_pending(), 1.5)
+        else:
+            assert await asyncio.wait_for(service.advance("TASK", "tail", now_ms=201), 1.5) is None
+        assert await holder.get(WorkLine, 1, with_for_update={"nowait": True})
+        expected = "PREPARING" if sweep and not hold_head else "QUEUED"
+        assert (await holder.get(AutoTask, "head", populate_existing=True)).status == expected
+        assert (await holder.get(AutoTask, "tail")).status == "QUEUED"
+    await service.scan_pending()
+    async with host.factory() as session:
+        assert (await session.get(AutoTask, "head")).status == "PREPARING"
+        assert (await session.get(AutoTask, "tail")).status == "QUEUED"
+
+
+@pytest.mark.parametrize("direction_host", ["postgres"], indirect=True)
+@pytest.mark.parametrize("deferred", [True, False])
+async def test_queue_distinguishes_dispatch_time_from_worker_backoff(s5_roller, deferred):
+    host = s5_roller
+    service = await queued_pair(host)
+    future = unix_ms(service.wms.clock()) + 60000
+    async with host.factory.begin() as session:
+        head = await session.get(AutoTask, "head")
+        if deferred:
+            head.next_check_at_ms = future
+        else:
+            head.not_before_ms = future
+    assert await service.scan_pending() == (0 if deferred else 1)
+    async with host.factory() as session:
+        assert (await session.get(AutoTask, "head")).status == "QUEUED"
+        assert (await session.get(AutoTask, "tail")).status == (
+            "QUEUED" if deferred else "PREPARING"
+        )

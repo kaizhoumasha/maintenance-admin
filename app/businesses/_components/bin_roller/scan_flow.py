@@ -133,7 +133,7 @@ async def accept_scan(roller, ctx: EcsEventContext, payload: ScanCompletedData):
         and previous["release_command_code"] is None
         and ctx.timestamp > previous_event.envelope["timestamp"]
     ):
-        rescan = getattr(roller.production, "authorized_rescan", None)
+        rescan = getattr(roller.production, "is_early_scan", None)
         if rescan and await rescan(ctx.session, task_id=current.task_id, arrival_id=previous["id"]):
             same = False
     if same and previous is not None:
