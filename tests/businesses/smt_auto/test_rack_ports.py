@@ -1064,6 +1064,8 @@ async def test_departure_ack_closes_active_sorting_rack_lifecycle(rack_host):
         "departure_action_id": departure.id,
         "observed_at_ms": 5,
     }
+    assert member.assignment_kind == "INBOUND_SOURCE_RACK"
+    assert len((await dispatch.progress(db, job_id=job)).actions) == 3
     assert job not in await dispatch.runnable_auto_ids(db)
 
     await ports.advance(db, job_id=job, now_ms=6)

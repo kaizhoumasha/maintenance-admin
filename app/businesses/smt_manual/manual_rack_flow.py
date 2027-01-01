@@ -16,6 +16,7 @@ from app.businesses._components.rack_dispatch.contracts import (
     PointRef,
     RackProgress,
 )
+from app.businesses._components.sorting_task.occupancy import supersede_point_members
 from app.businesses.runtime import Capabilities
 from app.core.identifiers import uuid7
 from app.integrations.wms_callback import Accepted, CallbackContext, Outcome, Rejected, Unavailable
@@ -192,7 +193,12 @@ class ManualRackFlow:
             and line.business_code == "smt_manual"
             and line.line_code == job.origin.workline_code
             and line.position_bindings.get("TRANSFER_RACK") == job.origin.point
-            and not await self.dispatch.has_position_conflict(session, point=job.origin.point)
+            and await self._point_available_for_task(
+                session,
+                work_line_id=job.origin.work_line_id,
+                point=job.origin.point,
+                task_id=task["task_id"],
+            )
         ):
             return None
         jobs = await self.dispatch.jobs(
@@ -201,14 +207,35 @@ class ManualRackFlow:
         if any(
             j.id != job.id
             and self.dispatch.has_external_responsibility(j, j.actions)
-            and (
-                j.origin.rack_id == job.origin.rack_id
-                or (j.origin.point == job.origin.point and j.origin.task_id != task["task_id"])
-            )
+            and j.origin.task_id == task["task_id"]
+            and j.origin.rack_id == job.origin.rack_id
             for j in jobs
         ):
             return None
         return job.id, action.id
+
+    async def _point_available_for_task(self, session, *, work_line_id, point, task_id):
+        if not await self.dispatch.has_position_conflict(session, point=point):
+            return True
+        if await self.dispatch.has_position_conflict(session, point=point, ignore_task_id=task_id):
+            return False
+        jobs = await self.dispatch.jobs(
+            session,
+            work_line_id=work_line_id,
+            source_kinds=MANUAL_SOURCES,
+            point=point,
+            pending=True,
+        )
+        replaced = [job for job in jobs if job.origin.task_id not in (None, task_id)]
+        if not replaced:
+            return False
+        return all(
+            _arrived(
+                job,
+                next((a for a in job.actions if a.id == job.position_action_id), None),
+            )
+            for job in replaced
+        )
 
     async def reconcile_task(
         self,
@@ -268,7 +295,9 @@ class ManualRackFlow:
         pending = [m for m in pending if not m["rack_work_id"] or m["rack_work_id"] in active_ids]
         for role in roles:
             point = line.position_bindings.get(role + "_RACK")
-            if not point or await self.dispatch.has_position_conflict(session, point=point):
+            if not point or not await self._point_available_for_task(
+                session, work_line_id=line.id, point=point, task_id=task_id
+            ):
                 continue
             kind = "MANUAL_" + role
             plan = await self.original_target_plan(session, task) if role == "TRANSFER" else None
@@ -749,15 +778,12 @@ class ManualRackFlow:
             j
             for j in competing
             if j.id != job.id
+            and j.origin.task_id == task_id
             and (j.origin.point == origin.point or j.origin.rack_id == origin.rack_id)
         ]
         direct_unknown |= any(
             self.dispatch.has_external_responsibility(j, j.actions)
-            and (
-                j.origin.rack_id == origin.rack_id
-                or j.origin.task_id != task_id
-                or j.origin.point != origin.point
-            )
+            and (j.origin.rack_id == origin.rack_id or j.origin.point != origin.point)
             for j in others
         )
         coverage.append(
@@ -929,7 +955,13 @@ class ManualRackFlow:
                     for n in original_inputs
                 ):
                     unknown = True
-            if m["status"] not in {"PENDING", "STARTED", "CANCELLED", "COMPLETED"}:
+            if m["status"] not in {
+                "PENDING",
+                "STARTED",
+                "CANCELLED",
+                "COMPLETED",
+                "SUPERSEDED",
+            }:
                 unknown = True
             if m["kind"] == "DIRECT":
                 if m["status"] == "COMPLETED" and not any(
@@ -1111,6 +1143,63 @@ class ManualRackFlow:
             ),
         )
 
+    async def _record_arrival(self, session, job, action, now_ms):
+        if not _arrived(job, action):
+            return
+        members = self.tables["member"]
+        await session.execute(
+            members.update()
+            .where(
+                members.c.rack_work_id == job.id,
+                members.c.preparation_action_id == action.id,
+                members.c.arrived_at_ms.is_(None),
+            )
+            .values(
+                arrived_at_ms=now_ms,
+                arrival_state="ARRIVED",
+            )
+        )
+
+    async def _close_members_on_departure_ack(self, session, job, now_ms):
+        if job.closure_reason != "DEPARTURE_ACK":
+            return
+        members = self.tables["member"]
+        departure = next((a for a in job.actions if a.id == job.current_action_id), None)
+        rows = await self._rows(session, "member", members.c.rack_work_id == job.id)
+        for row in rows:
+            values = dict(
+                departure_state="CLOSED",
+                departure_job_id=job.id,
+                departure_action_id=job.current_action_id,
+                departure_submit_operation_id=(
+                    departure.submit_operation_id if departure is not None else None
+                ),
+                departure_submit_message_id=(
+                    departure.submit_message_id if departure is not None else None
+                ),
+                departure_observed_at_ms=now_ms,
+                departure_basis=departure.acceptance_basis if departure is not None else None,
+            )
+            if row["status"] in {"COMPLETED", "CANCELLED", "SUPERSEDED"}:
+                await session.execute(
+                    members.update().where(members.c.id == row["id"]).values(**values)
+                )
+                continue
+            values.update(
+                status="COMPLETED",
+                pending=False,
+                closed_at_ms=row["closed_at_ms"] or now_ms,
+                completion_basis={
+                    "kind": "DEPARTURE_ACK",
+                    "departure_job_id": job.id,
+                    "departure_action_id": job.current_action_id,
+                    "observed_at_ms": now_ms,
+                },
+            )
+            await session.execute(
+                members.update().where(members.c.id == row["id"]).values(**values)
+            )
+
     async def advance_rack(self, session, *, rack_work_id, now_ms=None):
         job = await self.dispatch.progress(session, job_id=rack_work_id)
         if not job or job.origin.source_kind not in MANUAL_SOURCES:
@@ -1169,17 +1258,32 @@ class ManualRackFlow:
             allow_confirmed_cancelled_rejection = (
                 cancelled_member is not None and active_member is None
             )
+        now_ms = int(time() * 1000) if now_ms is None else now_ms
         job = await self.dispatch.advance(
             session,
             job_id=job.id,
             demand=demand,
             handoff=handoff,
-            now_ms=int(time() * 1000) if now_ms is None else now_ms,
+            now_ms=now_ms,
             allow_confirmed_cancelled_rejection=allow_confirmed_cancelled_rejection,
         )
         entry = next((a for a in job.actions if a.kind == "ENTER"), None)
+        await self._record_arrival(session, job, entry, now_ms)
+        if entry is not None and _arrived(job, entry):
+            await supersede_point_members(
+                session,
+                self.dispatch,
+                work_line_id=job.origin.work_line_id,
+                point=job.origin.point,
+                current_job_id=job.id,
+                current_action_id=entry.id,
+                now_ms=now_ms,
+                source_kinds=MANUAL_SOURCES,
+                rack_table=self.tables["member"],
+            )
         if first_arrival and job.origin.source_kind == "MANUAL_RETURN" and _arrived(job, entry):
             await self._arrival_report(session, job, entry)
+        await self._close_members_on_departure_ack(session, job, now_ms)
         if not job.pending:
             return job.state
         if not job.actions:
@@ -1199,7 +1303,12 @@ class ManualRackFlow:
             return "WAITING_FOR_ORIGINAL_FACTS"
         if not _arrived(job, latest):
             return "RECOVERY_REQUIRED"
-        if await self.dispatch.has_position_conflict(session, point=job.origin.point):
+        if not await self._point_available_for_task(
+            session,
+            work_line_id=job.origin.work_line_id,
+            point=job.origin.point,
+            task_id=task["task_id"],
+        ):
             return "POSITION_CONFLICT"
         if (
             handoff.state != "UNKNOWN"

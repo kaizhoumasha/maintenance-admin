@@ -957,7 +957,10 @@ class SmtManualTaskFlow:
             return False, {}
         if any(
             (m["status"] == "CANCELLED" and not m["cancelled_operation_id"])
-            or (m["kind"] == "DIRECT" and m["status"] not in {"COMPLETED", "CANCELLED"})
+            or (
+                m["kind"] == "DIRECT"
+                and m["status"] not in {"COMPLETED", "CANCELLED", "SUPERSEDED"}
+            )
             for m in members
         ):
             return False, {}

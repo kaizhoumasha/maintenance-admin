@@ -20,6 +20,9 @@ from app.businesses._components.rack_dispatch.contracts import (
     PointDemand,
     PointRef,
 )
+from app.businesses._components.sorting_task.occupancy import (
+    supersede_point_members,
+)
 from app.businesses.bin_types import BinType
 from app.core.strict_json import canonical_digest
 from app.integrations.ecs_callback.binding import DeviceBinding
@@ -1095,42 +1098,20 @@ class AutoRackPorts:
         now_ms: int,
     ) -> None:
         """Release older task projections when a newer rack is observed at a point."""
-        jobs = await self.dispatch.jobs(
+        await supersede_point_members(
             session,
+            self.dispatch,
             work_line_id=work_line_id,
+            point=point,
+            current_job_id=current_job_id,
+            current_action_id=current_action_id,
+            now_ms=now_ms,
             source_kinds=(
                 "AUTO_INBOUND_SOURCE",
                 "AUTO_OUTBOUND_RETURN",
                 "AUTO_OUTBOUND_TARGET",
             ),
-            point=point,
-            pending=True,
         )
-        previous_job_ids = tuple(job.id for job in jobs if job.id != current_job_id)
-        if not previous_job_ids:
-            return
-        rows = await session.scalars(
-            select(SortingRack)
-            .where(
-                SortingRack.rack_job_id.in_(previous_job_ids),
-                SortingRack.arrived_at_ms.is_not(None),
-                SortingRack.status.in_(("PLANNED", "ACTIVE")),
-            )
-            .with_for_update()
-        )
-        for row in rows:
-            row.status = "SUPERSEDED"
-            row.pending = False
-            row.closed_at_ms = row.closed_at_ms or now_ms
-            row.terminal_at_ms = row.terminal_at_ms or now_ms
-            row.terminal_basis = {
-                **(row.terminal_basis or {}),
-                "kind": "POINT_SUPERSEDED",
-                "point": point,
-                "superseded_by_rack_job_id": current_job_id,
-                "superseded_by_action_id": current_action_id,
-                "observed_at_ms": now_ms,
-            }
 
     @staticmethod
     def _departure(member, progress, action, now_ms):

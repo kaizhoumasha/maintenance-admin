@@ -221,6 +221,43 @@ async def test_old_report_and_late_result_keep_original_rack_after_current_task_
     )
 
 
+async def test_new_task_arrival_replaces_old_return_projection_at_same_point(manual_racks):
+    flow = manual_racks
+    await flow.ready()
+    await flow.plan()
+    await flow.reconcile()
+    old = next(row for row in await flow.rows("rack") if row["task_id"] == "T1")
+    old_entry = next(row for row in await flow.rows("rack_action") if row["job_id"] == old["id"])
+    await flow.rack_outcome(old_entry, face="A")
+    assert await flow.rack_advance(old["id"], now_ms=10) == "WORKING"
+
+    async with flow.factory.begin() as session:
+        await session.execute(
+            update(flow.tables["task"])
+            .where(flow.tables["task"].c.task_id == "T1")
+            .values(status="COMPLETED")
+        )
+
+    await flow.ready("T2")
+    await flow.plan(task_id="T2")
+    await flow.reconcile("T2")
+    current = next(row for row in await flow.rows("rack") if row["task_id"] == "T2")
+    current_entry = next(
+        row for row in await flow.rows("rack_action") if row["job_id"] == current["id"]
+    )
+    await flow.rack_outcome(current_entry, face="A")
+    assert await flow.rack_advance(current["id"], now_ms=20) == "WORKING"
+
+    rows = await flow.rows("member")
+    old_member = next(row for row in rows if row["task_id"] == "T1")
+    current_member = next(row for row in rows if row["task_id"] == "T2")
+    assert (
+        old_member["assignment_kind"] == current_member["assignment_kind"] == "MANUAL_DIRECT_PICK"
+    )
+    assert old_member["status"] == "SUPERSEDED" and not old_member["pending"]
+    assert current_member["arrival_state"] == "ARRIVED"
+
+
 async def test_independent_report_survives_deleted_line(manual_host):
     from sqlalchemy import delete
 

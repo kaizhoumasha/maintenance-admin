@@ -50,6 +50,10 @@ async def test_departure_callback_alone_does_not_close_original_job(
     await flow.acknowledge(departure)
     assert await flow.rack_advance(work["id"]) == "COMPLETED"
     assert len([a for a in await flow.rows("rack_action") if a["rack_work_id"] == work["id"]]) == 2
+    members = [m for m in await flow.rows("member") if m["rack_work_id"] == work["id"]]
+    if members:
+        assert members[0]["departure_state"] == "CLOSED"
+        assert members[0]["departure_action_id"] == departure["id"]
 
 
 @pytest.mark.parametrize("outside", [True, False])
