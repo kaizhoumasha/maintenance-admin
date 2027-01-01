@@ -32,14 +32,24 @@ class WorkLineBusy(RuntimeError):
 
 
 async def lock_workline(session, work_line_id, *, nowait=False):
+    started = perf_counter()
     try:
-        return await session.scalar(
+        line = await session.scalar(
             select(WorkLine.id).where(WorkLine.id == work_line_id).with_for_update(nowait=nowait)
         )
     except DBAPIError as error:
         if nowait and database_failure_code(error) == "55P03":
             raise WorkLineBusy(work_line_id) from error
         raise
+    timing = getattr(session, "info", {}).get("auto_lock_timing")
+    if line is not None and timing is not None and "acquired" not in timing:
+        acquired = perf_counter()
+        timing.update(
+            work_line_id=work_line_id,
+            acquired=acquired,
+            workline_lock_wait_ms=(acquired - started) * 1000,
+        )
+    return line
 
 
 async def lock_line(
@@ -53,6 +63,29 @@ async def lock_line(
     task_id=None,
     nowait=False,
 ):
+    # Only the caller-owned SERIALIZABLE TASK attempt can reuse a full admission.
+    # Savepoint rollback can release locks, so never publish or reuse inside one.
+    cache = getattr(session, "info", {}).get("auto_task_locks")
+    scope = None
+    if (
+        cache is not None
+        and dispatch is not None
+        and task_id is None
+        and not session.in_nested_transaction()
+    ):
+        include_job_ids = tuple(include_job_ids)
+        scope = (session.get_transaction(), dispatch, work_line_id)
+        held = cache.get(scope)
+        if held is not None:
+            prior_roller, covered, bindings = held
+            if (roller is None or roller is prior_roller) and covered.issuperset(include_job_ids):
+                # Own writes can admit another job even under a stable snapshot.
+                current = await dispatch.admission_jobs(
+                    session, work_line_id=work_line_id, include_late_arrivals=roller is not None
+                )
+                if all(job.id in covered for job in current):
+                    return bindings
+
     started = perf_counter() if timing is not None else 0.0
     try:
         await lock_workline(session, work_line_id, nowait=nowait)
@@ -119,4 +152,12 @@ async def lock_line(
         raise RackLockSetChanged("original AUTO dispatch jobs changed during lock acquisition")
     if timing is not None:
         timing["all_locks_ms"] += (perf_counter() - started) * 1000
+    if scope is not None:
+        # Earlier successful admissions still hold their locks until outer commit.
+        locked = frozenset(job_ids)
+        if held is not None:
+            locked |= covered
+            if roller is None:
+                roller = prior_roller
+        cache[scope] = (roller, locked, bindings)
     return bindings

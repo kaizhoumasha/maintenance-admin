@@ -1,5 +1,7 @@
 """AUTO-owned original release and completion recovery; caller owns one transaction."""
 
+from time import perf_counter
+
 from sqlalchemy import select
 
 from app.businesses._components.bin_roller.completion import release_intent, supply_bypass_evidence
@@ -407,6 +409,20 @@ class TaskFlow:
         return await self._obligation_basis(session, task, now_ms)
 
     async def _obligation_basis(self, session, task, now_ms):
+        timing = session.info.get("auto_lock_timing")
+        started = perf_counter()
+        if timing is not None:
+            timing["task_id"] = task.task_id
+            timing.setdefault("plate_check_count", 0)
+        try:
+            return await self._check_obligations(session, task, now_ms, timing)
+        finally:
+            if timing is not None:
+                timing["completion_check_ms"] = (
+                    timing.get("completion_check_ms", 0) + (perf_counter() - started) * 1000
+                )
+
+    async def _check_obligations(self, session, task, now_ms, timing):
         if not await RollerPorts.prepared(session, task):
             return None
         inputs = tuple(
@@ -436,6 +452,31 @@ class TaskFlow:
             )
         ):
             return None
+        # These are necessary completion conditions. Passing the cheap checks
+        # never substitutes for validating the original evidence below.
+        for model, blocker in (
+            (AutoBinWork, AutoBinWork.release_decided_at_ms.is_(None)),
+            (AutoInboundDecisionRound, AutoInboundDecisionRound.unresolved),
+            (AutoOutboundDecisionRound, AutoOutboundDecisionRound.unresolved),
+            (
+                AutoOutboundPlate,
+                AutoOutboundPlate.report_consumed_at_ms.is_(None)
+                & AutoOutboundPlate.empty_observation.is_(None)
+                & AutoOutboundPlate.physical_closure_basis.is_(None),
+            ),
+            (
+                AutoInboundPlate,
+                AutoInboundPlate.report_consumed_at_ms.is_(None)
+                & AutoInboundPlate.final_decision_round_id.is_(None),
+            ),
+        ):
+            if (
+                await session.scalar(
+                    select(model.id).where(model.task_id == task.task_id, blocker).limit(1)
+                )
+                is not None
+            ):
+                return None
         inbound_plates = list(
             await session.scalars(
                 select(AutoInboundPlate).where(AutoInboundPlate.task_id == task.task_id)
@@ -450,12 +491,13 @@ class TaskFlow:
             ("inbound", inbound_plates, self.inbound),
             ("outbound", outbound_plates, self.outbound),
         ):
-            if plates and (
-                task.business_type != direction
-                or reader is None
-                or any([not await reader.closed(session, plate) for plate in plates])
-            ):
+            if plates and (task.business_type != direction or reader is None):
                 return None
+            for plate in plates:
+                if timing is not None:
+                    timing["plate_check_count"] += 1
+                if not await reader.closed(session, plate):
+                    return None
         if task.business_type == "inbound":
             members = list(
                 await session.scalars(

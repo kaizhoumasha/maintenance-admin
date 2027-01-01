@@ -1974,6 +1974,19 @@ class Outbound:
                 return False
         return True
 
+    async def _covered_supply_progress(self, session, task, supplies):
+        if self.roller is None:
+            return None
+        progress = await self.roller.get_supply_progress(
+            session, work_line_id=task.work_line_id, task_id=task.task_id
+        )
+        expected = {(m.plan_revision, m.rack_id, m.rack_face) for m in supplies}
+        if {
+            (p.source.plan_revision, p.source.rack_id, p.source.rack_face) for p in progress
+        } != expected or len(progress) != len(expected):
+            return None
+        return progress
+
     async def target_demand(self, session, *, job, rows):
         """Only original, fully covered production demand may release a TRANSFER rack."""
         task = await session.get(AutoTask, job.origin.task_id)
@@ -2036,6 +2049,16 @@ class Outbound:
             ).retention_basis(session, task, now_ms=task.closed_at_ms)
             if proof is not None and await self.target_clear(session, job_id=job.id):
                 return "NONE"
+        # An executing task can release this target only for a verified REPLACE.
+        # Missing coverage can yield UNKNOWN, so retain the full path in that case.
+        if task.status == "EXECUTING" and not any(
+            p.put_call_key is None and p.final_decision_round_id is not None for p in plates
+        ):
+            if (
+                not supplies
+                or await self._covered_supply_progress(session, task, supplies) is not None
+            ):
+                return "CONTINUE"
         plate_ids = {p.id for p in plates}
         plates_by_id = {plate.id: plate for plate in plates}
         current_material_round_ids = {
@@ -2112,15 +2135,8 @@ class Outbound:
         if not bins and not members:
             return "CONTINUE"
         if supplies:
-            if self.roller is None:
-                return "UNKNOWN"
-            progress = await self.roller.get_supply_progress(
-                session, work_line_id=task.work_line_id, task_id=task.task_id
-            )
-            expected = {(m.plan_revision, m.rack_id, m.rack_face) for m in supplies}
-            if {
-                (p.source.plan_revision, p.source.rack_id, p.source.rack_face) for p in progress
-            } != expected or len(progress) != len(expected):
+            progress = await self._covered_supply_progress(session, task, supplies)
+            if progress is None:
                 return "UNKNOWN"
             from .task_flow import supply_member_closed
 
