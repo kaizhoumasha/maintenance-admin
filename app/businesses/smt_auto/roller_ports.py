@@ -5,6 +5,7 @@ from datetime import UTC, datetime
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from app.businesses._components.bin_roller.ports import (
     CurrentTask,
@@ -285,6 +286,55 @@ class RollerPorts:
         await session.flush()
         return True
 
+    async def withdraw_unfed_batch(
+        self, session, *, task_id, work_line_id, source, operation_id, members
+    ):
+        """Retire only observations tied to an unstarted, explicitly withdrawn batch."""
+        member = aliased(AutoBinWork)
+        rows = await session.execute(
+            select(AutoBinWork, member, AutoSupplyMember)
+            .join(
+                member, AutoBinWork.exception_basis["pending_member_id"].as_integer() == member.id
+            )
+            .join(AutoSupplyMember, member.sorting_rack_id == AutoSupplyMember.id)
+            .where(
+                AutoBinWork.task_id == task_id,
+                AutoBinWork.work_line_id == work_line_id,
+                AutoBinWork.status == "REVIEW",
+                AutoBinWork.production_hold_reason == "UNRESOLVED_BATCH",
+                AutoBinWork.release_command_code.is_(None),
+                AutoBinWork.bin_code == member.bin_code,
+                member.task_id == task_id,
+                member.work_line_id == work_line_id,
+                member.plan_revision == source.plan_revision,
+                member.inbound_batch_operation_id == operation_id,
+                member.status == "CANCELLED",
+                member.arrival_id.is_(None),
+                member.release_command_code.is_(None),
+                AutoSupplyMember.task_id == task_id,
+                AutoSupplyMember.plan_revision == source.plan_revision,
+                AutoSupplyMember.rack_id == source.rack_id,
+                AutoSupplyMember.rack_face == source.rack_face,
+                AutoSupplyMember.withdrawn_by_input_id.is_not(None),
+            )
+            .order_by(AutoBinWork.id)
+            .with_for_update(of=AutoBinWork, nowait=True)
+        )
+        manifest = {item["bin_code"]: item for item in members}
+        for early, original, rack in rows:
+            basis = original.cancel_basis or {}
+            if (
+                basis.get("kind") == "PLAN_MEMBERS"
+                and basis.get("input_id") == rack.withdrawn_by_input_id
+                and original.bin_code in manifest
+                and original.inbound_snapshot == manifest[original.bin_code]
+            ):
+                early.status, early.production_hold_reason = "SUPERSEDED", None
+                early.exception_basis = {
+                    **early.exception_basis,
+                    "withdrawn_by_input_id": rack.withdrawn_by_input_id,
+                }
+
     async def _authorized(self, session, work):
         return self.roller is not None and await self.roller.feed_authorized(
             session,
@@ -319,7 +369,9 @@ class RollerPorts:
             and await self._authorized(session, member)
         )
 
-    async def original_scan2_visit(self, session, *, task_id, bin_code):
+    async def original_scan2_visit(
+        self, session, *, task_id, work_line_id, bin_code, device_code, scanned_at
+    ):
         # A later plan for another face does not create a new visit. Only
         # an authorized reassignment of this BIN supersedes its prior passage.
         rows = await session.scalars(
@@ -328,12 +380,31 @@ class RollerPorts:
                 AutoBinWork.task_id == task_id,
                 AutoBinWork.bin_code == bin_code,
                 AutoBinWork.association == "TASK",
-                AutoBinWork.status.in_(("PENDING", "CANCELLED", "COMPLETED", "AT_SCAN2")),
+                AutoBinWork.work_line_id == work_line_id,
+                AutoBinWork.status.in_(("PENDING", "CANCELLED", "COMPLETED", "AT_SCAN2"))
+                | (
+                    (AutoBinWork.status == "REVIEW")
+                    & (AutoBinWork.production_hold_reason == "UNRESOLVED_BATCH")
+                    & (AutoBinWork.device_code == device_code)
+                    & (AutoBinWork.raw_bin_code == f"{bin_code}-C")
+                    & (AutoBinWork.scanned_at >= scanned_at)
+                    & AutoBinWork.release_command_code.is_(None)
+                ),
             )
             .order_by(AutoBinWork.plan_revision.desc(), AutoBinWork.id.desc())
         )
         # The normal first visit is authorized once in accept_scan2.
-        candidates = rows.all()
+        visits = rows.all()
+        candidates = [row for row in visits if row.status != "REVIEW"]
+        # The immediately preceding event can belong to a different BIN. Reuse
+        # the original passage before creating a new one for a stale rescan.
+        pending = {row.id for row in candidates if row.status == "PENDING"}
+        for early in visits:
+            if (
+                early.status == "REVIEW"
+                and (early.exception_basis or {}).get("pending_member_id") in pending
+            ):
+                return early.arrival_id
         if not any(row.arrival_id is not None for row in candidates):
             return None
         for row in candidates:
@@ -380,7 +451,12 @@ class RollerPorts:
                 member = authorized[0]
             elif not candidates and arrival.raw_bin_code == f"{arrival.bin_code}-C":
                 completed = await self.original_scan2_visit(
-                    session, task_id=task.task_id, bin_code=arrival.bin_code
+                    session,
+                    task_id=task.task_id,
+                    work_line_id=arrival.work_line_id,
+                    bin_code=arrival.bin_code,
+                    device_code=arrival.device_code,
+                    scanned_at=arrival.scanned_at,
                 )
                 if completed is not None:
                     return completed
@@ -463,8 +539,9 @@ class RollerPorts:
             )
             session.add(member)
         if member.origin_kind == "RACK_BATCH" and member.status == "PENDING":
-            for early in await session.scalars(
-                select(AutoBinWork).where(
+            observations = await session.scalars(
+                select(AutoBinWork)
+                .where(
                     AutoBinWork.task_id == member.task_id,
                     AutoBinWork.work_line_id == arrival.work_line_id,
                     AutoBinWork.device_code == arrival.device_code,
@@ -472,10 +549,13 @@ class RollerPorts:
                     AutoBinWork.status == "REVIEW",
                     AutoBinWork.production_hold_reason == "UNRESOLVED_BATCH",
                     AutoBinWork.release_command_code.is_(None),
-                    AutoBinWork.scanned_at < arrival.scanned_at,
                     AutoBinWork.exception_basis["pending_member_id"].as_integer() == member.id,
                 )
-            ):
+                .order_by(AutoBinWork.scanned_at.desc(), AutoBinWork.id.desc())
+            )
+            for early in observations:
+                if early.scanned_at >= arrival.scanned_at:
+                    return early.arrival_id
                 # Only resolve the observation. Its passage may still own a SCAN1 Result.
                 early.status, early.production_hold_reason = "SUPERSEDED", None
                 early.exception_basis = {

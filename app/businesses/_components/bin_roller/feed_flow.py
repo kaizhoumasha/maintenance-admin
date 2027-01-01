@@ -113,6 +113,23 @@ async def advance_face(roller, session, face_id):
     if manifest is None:
         return "WAITING_FOR_ALLOCATION"
     if supply_stopped(roller, face) and face["phase"] == "WAIT_FEED_DECISION":
+        withdraw = getattr(roller.production, "withdraw_unfed_batch", None)
+        if (
+            withdraw is not None
+            and manifest["result"] == "READY"
+            and face["feed_cursor"] == 0
+            and face["step_id"] is None
+            and face["current_transport_task_id"] is None
+            and face["current_client_request_id"] is None
+        ):
+            await withdraw(
+                session,
+                task_id=face["scope_id"],
+                work_line_id=face["work_line_id"],
+                source=SourceFaceRef(face["plan_revision"], face["rack_id"], face["rack_face"]),
+                operation_id=face["feed_operation_id"],
+                members=manifest["bins"],
+            )
         await repo.close(session, "face_work", face_id, "WITHDRAWN")
         return "CLOSED"
     if manifest["result"] == "RACK_FACE_DONE":

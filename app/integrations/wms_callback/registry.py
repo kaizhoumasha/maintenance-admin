@@ -58,9 +58,15 @@ class Conflict(Outcome):
 class Rejected(Outcome):
     """422 REJECTED:业务上不接受;平台会回滚处理器写入的所有行。"""
 
-    def __init__(self, reason_code: str = "INVALID_EVIDENCE"):
+    def __init__(
+        self,
+        reason_code: str = "INVALID_EVIDENCE",
+        *,
+        after_recheck_rollback: Callable[[], None] | None = None,
+    ):
         super().__init__(reason_code)
         self.reason_code = reason_code
+        self.after_recheck_rollback = after_recheck_rollback
 
 
 class Unavailable(Outcome):

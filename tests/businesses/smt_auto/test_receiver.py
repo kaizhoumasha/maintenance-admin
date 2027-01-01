@@ -388,3 +388,47 @@ async def test_missing_revision_blocks_confirmation_until_original_replay(auto_r
                 select(AutoTaskRequest).where(AutoTaskRequest.purpose == "COMPLETION")
             )
             assert sent.requested_plan_revision == 3
+
+
+async def test_rejected_original_revision_stops_blocking_completion(auto_receiver):
+    from app.businesses.smt_auto.task_flow import TaskFlow
+
+    f = auto_receiver
+    await start(f, direction="outbound")
+    await f.accept_prepare()
+    await f.transactions.advance("PREPARE_RESULT", "task", now_ms=200)
+
+    def delta(revision, **members):
+        return f.message("plan_delta", dict(task_id="task", plan_revision=revision, **members))
+
+    first = delta(1, added_return_racks=[dict(rack_id="R", rack_faces=["90"])])
+    second = delta(2, target_rack=dict(rack_id="T2", rack_face="90"))
+    third = delta(3, target_rack=dict(rack_id="T3", rack_face="90"))
+    assert (await f.deliver(first)).status_code == 202
+    assert (await f.deliver(third)).status_code == 409
+    assert (await f.deliver(second)).status_code == 202
+    assert (await f.deliver(third, rollback=True)).status_code == 422
+    _, blocked, receipt, *_ = await snapshot(f, third)
+    assert (blocked.disposition, blocked.block_reason, receipt.status_code) == (
+        "BLOCKED",
+        "MISSING_REVISION",
+        409,
+    )
+    for _ in range(2):
+        assert (await f.deliver(third)).status_code == 422
+    task, rejected, receipt, *_ = await snapshot(f, third)
+    assert task.plan_revision == 2 and receipt.status_code == 422
+    assert rejected.id == blocked.id and rejected.disposition == "REJECTED"
+    assert rejected.block_reason is None and rejected.applied_plan_revision is None
+    cancel = f.message(
+        "cancel",
+        dict(
+            task_id="task",
+            cancel_scope="PLAN_MEMBERS",
+            direct_pick_sources=[dict(plan_revision=1, rack_id="R", rack_face="90")],
+        ),
+    )
+    assert (await f.deliver(cancel)).status_code == 202
+    async with f.factory.begin() as session:
+        flow = TaskFlow(f.transactions.host.wms)
+        assert await flow.advance(session, task_id="task", now_ms=400) == "CONFIRMING"

@@ -185,7 +185,12 @@ async def accept_scan(roller, ctx: EcsEventContext, payload: ScanCompletedData):
         existing_visit = getattr(roller.production, "original_scan2_visit", None)
         if existing_visit and payload.bin_code == f"{bin_code}-C":
             original_id = await existing_visit(
-                ctx.session, task_id=current.task_id, bin_code=bin_code
+                ctx.session,
+                task_id=current.task_id,
+                work_line_id=ctx.work_line_id,
+                bin_code=bin_code,
+                device_code=ctx.device_code,
+                scanned_at=ctx.timestamp,
             )
             if original_id is not None:
                 original = await repo._one(ctx.session, table, table.c.id == original_id)

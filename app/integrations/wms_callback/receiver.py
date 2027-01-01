@@ -255,6 +255,14 @@ async def _handle(
             await savepoint.rollback()
         if isinstance(outcome, Unavailable) and not pending:
             raise _UnstoredUnavailable(_unavailable(operation_id))
+    # Reject all attempted business writes first. Only the original pending input
+    # may need its final disposition recorded alongside the updated receipt.
+    if (
+        original_response is not None
+        and isinstance(outcome, Rejected)
+        and outcome.after_recheck_rollback is not None
+    ):
+        outcome.after_recheck_rollback()
     response = _answer(outcome, operation_id)
     json.dumps(response.body, allow_nan=False)
     exchange_id = await save_receipt_response(

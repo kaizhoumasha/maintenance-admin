@@ -802,10 +802,14 @@ PENDING -> CONFLICT -> REVIEW
 PENDING -> AT_SCAN2 -> COMPLETED
 PENDING/AT_SCAN2 -> CANCELLED
 任何状态 -> REVIEW 仅限关联或证据冲突
-早扫观察 REVIEW -> SUPERSEDED 仅限同一原始成员取得投送授权并重新扫码
+早扫观察 REVIEW -> SUPERSEDED 仅限同一成员授权后有效重扫，或精确撤回且证实未投送
 ```
 
 未投送的早扫保留原回调和到位证据。只有早扫已唯一指向一个待投送成员、同任务同线同设备同码发生更新的扫码、且原批次清单和实际投送游标或已登记搬运指令能证明授权时，才受理新扫码并关联原成员。早扫记录保存新到位引用，以 `SUPERSEDED` 退出复核，不伪造取消或 ECS 放行。原通行记录仍可消费尚未到达的 SCAN1 Result。未获授权的重复扫码仍幂等，冲突继续复核。
+
+扫码时间必须严格晚于同一成员在本任务、本线、同设备和同原始箱码下的早扫观察。即使中间插入其他 BIN，迟到或等时事件仍关联原通行记录，不另建通行、不占用成员、不发 WORK_PLAN。之后的有效重扫仍可正常登记一次首问。
+
+精确撤回时，只有原始 READY 清单、任务、供给面版本、BIN 和撤回输入均匹配，且早扫唯一指向该已撤回成员，才可在供给面关闭事务中解除早扫复核。要求投送游标为零，无搬运步骤、在途请求、生产到位或放行指令。观察保留原成员和撤回输入引用，成员保持 CANCELLED，不计入实际投送数，原 SCAN1 待办继续消费。缺少上述依据时仍保留复核。
 
 SCAN2 release 的成功消费是唯一的 BIN 业务完成转换。SCAN3/SCAN4 只能写独立退箱证据。
 
@@ -855,6 +859,8 @@ SCAN2 release 的成功消费是唯一的 BIN 业务完成转换。SCAN3/SCAN4 �
 原生产终局和唯一 SCAN2 放行意图已同事务保存，且其他前置满足时，即可登记 `sorting.task.completion_confirm`。WMS 返回 COMPLETED 后保存原响应、身份和首次记录时间。只要任一必要的直接执行义务仍未闭合，任务保持 EXECUTING，继续复核同一份确认，禁止重发。复核发现同一身份的响应与首次记录不一致时保留原快照并返回冲突。原确认范围内的应放行 BIN 必须消费严格匹配、无 hold、无需对账的原成功 Result 才能完成本地任务。SCAN3/4 退箱独立推进。
 
 登记确认和复核成功响应时，检查本任务高于已应用版本的 `BLOCKED plan_delta`。仍待重验的 `MISSING_REVISION`、`PREPARE_PENDING` 和 `WORKLINE_DISABLED` 都阻止收尾。WMS 补齐缺版并沿原身份重报后重新判定。已应用、被覆盖、重复或确定拒绝的输入不产生额外等待。
+
+原身份、摘要、请求时间和原回执都匹配的待重验输入，若重验明确拒绝，先回滚尝试应用计划的写入，再将原输入标为 REJECTED、清除阻塞原因并与 422 回执同事务提交。计划版本不变。外层回滚同时保留原阻塞和原回执，提交后重报复用拒绝结果。身份冲突或仍缺版不得解除等待。
 
 确认期间同版新到且尚未申请首轮 WORK_PLAN 的有效 BIN 按以下规则处理，覆盖原接口文档 §3.7.3 中该类 BIN 暂缓首问的时序。操作名称、字段和报文类型保持不变。
 
@@ -1063,6 +1069,7 @@ PICK 与 PUT 使用不同的 command identity、`call_key` 和 evidence 引用�
 - 两个不同 `task_id` 的 pending work 可以同时推进，一个 task 的 `55P03` 或 `40001` 不会把另一个 task 标为失败或阻塞其 WMS/ECS intent。
 - pending 扫描按 task 和有限分页执行，不扫描并锁定整条工作线的历史 detail rows；查询计划命中 task-scoped index。
 - `40001` 重试使用新 session、原 identity 和有上限的 jitter，`55P03` 只产生可重试 pending，不产生业务失败。
+- 入库 DECIDE 仅对本任务未撤回的候选来源按主键顺序取 NOWAIT 锁。有效来源被占用时整次推进回滚并释放工作线，保留原待办。禁止用 SKIP LOCKED 拼接不完整的 source_racks。解除争用后只登记一次完整决策，已撤回来源被锁不影响推进。
 - 物料 N 到达扫码平台后，N 的 material.decide/PUT 与 N+1 的 WORK_PLAN/PICK 可以同时在途；两套 ECS command identity、Result 和证据互不覆盖。
 - 任一 WMS/ECS/Transport 网络慢或失败时，数据库物理资源锁已释放，重试只恢复原 pending work。
 

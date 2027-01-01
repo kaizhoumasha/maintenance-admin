@@ -870,7 +870,9 @@ class WorkPlans:
         if self.dispatch is None:
             return None, None
         query = select(AutoInboundSourceMember).where(
-            AutoInboundSourceMember.task_id == task.task_id
+            AutoInboundSourceMember.task_id == task.task_id,
+            AutoInboundSourceMember.withdrawn_at_ms.is_(None),
+            AutoInboundSourceMember.withdrawn_by_input_id.is_(None),
         )
         if original is not None:
             query = query.where(
@@ -879,15 +881,13 @@ class WorkPlans:
                 AutoInboundSourceMember.preparation_action_id
                 == original.get("preparation_action_id"),
             )
-        members = tuple(
-            await session.scalars(query.order_by(AutoInboundSourceMember.id).with_for_update())
+        # A partial source list would change the WMS decision. Retry the whole
+        # advance on contention instead of waiting with the workline locked.
+        members = await session.scalars(
+            query.order_by(AutoInboundSourceMember.id).with_for_update(nowait=True)
         )
         sources, bindings = [], {}
         for member in members:
-            withdrawn_at = member.withdrawn_at_ms is not None
-            withdrawn_by = member.withdrawn_by_input_id is not None
-            if withdrawn_at or withdrawn_by:
-                continue
             plan = await session.get(AutoTaskInput, member.plan_input_id)
             if (
                 plan is None

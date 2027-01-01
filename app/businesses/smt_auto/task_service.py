@@ -308,7 +308,16 @@ class AutoTaskService:
             or original.request_timestamp != ctx.timestamp
         ):
             raise Conflict({"reason_code": "IDEMPOTENCY_CONFLICT"})
-        return await self.accept_task_plan_delta(ctx, payload)
+        try:
+            return await self.accept_task_plan_delta(ctx, payload)
+        except Rejected as refusal:
+            reason = refusal.reason_code
+
+            def close_original():
+                original.disposition, original.block_reason = "REJECTED", None
+                original.business_outcome = {"code": "REJECTED", "data": {"reason_code": reason}}
+
+            return Rejected(reason, after_recheck_rollback=close_original)
 
     async def accept_task_issued(self, ctx, payload):
         session = ctx.session

@@ -1887,3 +1887,54 @@ async def test_inbound_report_skips_contended_material_row(ready_inbound):
             await asyncio.wait_for(
                 service.advance("INBOUND_REPORT", h.plate_id, now_ms=55), timeout=1.25
             )
+
+
+@pytest.mark.parametrize("direction_host", ["postgres"], indirect=True)
+@pytest.mark.parametrize("withdrawn", [False, True])
+async def test_material_decision_only_contends_for_active_sources(ready_inbound, withdrawn):
+    import asyncio
+
+    from app.businesses.smt_auto.locking import WorkLineBusy
+    from app.businesses.smt_auto.service import SmtAutoService
+
+    host = ready_inbound
+    service = SmtAutoService(replace(host.dispatch.capabilities, ecs=host.ecs))
+    service.inbound = host.inbound
+    first = await service.advance("INBOUND_PLATE", host.plate_id, now_ms=40)
+    assert (await host.arm_result(first.pick_command_code, scan=True)).status_code == 200
+    decisions = select(AutoInboundDecisionRound).where(
+        AutoInboundDecisionRound.plate_id == host.plate_id,
+        AutoInboundDecisionRound.purpose == "MATERIAL_DECIDE",
+    )
+    if withdrawn:
+        async with host.factory.begin() as session:
+            await cancel_source(session, "other")
+    async with host.factory.begin() as holder:
+        assert await holder.scalar(
+            select(AutoInboundSourceMember.id)
+            .where(AutoInboundSourceMember.rack_id == "other")
+            .with_for_update()
+        )
+        if withdrawn:
+            result = await asyncio.wait_for(
+                service.advance("INBOUND_PLATE", host.plate_id, now_ms=50), 1.5
+            )
+            assert result.decision_operation_id
+            decision = (await holder.scalars(decisions)).one()
+            assert decision.request_data["source_racks"] == [
+                dict(rack_id="rack", location_code="P")
+            ]
+            return
+        with pytest.raises(WorkLineBusy):
+            await asyncio.wait_for(service.advance("INBOUND_PLATE", host.plate_id, now_ms=50), 1.5)
+        assert await holder.get(WorkLine, 1, with_for_update={"nowait": True})
+        assert await holder.scalar(decisions) is None
+    retry = await service.advance("INBOUND_PLATE", host.plate_id, now_ms=60)
+    await service.advance("INBOUND_PLATE", host.plate_id, now_ms=70)
+    async with host.factory() as session:
+        original = (await session.scalars(decisions)).one()
+        assert original.operation_id == retry.decision_operation_id
+        assert original.request_data["source_racks"] == [
+            dict(rack_id="rack", location_code="P"),
+            dict(rack_id="other", location_code="Q"),
+        ]
