@@ -50,13 +50,28 @@ class SortingRack(Base):
         _owner_fk(
             "first_work_plan_round_id", "sorting_decision_rounds.decision_round_id", alter=True
         ),
-        UniqueConstraint(
+        Index(
+            "sorting_face_identity",
             "task_id",
             "plan_revision",
             "assignment_kind",
             "rack_id",
             "rack_face",
-            name="sorting_face_identity",
+            unique=True,
+            postgresql_where=text("assignment_kind <> 'MANUAL_DIRECT_PICK'"),
+            sqlite_where=text("assignment_kind <> 'MANUAL_DIRECT_PICK'"),
+        ),
+        Index(
+            "sorting_manual_member_identity",
+            "task_id",
+            "plan_revision",
+            "assignment_kind",
+            "rack_id",
+            "rack_face",
+            "slot_id",
+            unique=True,
+            postgresql_where=text("assignment_kind = 'MANUAL_DIRECT_PICK'"),
+            sqlite_where=text("assignment_kind = 'MANUAL_DIRECT_PICK'"),
         ),
         Index(
             "sorting_whole_rack",
@@ -75,7 +90,8 @@ class SortingRack(Base):
         ),
         CheckConstraint("rack_role IN ('SUPPLY','TARGET','RETURN')", name="sorting_racks_role"),
         CheckConstraint(
-            "status IN ('PLANNED','ACTIVE','COMPLETED','CANCELLED','SUPERSEDED','REVIEW')",
+            "status IN ('PLANNED','PENDING','STARTED','ACTIVE','COMPLETED','CANCELLED',"
+            "'SUPERSEDED','REVIEW')",
             name="sorting_racks_status",
         ),
         CheckConstraint(
@@ -96,32 +112,38 @@ class SortingRack(Base):
 
     id: Mapped[int] = mapped_column("rack_assignment_id", primary_key=True)
     rack_assignment_id = synonym("id")
-    task_id: Mapped[str] = mapped_column(ForeignKey("sorting_task.auto_task_id"), index=True)
+    task_id: Mapped[str] = mapped_column(ForeignKey("sorting_task.task_id"), index=True)
     plan_revision: Mapped[int] = mapped_column(BigInteger)
-    plan_input_id: Mapped[int] = mapped_column(Integer)
+    plan_input_id: Mapped[int | None] = mapped_column(Integer)
     work_line_id: Mapped[int | None] = mapped_column(BigInteger)
     workline_code: Mapped[str | None] = mapped_column(String(100))
     task_type: Mapped[str | None] = mapped_column(String(32))
-    assignment_kind: Mapped[str] = mapped_column(String(32))
+    assignment_kind: Mapped[str] = mapped_column(
+        String(32), default="MANUAL_DIRECT_PICK", server_default="MANUAL_DIRECT_PICK"
+    )
 
     rack_id: Mapped[str] = mapped_column(String(100))
     rack_face: Mapped[str | None] = mapped_column(String(10))
     slot_id: Mapped[str | None] = mapped_column(String(100))
-    rack_role: Mapped[str] = mapped_column(String(32), default="SUPPLY")
+    rack_role: Mapped[str] = mapped_column(String(32), default="SUPPLY", server_default="SUPPLY")
     plan_operation_id: Mapped[str | None] = mapped_column(String(200))
     plan_snapshot: Mapped[dict | None] = mapped_column(_snapshot())
     rack_job_id: Mapped[str | None] = mapped_column(String(200))
     preparation_action_id: Mapped[str | None] = mapped_column(String(200))
     departure_job_id: Mapped[str | None] = mapped_column(String(200))
     departure_action_id: Mapped[str | None] = mapped_column(String(200))
-    departure_state: Mapped[str] = mapped_column(String(32), default="NOT_REQUESTED")
+    departure_state: Mapped[str] = mapped_column(
+        String(32), default="NOT_REQUESTED", server_default="NOT_REQUESTED"
+    )
     departure_submit_operation_id: Mapped[str | None] = mapped_column(String(200))
     departure_submit_message_id: Mapped[int | None] = mapped_column(BigInteger)
     departure_result_ref: Mapped[str | None] = mapped_column(String(200))
     departure_basis: Mapped[dict | None] = mapped_column(_snapshot())
     departure_observed_at_ms: Mapped[int | None] = mapped_column(BigInteger)
-    arrival_state: Mapped[str] = mapped_column(String(32), default="NOT_REQUESTED")
-    status: Mapped[str] = mapped_column(String(20), default="PLANNED")
+    arrival_state: Mapped[str] = mapped_column(
+        String(32), default="NOT_REQUESTED", server_default="NOT_REQUESTED"
+    )
+    status: Mapped[str] = mapped_column(String(20), default="PLANNED", server_default="PLANNED")
     arrived_at_ms: Mapped[int | None] = mapped_column(BigInteger)
     cancelled_at_ms: Mapped[int | None] = mapped_column(BigInteger)
     cancelled_by_input_id: Mapped[int | None] = mapped_column(Integer)
@@ -131,7 +153,7 @@ class SortingRack(Base):
     pending: Mapped[bool] = mapped_column(Boolean, default=True, server_default=text("true"))
     next_check_at_ms: Mapped[int | None] = mapped_column(BigInteger)
 
-    rack_array_index: Mapped[int]
+    rack_array_index: Mapped[int | None]
     face_array_index: Mapped[int | None]
     supply_change_id: Mapped[str | None] = mapped_column(String(200))
     manual_bypass_evidence: Mapped[dict | None] = mapped_column(_snapshot())
@@ -140,7 +162,14 @@ class SortingRack(Base):
     first_work_plan_round_id: Mapped[int | None] = mapped_column(Integer, unique=True)
     terminal_basis: Mapped[dict | None] = mapped_column(_snapshot())
     terminal_at_ms: Mapped[int | None] = mapped_column(BigInteger)
-    normal_plan_due: Mapped[bool] = mapped_column(default=False)
+    normal_plan_due: Mapped[bool] = mapped_column(default=False, server_default=text("false"))
+    # MANUAL plan members reuse this ledger with their original string identity.
+    manual_member_id: Mapped[str | None] = mapped_column("id", String(200), unique=True)
+    kind: Mapped[str | None] = mapped_column(String(32))
+    member_order: Mapped[int | None] = mapped_column(Integer)
+    cancelled_operation_id: Mapped[str | None] = mapped_column(String(200))
+    rack_work_id: Mapped[str | None] = mapped_column(String(200))
+    arrival_report_operation_id: Mapped[str | None] = mapped_column(String(200))
     __mapper_args__ = {"polymorphic_on": assignment_kind}
 
 
@@ -221,7 +250,7 @@ class SortingBin(Base):
 
     id: Mapped[int] = mapped_column("sorting_bin_id", primary_key=True)
     sorting_bin_id = synonym("id")
-    task_id: Mapped[str | None] = mapped_column(ForeignKey("sorting_task.auto_task_id"), index=True)
+    task_id: Mapped[str | None] = mapped_column(ForeignKey("sorting_task.task_id"), index=True)
     plan_revision: Mapped[int | None] = mapped_column(BigInteger)
     work_line_id: Mapped[int] = mapped_column(BigInteger)
     workline_code: Mapped[str | None] = mapped_column(String(100))
@@ -231,8 +260,12 @@ class SortingBin(Base):
     device_code: Mapped[str | None] = mapped_column(String(100))
     raw_bin_code: Mapped[str | None] = mapped_column(String(100))
     scanned_at_ms: Mapped[int | None] = mapped_column(BigInteger)
-    association: Mapped[str] = mapped_column(String(20))
-    origin_kind: Mapped[str] = mapped_column(String(20), default="DIRECT_BIN")
+    association: Mapped[str] = mapped_column(
+        String(20), default="NO_TASK", server_default="NO_TASK"
+    )
+    origin_kind: Mapped[str] = mapped_column(
+        String(20), default="DIRECT_BIN", server_default="DIRECT_BIN"
+    )
     bin_member_ref: Mapped[str | None] = mapped_column(String(200))
     bin_code: Mapped[str | None] = mapped_column(String(100))
     bin_location: Mapped[str | None] = mapped_column(String(100))
@@ -240,7 +273,7 @@ class SortingBin(Base):
     inbound_batch_operation_id: Mapped[str | None] = mapped_column(String(200))
     inbound_snapshot: Mapped[dict | None] = mapped_column(_snapshot())
     arrival_snapshot: Mapped[dict | None] = mapped_column(_snapshot())
-    status: Mapped[str] = mapped_column(String(20), default="PENDING")
+    status: Mapped[str] = mapped_column(String(20), default="PENDING", server_default="PENDING")
     scan2_release_ref: Mapped[str | None] = mapped_column(String(200))
     scan2_release_command_code: Mapped[str | None] = mapped_column(String(200))
     scan2_release_result_snapshot: Mapped[dict | None] = mapped_column(_snapshot())
@@ -258,9 +291,18 @@ class SortingBin(Base):
     exception_basis: Mapped[dict | None] = mapped_column(_snapshot())
     terminal_basis: Mapped[dict | None] = mapped_column(_snapshot())
     terminal_at_ms: Mapped[int | None] = mapped_column(BigInteger)
-    normal_plan_due: Mapped[bool] = mapped_column(default=False)
+    normal_plan_due: Mapped[bool] = mapped_column(default=False, server_default=text("false"))
     release_decided_at_ms: Mapped[int | None] = mapped_column(BigInteger)
-    scanned_at = synonym("scanned_at_ms")
+    # MANUAL keeps its admission and completion state in the same arrival row.
+    scanned_at: Mapped[int | None] = mapped_column(BigInteger)
+    state: Mapped[str | None] = mapped_column(String(32))
+    reason: Mapped[str | None] = mapped_column(String(200))
+    admission_operation_id: Mapped[str | None] = mapped_column(String(200))
+    completed_operation_id: Mapped[str | None] = mapped_column(String(200))
+    completed_result: Mapped[str | None] = mapped_column(String(64))
+    command_code: Mapped[str | None] = mapped_column(String(200))
+    target_job_id: Mapped[str | None] = mapped_column(String(200))
+    target_action_id: Mapped[str | None] = mapped_column(String(200))
     release_command_code = synonym("scan2_release_command_code")
     release_result_ref = synonym("scan2_release_ref")
     release_result_snapshot = synonym("scan2_release_result_snapshot")
@@ -330,7 +372,7 @@ class SortingDecisionRound(Base):
 
     id: Mapped[int] = mapped_column("decision_round_id", primary_key=True)
     decision_round_id = synonym("id")
-    task_id: Mapped[str] = mapped_column(ForeignKey("sorting_task.auto_task_id"), index=True)
+    task_id: Mapped[str] = mapped_column(ForeignKey("sorting_task.task_id"), index=True)
     purpose: Mapped[str] = mapped_column(String(30))
     subject_kind: Mapped[str] = mapped_column(String(20), default=_subject)
     source_preparation_action_id: Mapped[str | None] = mapped_column(String(200))
@@ -558,7 +600,7 @@ class SortingMaterial(Base):
 
     id: Mapped[int] = mapped_column("material_id", primary_key=True)
     material_id = synonym("id")
-    task_id: Mapped[str] = mapped_column(ForeignKey("sorting_task.auto_task_id"), index=True)
+    task_id: Mapped[str] = mapped_column(ForeignKey("sorting_task.task_id"), index=True)
     work_line_id: Mapped[int] = mapped_column(BigInteger)
     workline_code: Mapped[str] = mapped_column(String(100))
     task_type: Mapped[str] = mapped_column(String(32))

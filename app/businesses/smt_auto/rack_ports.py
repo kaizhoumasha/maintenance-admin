@@ -231,7 +231,7 @@ class AutoRackPorts:
             else FactRef("missing_task", (origin.task_id or "missing",), ("UNKNOWN",))
         )
         coverage = (
-            Coverage("smt_auto_task", scope, anchor, tuple(_ref(t) for t in tasks)),
+            Coverage(AutoTask.__tablename__, scope, anchor, tuple(_ref(t) for t in tasks)),
         ) + tuple(
             Coverage(model.__tablename__, scope, anchor, tuple(_ref(r) for r in rows[model]))
             for model in COLLECTIONS

@@ -98,6 +98,14 @@ async def manual_flow(manual_sessions, monkeypatch):
         result = {}
         for key, table in tables.items():
             result[key] = table.to_metadata(metadata, name=prefix + key, schema=None)
+            # Shared sorting ledgers reference each other in production.  This
+            # isolated behavioral fixture owns only the MANUAL copies, so keep
+            # its local tables independent from production FK targets.
+            for foreign_key in list(result[key].foreign_key_constraints):
+                result[key].constraints.remove(foreign_key)
+                for element in foreign_key.elements:
+                    element.parent.foreign_keys.discard(element)
+                    result[key].foreign_keys.discard(element)
             for number, constraint in enumerate(result[key].constraints):
                 constraint.name = f"{prefix}{key}_constraint_{number}"
             for index in result[key].indexes:
@@ -1079,7 +1087,20 @@ async def native_manual_sessions(manual_sessions):
 
     metadata = MetaData(schema=SCHEMA)
     for table in (*TABLES.values(), *ROLLER.values(), AuditLog.__table__):
-        table.to_metadata(metadata)
+        cloned = table.to_metadata(metadata)
+        if cloned.name == "sorting_racks":
+            # The production shared rack ledger links its AUTO decision-round
+            # history.  This MANUAL profile fixture does not create that
+            # optional ledger, so keep the isolated schema independent.
+            for foreign_key in list(cloned.foreign_key_constraints):
+                if any(
+                    element.target_fullname.startswith("sorting_decision_rounds.")
+                    for element in foreign_key.elements
+                ):
+                    cloned.constraints.remove(foreign_key)
+                    for element in foreign_key.elements:
+                        element.parent.foreign_keys.discard(element)
+                        cloned.foreign_keys.discard(element)
     engine = manual_sessions.kw["bind"]
     async with engine.begin() as connection:
         await connection.run_sync(metadata.create_all)

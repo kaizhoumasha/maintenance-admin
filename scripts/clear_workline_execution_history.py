@@ -48,10 +48,10 @@ async def clear(database_url: str, workline_code: str, *, dry_run: bool) -> dict
                         SELECT task_id FROM tasks WHERE task_type = 'AUTO'
                     )
                     UNION
-                    SELECT 'smt_manual', command_code FROM enterprise_backend.smt_manual_bin
+                    SELECT 'smt_manual', command_code FROM enterprise_backend.sorting_bins
                     WHERE work_line_id = $1 AND task_id IN (
                         SELECT task_id FROM tasks WHERE task_type = 'MANUAL'
-                    )
+                    ) AND command_code IS NOT NULL
                 )
                 SELECT count(*) AS sorting_tasks,
                     count(*) FILTER (WHERE pending) AS pending_tasks,

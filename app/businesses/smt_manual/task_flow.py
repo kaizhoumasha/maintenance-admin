@@ -263,6 +263,9 @@ class SmtManualTaskFlow:
                     task_id=payload.task_id,
                     plan_revision=payload.plan_revision,
                     member_order=index,
+                    assignment_kind="MANUAL_DIRECT_PICK",
+                    rack_role="SUPPLY",
+                    status="PENDING",
                     **member,
                 )
             )

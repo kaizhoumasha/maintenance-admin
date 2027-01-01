@@ -27,14 +27,15 @@ LEGACY_TABLES = {
     "smt_auto_task_input",
 }
 
-# sorting_task is shared by SMT-AUTO and SMT-MANUAL.  MANUAL still owns its
-# input/request/member/bin records, so this AUTO detail cutover must retain them.
-MANUAL_TABLES = {
+# sorting_task is shared by SMT-AUTO and SMT-MANUAL.  The cutover retires the
+# former private detail ledgers for both owners in favor of shared sorting_*.
+SORTING_TASK_LEGACY_TABLES = {
     "smt_manual_input",
     "smt_manual_request",
     "smt_manual_task_member",
     "smt_manual_bin",
 }
+LEGACY_TABLES |= SORTING_TASK_LEGACY_TABLES
 
 
 async def insert_task(connection, task_id, line):
@@ -121,7 +122,6 @@ def check_schema(connection):
     schema = SCHEMA if connection.dialect.name == "postgresql" else None
     tables = set(inspector.get_table_names(schema=schema))
     assert not LEGACY_TABLES & tables
-    assert MANUAL_TABLES <= tables
     assert {"sorting_racks", "sorting_bins", "sorting_materials"} <= tables
     for table in TABLES.values():
         if table.name == "sorting_task":

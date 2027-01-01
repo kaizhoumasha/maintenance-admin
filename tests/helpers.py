@@ -2189,7 +2189,9 @@ def smt_manual_query(tables, key):
     if key in request_kinds:
         table = tables["request"]
         return (
-            select(table).where(table.c.kind == request_kinds[key]).order_by(table.c.operation_id)
+            select(*(column for column in table.c if column.name != "id"))
+            .where(table.c.kind == request_kinds[key])
+            .order_by(table.c.operation_id)
         )
     if key in {"completion", "rack_completion", "plan", "input"}:
         table = tables["input"]

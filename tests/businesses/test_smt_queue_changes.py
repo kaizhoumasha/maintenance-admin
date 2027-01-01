@@ -176,10 +176,11 @@ async def test_concurrent_first_issue_accepts_only_one_sorting_task_owner(callba
         async with callback_db() as session:
             row = await session.get(SortingTaskRecord, task_id)
             assert replies[row.task_type].status_code == 202
-            for mode, model in (("MANUAL", ManualInput), ("AUTO", AutoTaskInput)):
-                assert bool(
-                    await session.scalar(select(model.task_id).where(model.task_id == task_id))
-                ) == (mode == row.task_type)
+            inputs = (
+                await session.scalars(select(AutoTaskInput).where(AutoTaskInput.task_id == task_id))
+            ).all()
+            assert len(inputs) == 1
+            assert inputs[0].task_id == row.task_id
         monkeypatch.setattr(SortingTask, "accept", accept)
         for mode, reply in replies.items():
             replay = await deliver(messages[mode])
@@ -189,8 +190,10 @@ async def test_concurrent_first_issue_accepts_only_one_sorting_task_owner(callba
             assert replay.body == expected
     finally:
         async with callback_db.begin() as session:
-            for model in (ManualInput, AutoTaskInput, SortingTaskRecord):
-                await session.execute(delete(model).where(model.task_id == task_id))
+            await session.execute(delete(AutoTaskInput).where(AutoTaskInput.task_id == task_id))
+            await session.execute(
+                delete(SortingTaskRecord).where(SortingTaskRecord.task_id == task_id)
+            )
             await session.execute(
                 delete(WorkLine).where(
                     WorkLine.line_code.in_([f"{mode}-{task_id}" for mode in messages])

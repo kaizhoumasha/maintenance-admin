@@ -21,6 +21,10 @@ _OLD = (
     "smt_auto_supply_member",
     "smt_auto_task_request",
     "smt_auto_task_input",
+    "smt_manual_input",
+    "smt_manual_request",
+    "smt_manual_task_member",
+    "smt_manual_bin",
 )
 
 
@@ -36,9 +40,7 @@ def upgrade():
     for table in ("sorting_task", *_OLD):
         if bind.exec_driver_sql(f"SELECT 1 FROM {table} LIMIT 1").first():
             raise RuntimeError("sorting rewrite requires an empty database, no data is imported")
-    # Drop the legacy AUTO detail cycle together, without CASCADE.  The shared
-    # sorting_task identity also serves MANUAL, whose detail tables remain owned
-    # by the MANUAL runtime until that storage migration is completed.
+    # Drop the legacy AUTO and MANUAL detail cycle together, without CASCADE.
     bind.exec_driver_sql("DROP TABLE " + tables)
     ddl = Path(__file__).parents[1].joinpath("sorting_materials_v1.sql").read_text()
     for statement in ddl.split(";"):

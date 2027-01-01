@@ -165,7 +165,7 @@ async def force_ng_and_resume(
                         user_id=user.id,
                         action="sorting:bin:force_ng_and_resume",
                         trace_id=get_trace_id(),
-                        resource="smt_auto_bin_work",
+                        resource="sorting_bins",
                         resource_id=bin_work_id,
                         detail={**result, "reason": body.reason, "bin_route": "NG"},
                     )
