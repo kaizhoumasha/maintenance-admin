@@ -737,6 +737,11 @@ class OpeningMachineService:
                                 .is_not(True)
                             )
                         )
+                        & (
+                            (OpeningAction.kind != "OPEN_CARTON")
+                            | OpeningAction.request_data["work_arrived"].as_boolean().is_(True)
+                            | OpeningAction.request_data["cache_arrived"].as_boolean().is_(True)
+                        )
                         & ~OpeningAction.has_carton_successor()
                     )
                     active = await session.scalars(
@@ -897,8 +902,8 @@ class OpeningMachineService:
                             action.pending = False
                         else:
                             opened.state = "RESERVED"
-                            continue
-                        task.pending = True
+                        action.pending = False
+                        task.pending = not action.request_data.get("report_carton_opened")
                         continue
                     elif action_kind == "MOVE_BACKWARD":
                         action.pending = True
