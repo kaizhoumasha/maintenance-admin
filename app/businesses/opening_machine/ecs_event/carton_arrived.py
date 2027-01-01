@@ -3,7 +3,7 @@
 from typing import Annotated, Literal
 
 from pydantic import Field
-from sqlalchemy import or_, select, text
+from sqlalchemy import select, text
 
 from app.integrations.ecs_callback import CallbackPayload, EcsEventContext, ecs_event
 from app.models import WorkLine
@@ -41,23 +41,20 @@ async def carton_arrived(ctx: EcsEventContext, payload: CartonArrivedData) -> No
             text("SELECT pg_advisory_xact_lock(hashtext(:lock_key))"),
             {"lock_key": f"opening_machine:carton_location:{payload.location}"},
         )
+    identity_filter = (
+        OpeningCarton.carton_id == payload.carton_id
+        if payload.carton_id is not None
+        else OpeningCarton.barcode == payload.barcode
+    )
     carton = await ctx.session.scalar(
-        select(OpeningCarton)
-        .where(
-            or_(
-                OpeningCarton.carton_id == carton_identity,
-                OpeningCarton.barcode == payload.barcode,
-            )
-        )
-        .with_for_update()
+        select(OpeningCarton).where(identity_filter).with_for_update()
     )
     if carton is None:
         ctx.note("OPENING_CARTON_NOT_FOUND", carton_id=carton_identity)
         return
     if (
-        (payload.carton_id is not None and carton.carton_id != payload.carton_id)
-        or carton.barcode != payload.barcode
-    ):
+        payload.carton_id is not None and carton.carton_id != payload.carton_id
+    ) or carton.barcode != payload.barcode:
         ctx.note("OPENING_CARTON_IDENTITY_CONFLICT", carton_id=carton_identity)
         return
     if carton.cover_type != payload.cover_type:
@@ -95,7 +92,7 @@ async def carton_arrived(ctx: EcsEventContext, payload: CartonArrivedData) -> No
                 .join(OpeningTask, OpeningTask.task_id == OpeningCarton.task_id)
                 .where(
                     OpeningTask.workline_code == line_code,
-                    OpeningCarton.carton_id != carton_identity,
+                    OpeningCarton.carton_id != carton.carton_id,
                     (
                         (OpeningCarton.location == payload.location)
                         & OpeningCarton.state.in_(("AT_WORK", "CACHED"))
@@ -160,6 +157,10 @@ async def carton_arrived(ctx: EcsEventContext, payload: CartonArrivedData) -> No
         or payload.source_command_code != carton.source_command_code
         or action.request_data.get("source_command_code", carton.source_command_code)
         != payload.source_command_code
+        or (
+            "issued_at_ms" in action.request_data
+            and ctx.timestamp < action.request_data["issued_at_ms"]
+        )
     ):
         ctx.note("OPENING_ACTION_NOT_ELIGIBLE", carton_id=carton.carton_id)
         return
@@ -202,6 +203,12 @@ async def carton_arrived(ctx: EcsEventContext, payload: CartonArrivedData) -> No
             return
         action.pending = True
         action.request_data = {**action.request_data, "work_arrived": True}
+    elif kind == "OPEN_CARTON" and action.state == "APPLIED" and action.request_data.get("settled"):
+        carton.location = payload.location
+        carton.state = "AT_WORK" if carton.available_pcs else "CONSUMED"
+        action.request_data = {**action.request_data, "work_arrived": True}
+        action.pending = False
+        setattr(task, f"{carton.cover_type.lower()}_carton_id", carton.carton_id)
     elif kind == "OPEN_CARTON" or action.state == "SENT":
         # The event may arrive before the worker consumes the command Result.
         action.request_data = {**action.request_data, "work_arrived": True}

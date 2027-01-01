@@ -590,7 +590,7 @@ class OpeningMachineService:
                 return total
 
     @staticmethod
-    def _active_actions(task_id):
+    def _active_actions(task_id, *, include_arrivals=False):
         # Older workers cleared pending before arrival or load registration.
         # Never resume them after the carton has advanced to the next action.
         unresolved = (
@@ -602,8 +602,9 @@ class OpeningMachineService:
                     & OpeningAction.request_data["settled"].as_boolean().is_not(True)
                 )
                 | (
-                    (OpeningAction.kind == "MOVE_BACKWARD")
+                    ((OpeningAction.kind == "MOVE_BACKWARD") | include_arrivals)
                     & OpeningAction.request_data["work_arrived"].as_boolean().is_not(True)
+                    & OpeningAction.request_data["cache_arrived"].as_boolean().is_not(True)
                 )
             )
             & ~OpeningAction.has_carton_successor()
@@ -647,7 +648,10 @@ class OpeningMachineService:
             )
         if not task.pending or self.capabilities.ecs is None:
             return False
-        actions = (await session.scalars(self._active_actions(task.task_id))).all()
+        complete = not any(self._remaining_qty(task, cover) for cover in ("UPPER", "LOWER"))
+        actions = (
+            await session.scalars(self._active_actions(task.task_id, include_arrivals=complete))
+        ).all()
         if not actions:
             return False
         for action in actions:
@@ -983,6 +987,9 @@ class OpeningMachineService:
                             opened.location = "OP-BUFFER01"
                         else:
                             opened.state = "RESERVED"
+                            # A partially used carton still occupies the station until arrival.
+                            if opened.available_pcs:
+                                continue
                         action.pending = False
                         task.pending = True
                         continue

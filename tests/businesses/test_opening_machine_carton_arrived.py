@@ -122,9 +122,9 @@ async def test_carton_arrived_uses_contract_identity_when_event_time_precedes_co
         ),
     )
 
-    assert action.request_data["work_arrived"] is True
-    assert task.pending is True
-    assert notes == []
+    assert "work_arrived" not in action.request_data
+    assert task.pending is False
+    assert notes == [("OPENING_ACTION_NOT_ELIGIBLE", {"carton_id": "C-EARLY-EVENT"})]
 
 
 @pytest.mark.parametrize(("pcs", "state"), [(0, "CONSUMED"), (5, "AT_WORK")])
@@ -415,9 +415,16 @@ async def test_carton_arrived_persists_cache_state_in_database(tmp_path, sqlite_
             if not with_id:
                 session.add(
                     OpeningCarton(
-                        id="old", carton_id="BC-CACHE", barcode="OTHER", task_id="old",
-                        product_code="548", cover_type="UPPER", available_pcs=0,
-                        location="OP-WORK01", state="CONSUMED", source_command_code="old",
+                        id="old",
+                        carton_id="BC-CACHE",
+                        barcode="OTHER",
+                        task_id="old",
+                        product_code="548",
+                        cover_type="UPPER",
+                        available_pcs=0,
+                        location="OP-WORK01",
+                        state="CONSUMED",
+                        source_command_code="old",
                     )
                 )
             action = _applied("TASK-CACHE", "C-CACHE", "OPEN_CARTON", "open-cache")

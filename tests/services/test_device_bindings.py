@@ -185,14 +185,21 @@ async def test_ecs_v119_work_completion_device_resolves_work_role_for_events(db)
     from dataclasses import asdict
 
     from app.businesses.opening_machine.ecs_command import TaskCompleted
-    from app.integrations.ecs_command import compile_commands
+    from app.integrations.ecs_command import CommandOwner, compile_commands
     from app.integrations.ecs_command.declaration import command_declaration
     from app.integrations.ecs_command.routing import RouteAuthorization
-    from app.services.device_routes import DeviceRoutes
+    from app.services.device_bindings import resolve_binding_snapshot
+    from app.services.device_routes import DeviceRoutes, authorize_new_command
 
+    assert await resolve_binding_snapshot(db, device.device_code, asdict(binding)) == binding
+    await authorize_new_command(
+        db, CommandOwner("opening_machine"), device.device_code, TaskCompleted
+    )
     bindings, annexes = compile_commands(TaskCompleted)
     routes = DeviceRoutes(bindings, annexes=annexes)
-    frozen = await routes.resolve_declared(db, device.device_code, command_declaration(TaskCompleted))
+    frozen = await routes.resolve_declared(
+        db, device.device_code, command_declaration(TaskCompleted)
+    )
     wire = {**asdict(frozen), "retry_window": frozen.retry_window.total_seconds()}
     assert await routes.authorize_frozen(db, wire) == RouteAuthorization.ALLOW
 

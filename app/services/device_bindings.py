@@ -7,6 +7,13 @@ from app.integrations.ecs_callback.binding import DeviceBinding
 from app.models import Device, WorkLine
 
 
+def _event_role(line, device_code):
+    roles = [role for role, code in line.device_bindings.items() if code == device_code]
+    if line.business_code == "opening_machine" and set(roles) == {"WORK", "COMPLETION"}:
+        return "WORK"
+    return roles[0] if len(roles) == 1 else None
+
+
 async def resolve_binding(session, device_code: str) -> DeviceBinding | None:
     candidate = (
         await session.execute(
@@ -40,19 +47,16 @@ async def resolve_binding(session, device_code: str) -> DeviceBinding | None:
         raise AppError(ErrorCode.CONFLICT, "设备绑定已变化，请重试")
     if line is None:
         return None
-    roles = [role for role, code in line.device_bindings.items() if code == device_code]
-    if len(roles) != 1:
-        if set(roles) == {"WORK", "COMPLETION"}:
-            roles = ["WORK"]
-        else:
-            return None
+    role = _event_role(line, device_code)
+    if role is None:
+        return None
     return DeviceBinding(
         device_id=device.id,
         device_code=device.device_code,
         device_version=device.version,
         work_line_id=line.id,
         work_line_version=line.version,
-        device_role=roles[0],
+        device_role=role,
         device_bindings=dict(line.device_bindings),
         position_bindings=dict(line.position_bindings),
         business_code=line.business_code,
@@ -85,8 +89,8 @@ async def resolve_binding_snapshot(
         or line.version != snapshot.get("work_line_version")
     ):
         raise AppError(ErrorCode.CONFLICT, "设备绑定已变化，请重试")
-    roles = [role for role, code in line.device_bindings.items() if code == device_code]
-    if len(roles) != 1:
+    role = _event_role(line, device_code)
+    if role is None:
         return None
     return DeviceBinding(
         device_id=device.id,
@@ -94,7 +98,7 @@ async def resolve_binding_snapshot(
         device_version=device.version,
         work_line_id=line.id,
         work_line_version=line.version,
-        device_role=roles[0],
+        device_role=role,
         device_bindings=dict(line.device_bindings),
         position_bindings=dict(line.position_bindings),
         business_code=line.business_code,
