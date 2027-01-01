@@ -1029,3 +1029,29 @@ async def test_missing_supply_rows_cannot_erase_an_applied_original_plan(directi
         await session.flush()
         assert await flow.advance(session, task_id="t", now_ms=30) == "WAITING"
         assert await session.scalar(select(func.count()).select_from(ReliableMessage)) == 0
+
+
+@pytest.mark.parametrize("revision, expected", [(1, "CONFIRMING"), (2, "WAITING")])
+async def test_confirmation_ignores_blocked_target_but_requires_contiguous_plans(
+    direction_host, revision, expected
+):
+    from app.businesses.smt_auto.task_flow import TaskFlow
+
+    await empty_task(direction_host, revision=revision)
+    flow = TaskFlow(direction_host.requests, dispatch=direction_host.dispatch)
+    async with direction_host.factory.begin() as session:
+        session.add(
+            AutoTaskInput(
+                task_id="t",
+                operation="sorting.task.plan_delta@v1",
+                operation_id="early",
+                request_timestamp=1,
+                first_received_at_ms=1,
+                effective_digest="early",
+                contract_version="v1",
+                effective_request={"target_rack": {"rack_id": "unused", "rack_face": "90"}},
+                disposition="BLOCKED",
+                requested_revision=2,
+            )
+        )
+        assert await flow.advance(session, task_id="t", now_ms=20) == expected

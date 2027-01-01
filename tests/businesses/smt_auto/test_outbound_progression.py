@@ -202,3 +202,70 @@ async def test_final_decision_put_and_work_plan_roll_back_together(decided_outbo
         await host.outbound.advance(session, work_line_id=1, plate_id=host.plate_id, now_ms=71)
         assert await session.scalar(rounds) == 2
         assert await session.scalar(select(func.count()).select_from(EcsCommand)) == 2
+
+
+@pytest.mark.parametrize(
+    "outbound_host", [("ARM04", "ARM03", "NO_TARGET", ("610033", "OUT63", "90"))], indirect=True
+)
+@pytest.mark.parametrize("accepted_at", [1, None])
+async def test_first_target_after_blocked_plan_enters_once_while_material_waits(
+    decided_outbound, accepted_at
+):
+    from app.businesses.smt_auto.service import SmtAutoService
+
+    host = decided_outbound
+    service = SmtAutoService(replace(host.dispatch.capabilities, ecs=host.ecs))
+    await host.settle("outbound.bin.material.decide@v1", dict(result="WAIT", retry_after_ms=30000))
+    async with host.factory.begin() as session:
+        await host.outbound.advance(session, work_line_id=1, plate_id=host.plate_id, now_ms=60)
+        line = await session.get(WorkLine, 1)
+        line.position_bindings = dict(
+            line.position_bindings, INBOUND_LEFT="OUT53", INBOUND_RIGHT="OUT54"
+        )
+        task = await session.get(AutoTask, "t")
+        task.prepare_accepted = False
+        task.prepare_accepted_at_ms = accepted_at
+        task.plan_revision = 2
+        first = await session.scalar(select(AutoTaskInput))
+        first.effective_request = {"target_rack": {"rack_id": "610033", "rack_face": "90"}}
+        for name, revision in (("early", 1), ("second", 2)):
+            session.add(
+                AutoTaskInput(
+                    task_id="t",
+                    operation="sorting.task.plan_delta@v1",
+                    operation_id=name,
+                    request_timestamp=revision,
+                    first_received_at_ms=revision,
+                    effective_digest=name,
+                    contract_version="v1",
+                    effective_request={"plan_revision": revision},
+                    disposition="BLOCKED" if revision == 1 else "APPLIED",
+                    block_reason="PREPARE_PENDING" if revision == 1 else None,
+                    requested_revision=revision if revision == 1 else None,
+                    applied_plan_revision=revision if revision == 2 else None,
+                )
+            )
+
+    for now_ms in (70, 80):
+        await service.advance("TASK", "t", now_ms=now_ms)
+    async with host.factory() as session:
+        jobs = await host.dispatch.jobs(
+            session, work_line_id=1, source_kinds=("AUTO_OUTBOUND_TARGET",)
+        )
+        assert len(jobs) == 1
+        job = jobs[0]
+        assert (job.origin.rack_id, job.origin.point, job.origin.initial_face) == (
+            "610033",
+            "OUT63",
+            "90",
+        )
+        [enter] = job.actions
+        assert enter.kind == "ENTER" and enter.transport_task_id and enter.submit_message_id
+        plan = await session.get(AutoTaskInput, first.id)
+        assert (plan.target_job_id, plan.target_preparation_action_id) == (job.id, enter.id)
+        early = await session.scalar(
+            select(AutoTaskInput).where(AutoTaskInput.operation_id == "early")
+        )
+        assert early.disposition == "BLOCKED" and early.target_job_id is None
+        task = await session.get(AutoTask, "t")
+        assert task.prepare_accepted and task.prepare_accepted_at_ms == 1

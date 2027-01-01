@@ -86,6 +86,7 @@ async def test_original_early_plan_is_durable_and_only_original_retry_applies(au
     await f.accept_prepare()
     assert await f.transactions.advance("PREPARE_RESULT", "task", now_ms=200) == "PREPARING"
     task, original, receipt, members, prepares = await snapshot(f, plan)
+    assert task.prepare_accepted and task.prepare_response_timestamp == 1
     assert task.prepare_accepted_at_ms == 200 and task.plan_revision == 0 and members == []
     assert original.disposition == "BLOCKED" and receipt.status_code == 503
     retry = await f.deliver(plan)
