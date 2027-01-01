@@ -27,6 +27,15 @@ LEGACY_TABLES = {
     "smt_auto_task_input",
 }
 
+# SMT-MANUAL keeps its own input/request/member/bin records.  The AUTO cutover
+# must not treat these tables as legacy just because they share the SMT prefix.
+MANUAL_TABLES = {
+    "smt_manual_input",
+    "smt_manual_request",
+    "smt_manual_task_member",
+    "smt_manual_bin",
+}
+
 
 async def insert_task(connection, task_id, line):
     await connection.execute(
@@ -112,6 +121,7 @@ def check_schema(connection):
     schema = SCHEMA if connection.dialect.name == "postgresql" else None
     tables = set(inspector.get_table_names(schema=schema))
     assert not LEGACY_TABLES & tables
+    assert MANUAL_TABLES <= tables
     assert {"sorting_racks", "sorting_bins", "sorting_materials"} <= tables
     for table in TABLES.values():
         if table.name == "sorting_task":
