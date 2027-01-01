@@ -55,9 +55,8 @@ async def carton_arrived(ctx: EcsEventContext, payload: CartonArrivedData) -> No
         ctx.note("OPENING_CARTON_NOT_FOUND", carton_id=carton_identity)
         return
     if (
-        (payload.carton_id is not None and carton.carton_id != payload.carton_id)
-        or carton.barcode != payload.barcode
-    ):
+        payload.carton_id is not None and carton.carton_id != payload.carton_id
+    ) or carton.barcode != payload.barcode:
         ctx.note("OPENING_CARTON_IDENTITY_CONFLICT", carton_id=carton_identity)
         return
     if carton.cover_type != payload.cover_type:

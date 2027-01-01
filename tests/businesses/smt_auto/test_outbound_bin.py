@@ -1028,6 +1028,8 @@ async def test_target_recheck_cannot_issue_exception_for_previous_put(
     monkeypatch.setattr(host.ecs, "create", create)
     assert not await periodic_service(host).periodic_terminal()
     create.assert_not_awaited()
+
+
 @pytest.mark.parametrize("next_result", ["NO_WORK", "READY", "WAIT"])
 async def test_invalid_bin_ready_rechecks_original_arrival(decided_outbound, next_result):
     from app.businesses.smt_auto.task_flow import TaskFlow
