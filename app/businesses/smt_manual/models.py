@@ -1,7 +1,11 @@
-"""SMT-MANUAL views over the shared sorting-task execution ledgers."""
+"""SMT-MANUAL views over the shared sorting execution ledgers."""
 
+from app.businesses._components.sorting_task.ledger_models import (
+    SortingTaskInput,
+    SortingTaskRequest,
+)
+from app.businesses._components.sorting_task.material_models import SortingBin, SortingRack
 from app.businesses._components.sorting_task.models import SortingTaskRecord
-from app.businesses.smt_auto.models import AutoBinWork, AutoTaskInput, AutoTaskRequest, SortingRack
 
 
 class ManualTask(SortingTaskRecord):
@@ -17,10 +21,10 @@ RACK_COMPLETION_OPERATIONS = (
 
 # The shared tables retain the original MANUAL column names alongside the AUTO
 # ledger columns. Keeping these aliases preserves existing service contracts.
-ManualInput = AutoTaskInput
-ManualRequest = AutoTaskRequest
+ManualInput = SortingTaskInput
+ManualRequest = SortingTaskRequest
 TaskMember = SortingRack
-ManualBin = AutoBinWork
+ManualBin = SortingBin
 
 TABLES = {
     "task": ManualTask.__table__,

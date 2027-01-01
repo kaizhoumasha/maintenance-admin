@@ -1,13 +1,13 @@
-# SMT-AUTO sorting material 全面重构 SPEC
+# SMT sorting task 共享编排与物料重构 SPEC
 
-**状态**　SMT-AUTO 执行模型已进入实施，尚未切换联调环境
+**状态**　SMT sorting task 共享编排已进入实施，AUTO/MANUAL 共享任务、货架、料箱账本，尚未切换联调环境
 **日期**：2026-12-30
-**适用范围**：SMT-AUTO 入库、出库 BIN、出库 RackSlot 以及货架面、BIN、物料执行链路
+**适用范围**：SMT-AUTO 与 SMT-MANUAL 的 sorting task、货架、料箱共享编排，以及各自 SCAN2 后的物料执行链路
 **实施方式**：全新 schema 和全新业务实现，不兼容旧业务表和旧任务
 
 ## 1. 摘要
 
-本 SPEC 重新定义 SMT-AUTO 的业务持久化边界。核心原则是把三个不同层次的对象分开保存。
+本 SPEC 重新定义 SMT sorting task 的业务持久化边界。任务、货架、料箱和任务级请求由 `app.businesses._components.sorting_task` 共享包负责，SMT-AUTO 与 SMT-MANUAL 只保留 SCAN2 到位后的业务触发和物料处理流程。核心原则是把三个不同层次的对象分开保存。
 
 1. `sorting_racks` 保存 `sorting.task.plan_delta` 分配的全部任务货架成员，包含 KT 五层原料架、转运架、退料架和单层来料架。
 2. `sorting_bins` 保存货架面到达工作位后，由 `bin.inbound_batch` 返回的真实 BIN member。
@@ -242,7 +242,7 @@ WES 只负责自动化编排、identity 绑定、证据记录和可恢复的 pen
 | `pending` | boolean | 否 | 是否仍有需要轮询的业务义务 |
 | `next_check_at_ms` | bigint | 是 | 下一次公平检查时间 |
 
-约束如下。`plan_revision >= 0`。AUTO 和 MANUAL 共用 task identity、工作线执行槽和 task callback 路由，但只有 AUTO 使用本 SPEC 的 `sorting_materials`。任务完成要求原确认范围内的 rack、BIN、material、必需 report 和 WMS completion confirm 全部收口。第 9.5 节定义的确认期间独立退箱不占用任务执行槽。`CANCELLED` 不表示物理动作完成。
+约束如下。`plan_revision >= 0`。AUTO 和 MANUAL 共用 task identity、工作线执行槽、task callback 路由、`sorting_racks`、`sorting_bins` 和任务级请求账本。两者在 SCAN2 料箱到位后进入各自的物料处理流程，`sorting_materials` 的使用按业务类型和流程定义。任务完成要求原确认范围内的 rack、BIN、material、必需 report 和 WMS completion confirm 全部收口。第 9.5 节定义的确认期间独立退箱不占用任务执行槽。`CANCELLED` 不表示物理动作完成。
 
 索引如下。
 
@@ -255,7 +255,7 @@ WES 只负责自动化编排、identity 绑定、证据记录和可恢复的 pen
 
 ### 6.2 `sorting_task_inputs`
 
-该表保存 task issued、queue_changed、plan_delta 和 cancel 的每次输入。它是输入历史和幂等边界，不用 task 当前列覆盖历史。
+该表保存 task issued、queue_changed、plan_delta 和 cancel 的每次输入。它是输入历史和幂等边界，不用 task 当前列覆盖历史。它不是 `callback_receipt` 或 WMS HTTP 交换日志，完整传输证据仍由平台历史表保存，sorting 账本只保留业务应用所需的 identity、版本、结果和关联快照。
 
 | 字段 | 类型 | 空值 | 说明 |
 |---|---|---|---|
@@ -287,7 +287,7 @@ WES 只负责自动化编排、identity 绑定、证据记录和可恢复的 pen
 
 ### 6.3 `sorting_task_requests`
 
-该表保存 `sorting.task.prepare@v1` 和 `sorting.task.completion_confirm@v1`。任务完成确认不能被 material 的最终状态替代。
+该表保存 `sorting.task.prepare@v1` 和 `sorting.task.completion_confirm@v1`。任务完成确认不能被 material 的最终状态替代。它表示未完成的业务意图、重试窗口和业务消费结果，不替代 `wms_http_exchange`、`transport_http_exchange` 或其他平台交互日志。
 
 | 字段 | 类型 | 空值 | 说明 |
 |---|---|---|---|
@@ -1010,7 +1010,7 @@ PICK 与 PUT 使用不同的 command identity、`call_key` 和 evidence 引用�
 
 ### 12.1 外键
 
-- 所有 `sorting_task_inputs.task_id`、`sorting_task_requests.task_id`、`sorting_racks.task_id`、`sorting_bins.task_id`、`sorting_materials.task_id`、`sorting_decision_rounds.task_id` 外键指向共享表的 `sorting_task.auto_task_id`。
+- 所有 `sorting_task_inputs.task_id`、`sorting_task_requests.task_id`、`sorting_racks.task_id`、`sorting_bins.task_id`、`sorting_materials.task_id`、`sorting_decision_rounds.task_id` 外键都指向共享表的 `sorting_task.task_id`。
 - 同一 task 和 purpose 只允许一个未决任务请求。
 - `sorting_racks.plan_input_id`、`sorting_racks.cancelled_by_input_id` 外键与 task_id 一起指向 `sorting_task_inputs(id, task_id)`。
 - `sorting_task_inputs.canonical_input_id` 外键指向自身。

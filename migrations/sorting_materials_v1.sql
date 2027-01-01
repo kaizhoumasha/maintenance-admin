@@ -1,3 +1,11 @@
+-- Shared sorting business ledgers. These tables are not HTTP exchange logs.
+-- callback_receipt, wms_http_exchange, ecs_command/ecs_http_exchange, and
+-- transport_task/transport_http_exchange retain transport history. The input
+-- ledger records accepted WMS facts and plan application, while the request
+-- ledger records the unresolved business intent and its consumed outcome.
+-- operation_id/message_id are correlation keys into that history, and the
+-- snapshots preserve the exact business basis needed for idempotent replay.
+
 CREATE TABLE enterprise_backend.sorting_task_inputs (
     id SERIAL NOT NULL,
     task_id VARCHAR(100) NOT NULL,
