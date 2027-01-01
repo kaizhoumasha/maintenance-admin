@@ -152,11 +152,16 @@ async def carton_arrived(ctx: EcsEventContext, payload: CartonArrivedData) -> No
         .with_for_update()
     )
     action = await ctx.session.scalar(eligible)
+    event_source_commands = (
+        {action.command_code, carton.source_command_code}
+        if action is not None and kind == "MOVE_BACKWARD"
+        else {carton.source_command_code}
+    )
     if (
         action is None
-        or payload.source_command_code != carton.source_command_code
+        or payload.source_command_code not in event_source_commands
         or action.request_data.get("source_command_code", carton.source_command_code)
-        != payload.source_command_code
+        != carton.source_command_code
         or (
             "issued_at_ms" in action.request_data
             and ctx.timestamp < action.request_data["issued_at_ms"]
