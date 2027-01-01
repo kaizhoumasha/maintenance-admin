@@ -180,14 +180,14 @@ class Archive:
         self.flow = flow
         self.racks = racks
 
-    async def clean(self, session, *, task_id, now_ms):
+    async def clean(self, session, *, task_id, now_ms, nowait=False):
         from .locking import lock_line
 
         task = await session.get(AutoTask, task_id)
         if task is None or task.business_type != "inbound" or task.status not in _TERMINAL:
             return False
         dispatch = self.racks.dispatch
-        await lock_line(session, dispatch, task.work_line_id)
+        await lock_line(session, dispatch, task.work_line_id, nowait=nowait)
         await session.refresh(task)
         if (
             task.business_type != "inbound"

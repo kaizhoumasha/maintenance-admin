@@ -22,7 +22,7 @@ from app.models import WorkLine
 from ._execution_facts import read_decision
 from .archive import RETENTION_MS, Archive
 from .inbound import PhysicalSettings
-from .locking import lock_line
+from .locking import WorkLineBusy, lock_line, lock_workline
 from .models import (
     AutoBinWork,
     AutoInboundDecisionRound,
@@ -262,9 +262,12 @@ class SmtAutoService(AutoTaskService):
                 kind = "INBOUND_REPORT"
             else:
                 kind = "OUTBOUND_DECISION"
-            outcome = await self.advance(
-                kind, operation_id, now_ms=now_ms, operation=operation, timing=timing
-            )
+            try:
+                outcome = await self.advance(
+                    kind, operation_id, now_ms=now_ms, operation=operation, timing=timing
+                )
+            except WorkLineBusy:
+                return 0
             if outcome is not None:
                 return int(not isinstance(outcome, str))
         sweep_started = perf_counter()
@@ -329,6 +332,8 @@ class SmtAutoService(AutoTaskService):
                                 )
                             else:
                                 await self.advance(kind, record_id, now_ms=now_ms)
+                        except WorkLineBusy:
+                            pass
                         except Exception as error:
                             log_exception(
                                 logger,
@@ -343,7 +348,7 @@ class SmtAutoService(AutoTaskService):
             return total
 
     async def advance_original(
-        self, session, kind, record_id, *, now_ms, operation=None, timing=None
+        self, session, kind, record_id, *, now_ms, operation=None, timing=None, nowait=False
     ):
         if kind == "CORRECT_RETURN_FACE_READY":
             first = await session.scalar(
@@ -395,6 +400,13 @@ class SmtAutoService(AutoTaskService):
             )
             if plate_id is None:
                 return "NOT_FOUND"
+            work_line_id = await session.scalar(
+                select(AutoTask.work_line_id)
+                .join(AutoInboundPlate, AutoInboundPlate.task_id == AutoTask.task_id)
+                .where(AutoInboundPlate.id == plate_id)
+            )
+            if work_line_id is not None:
+                await lock_workline(session, work_line_id, nowait=nowait)
             return await self.inbound.advance_report(session, plate_id=plate_id, now_ms=now_ms)
         if kind == "INBOUND_DECISION":
             decision = await session.scalar(
@@ -414,13 +426,23 @@ class SmtAutoService(AutoTaskService):
             kind, record_id = "INBOUND_PLATE", decision.plate_id
         if kind in ("INBOUND_REPORT", "OUTBOUND_REPORT"):
             flow = self.inbound if kind == "INBOUND_REPORT" else self.outbound
+            work_line_id = await session.scalar(
+                select(AutoTask.work_line_id)
+                .join(AutoOutboundPlate, AutoOutboundPlate.task_id == AutoTask.task_id)
+                .where(AutoOutboundPlate.id == record_id)
+            )
+            if work_line_id is not None:
+                await lock_workline(session, work_line_id, nowait=nowait)
             return await flow.advance_report(session, plate_id=record_id, now_ms=now_ms)
         if kind == "ARCHIVE":
-            return await self.archive.clean(session, task_id=record_id, now_ms=now_ms)
+            return await self.archive.clean(
+                session, task_id=record_id, now_ms=now_ms, nowait=nowait
+            )
         if kind == "BIN_RELEASE_RESULT":
             work = await session.get(AutoBinWork, record_id)
             if work is None:
                 return "NOT_FOUND"
+            await lock_workline(session, work.work_line_id, nowait=nowait)
             return await self.task_flow.consume_release(
                 session, work_line_id=work.work_line_id, arrival_id=work.arrival_id, now_ms=now_ms
             )
@@ -431,7 +453,12 @@ class SmtAutoService(AutoTaskService):
                 return "NOT_FOUND"
             line_id = job.origin.work_line_id
             await lock_line(
-                session, self.dispatch, line_id, include_job_ids=(record_id,), roller=self.roller
+                session,
+                self.dispatch,
+                line_id,
+                include_job_ids=(record_id,),
+                roller=self.roller,
+                nowait=nowait,
             )
             if kind == "RACK":
                 allow_new = await self._configured(session, line_id)
@@ -449,9 +476,7 @@ class SmtAutoService(AutoTaskService):
             original = await self.roller.original_record(session, ROLLER_RECORDS[kind], record_id)
             line_id = original["work_line_id"]
             if kind == "SCAN2_RELEASE":
-                await session.execute(
-                    select(WorkLine.id).where(WorkLine.id == line_id).with_for_update()
-                )
+                await lock_workline(session, line_id, nowait=nowait)
                 state = await self.task_flow.consume_release(
                     session, work_line_id=line_id, arrival_id=record_id, now_ms=now_ms
                 )
@@ -467,6 +492,7 @@ class SmtAutoService(AutoTaskService):
                 line_id,
                 roller=self.roller,
                 include_job_ids=(job_id,) if job_id else (),
+                nowait=nowait,
             )
             return await self.roller.advance(session, RollerWorkRef(kind, record_id))
 
@@ -497,6 +523,7 @@ class SmtAutoService(AutoTaskService):
             roller=self.roller,
             timing=timing,
             task_id=task.task_id if kind == "OUTBOUND_PLATE" else None,
+            nowait=nowait,
         )
         await session.refresh(subject)
         if decision is not None:

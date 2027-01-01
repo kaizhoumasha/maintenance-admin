@@ -62,7 +62,7 @@ class AutoS1Transactions:
                     if self.service is not None:
                         if metrics is None:
                             return await self.service.advance_original(
-                                session, kind, record_id, now_ms=now_ms
+                                session, kind, record_id, now_ms=now_ms, nowait=True
                             )
                         outcome = await self.service.advance_original(
                             session,
@@ -71,6 +71,7 @@ class AutoS1Transactions:
                             now_ms=now_ms,
                             operation=operation,
                             timing=metrics,
+                            nowait=True,
                         )
                         commit_started = perf_counter()
                     elif kind == "TASK":

@@ -21,11 +21,20 @@
 
 ### 2.1 代码和契约依据
 
-三类请求的当前正式入口如下。
+当前代码和契约涉及的不只是三类 material.decide。新实现必须保留任务准入、工作计划、空取决定、物料决定、movement report 和任务完成确认这几个外部事实边界。
 
 - [`putaway.material.decide@v1`](/Users/kaizhou/codeDev/maintenance-admin/app/businesses/smt_auto/request/putaway_material_decide_v1.py)
 - [`outbound.bin.material.decide@v1`](/Users/kaizhou/codeDev/maintenance-admin/app/businesses/smt_auto/request/outbound_bin_material_decide_v1.py)
 - [`outbound.rackslot.material.decide@v1`](/Users/kaizhou/codeDev/maintenance-admin/app/businesses/smt_auto/request/outbound_rackslot_material_decide_v1.py)
+- `putaway.work_plan@v1`
+- `outbound.bin.work_plan@v1`
+- `outbound.return_rack.work_plan@v1`
+- `putaway.source.empty_decide@v1`
+- `outbound.source.empty_decide@v1`
+- `putaway.material.movement_report@v1`
+- `outbound.material.movement_report@v1`
+- `sorting.task.prepare@v1`
+- `sorting.task.completion_confirm@v1`
 - [SMT-AUTO 集成契约](/Users/kaizhou/codeDev/maintenance-admin/docs/integrations/smt-auto-api.md)
 
 请求共同包含任务身份、扫码条码、扫码时间和 `thickness_mm`。putaway 额外包含目标 BIN、实际来源和 `source_racks[]`。outbound BIN 包含 `bin_code + cell_id`。outbound RackSlot 包含 `rack_id + rack_face + slot_id`。
@@ -61,7 +70,7 @@
 sorting.task.plan_delta
         │
         ▼
-  sorting_racks       只记录任务分配的货架面
+  sorting_racks       只记录任务分配的货架成员
         │ 货架面到达 KT 工作位
         ▼
   bin.inbound_batch ── READY.bins[] ──> sorting_bins
@@ -78,11 +87,11 @@ return_rack 到达退料架工作位 ──────────────�
                                            └─ movement_report
 ```
 
-`sorting.task.plan_delta` 不直接生成 BIN，也不直接生成物料。货架面到位后才消费 `bin.inbound_batch`。return rack 直接以物料来源工作，不虚构 BIN。
+`sorting.task.plan_delta` 不直接生成 BIN，也不直接生成物料。货架成员可以是供箱货架面、入库来源货架、出库目标货架面或 return rack 面，具体类型必须由显式 `assignment_kind` 保存。货架面到位后才消费 `bin.inbound_batch`。return rack 直接以物料来源工作，不虚构 BIN。
 
 ### 3.3 统一表和 JSON 的边界
 
-三类决定共用一张 `sorting_materials`，原因是它们共享同一条执行生命周期和同一组设备证据引用。差异使用 `flow_kind`、严格的来源/目标列以及 JSON 快照表达。
+三类决定共用一张 `sorting_materials`，原因是它们共享同一条执行生命周期和同一组设备证据引用。工作计划和空取决定不代表 material，它们写入 `sorting_decision_rounds`，并以 BIN、货架成员或 task 作为主体。差异使用 `flow_kind`、严格的来源/目标列以及 JSON 快照表达。
 
 JSON 只用于以下内容。
 
@@ -105,6 +114,7 @@ JSON 只用于以下内容。
 5. 让父级取消不伪造物理完成，也不阻塞已在途证据消费。
 6. 让每个业务状态都能回溯到 WMS、ECS 或 movement report 的显式证据。
 7. 允许同一任务在不同 `plan_revision` 中再次出现同一货架面或同一 BIN，但同一 `plan_revision` 不重复创建同一个 BIN work。
+8. 保留计划输入、准备请求、工作计划、空取决定和完成确认的完整历史，避免只保存最新状态。
 
 ### 4.2 非目标
 
@@ -121,14 +131,17 @@ JSON 只用于以下内容。
 ### 5.1 任务和计划
 
 - `sorting.task.plan_delta` 只写 `sorting_racks`。
-- 货架面身份为 `task_id + plan_revision + rack_id + rack_face`。
+- `sorting.task.plan_delta` 的原报文和应用结果写入 `sorting_task_inputs`，不能只在 task 上保留一个 `task_input_ref`。
+- 货架成员身份为 `task_id + plan_revision + assignment_kind + member_key`。`rack_id + rack_face` 只适用于有面货架成员。
 - `workline_code` 和 `task_type` 在 `sorting_tasks`、`sorting_racks`、`sorting_bins`、`sorting_materials` 中保存快照，便于审计和查询。
 - 同一任务允许在更高 `plan_revision` 再次分配同一货架面或同一 BIN。唯一性必须包含 `plan_revision`。
+- `PLAN_MEMBERS` 取消只影响明确 selector 命中的成员。`TASK` 取消才停止整个 task 的新动作。
 
 ### 5.2 BIN
 
 - `bin.inbound_batch READY.bins[]` 必须只属于当前到位货架面。无法证明归属时拒绝写入 `sorting_bins`，保留外部证据供诊断。
-- `sorting_bins` 一行代表一个真实 BIN member。
+- `sorting_bins` 一行代表一个物理 BIN arrival，只有 `association=TASK` 的行才是可参与任务流程的 BIN member。
+- `sorting_bins` 同时保存 WMS member identity 和物理 BIN arrival identity。二者不能通过 BIN code 或时间邻近猜测关联。
 - 同一 `task_id + plan_revision + bin_code` 只允许一个 BIN work。
 - 同一 BIN 在同一 `plan_revision` 不会重复进入 SCAN2。重复扫码只记为重复事件，不创建新的 BIN work，也不重开已完成 BIN。
 - SCAN2 release 成功是 BIN member 的业务完成点，成功消费后将 `sorting_bins.status` 设置为 `COMPLETED`。
@@ -146,12 +159,14 @@ JSON 只用于以下内容。
 
 ### 5.4 取消
 
+- `sorting.task.cancel@v1` 有 `TASK` 和 `PLAN_MEMBERS` 两种范围。WES 只记录精确范围，不把成员取消扩展成 task 取消。
 - WMS 可以取消货架面或 BIN。WES 只记录取消，不替 WMS 对单个 material 做库存对账。
-- 父级取消写入父级记录的取消字段，并在物料上写入 `parent_cancelled_*` 关联字段。
+- 父级取消写入父级记录的取消字段，并在物料上写入 `parent_cancelled_*` 关联字段。成员取消保留原 `cancel_operation_id` 和 selector 快照。
 - 取消后不再创建新的物料、取料、放料或报告意图。
+- task 级取消允许发送一次 `sorting.task.completion_confirm@v1` 作为任务级收口请求。该请求是取消后的业务对账事实，不是新的物理动作。
 - 已创建的 ECS command、Result、WMS response 和 movement report 必须继续按原 identity 消费和记录。
 - 取消不把未完成物理动作改写为 `COMPLETED`，也不删除证据。
-- 没有未决外部义务时，物料可以以 `CANCELLED` 收口。若已有完整正常完成证据，则以 `COMPLETED` 收口并保留父级取消标记。证据冲突或缺失进入 `REVIEW`。
+- 没有未决外部义务时，物料可以以 `CANCELLED` 收口。若已有完整正常完成证据，则以 `COMPLETED` 收口并保留父级取消标记。证据冲突或缺失时，物料或成员进入 `REVIEW`，task 本身保持 `review_required=true`，不新增 `REVIEW` task status。
 - 取消后的对账责任由 WMS 负责，WES 不因对账未完成卡住后续任务编排。
 
 ## 6. 目标数据模型
@@ -165,58 +180,150 @@ JSON 只用于以下内容。
 | 字段 | 类型 | 空值 | 说明 |
 |---|---|---|---|
 | `task_id` | `varchar(100)` PK | 否 | 外部任务身份 |
-| `task_type` | `varchar(32)` | 否 | `AUTO` |
-| `business_type` | `varchar(32)` | 否 | `PUTAWAY` 或 `OUTBOUND` |
-| `work_line_id` | `varchar(100)` | 否 | 工作线身份 |
+| `task_type` | `varchar(32)` | 否 | `AUTO` 或 `MANUAL`。任务身份表由两个 owner 共享 |
+| `business_type` | `varchar(32)` | 否 | `inbound` 或 `outbound` |
+| `work_line_id` | bigint | 否 | 工作线身份 |
 | `workline_code` | `varchar(100)` | 否 | 工作线编码快照 |
-| `status` | enum | 否 | `QUEUED`、`EXECUTING`、`COMPLETED`、`CANCELLED`、`REVIEW` |
-| `plan_revision` | integer | 否 | 当前最高已应用计划版本，初始 0 |
-| `task_input_ref` | varchar(200) | 是 | `sorting.task.plan_delta` 的平台证据引用 |
+| `status` | enum | 否 | `QUEUED`、`PREPARING`、`EXECUTING`、`COMPLETED`、`CANCELLED` |
+| `plan_revision` | bigint | 否 | 当前最高已应用计划版本，初始 0 |
+| `queue_revision` | bigint | 否 | 队列版本 |
+| `dispatch_sequence` | bigint | 否 | 工作线队列顺序 |
+| `issued_operation_id` | varchar(200) | 否 | 原始 issued operation identity |
+| `issued_at_ms` | bigint | 否 | task issued 事实时间 |
+| `issued_snapshot` | jsonb | 否 | 原始任务准入快照 |
+| `prepare_request_id` | uuid FK | 是 | `sorting.task.prepare` 请求引用 |
+| `completion_request_id` | uuid FK | 是 | `sorting.task.completion_confirm` 请求引用 |
+| `not_before_ms` | bigint | 是 | WMS 允许开始执行的最早时间 |
+| `prepare_accepted_at_ms` | bigint | 是 | prepare 成功事实时间 |
+| `confirmation_next_check_at_ms` | bigint | 是 | completion confirm 下一次检查时间 |
+| `review_required` | boolean | 否 | 是否存在需要人工审查的冲突 |
+| `review_reason` | varchar(128) | 是 | 审查原因 |
 | `cancelled_at_ms` | bigint | 是 | 取消事实时间 |
+| `cancel_operation_id` | varchar(200) | 是 | 最近一次 task 级取消 identity |
 | `cancel_basis` | jsonb | 是 | 取消来源、operation、message 和原始快照引用 |
 | `completed_at_ms` | bigint | 是 | 任务完成时间 |
 | `completion_basis` | jsonb | 是 | 完成条件和引用的 rack/BIN/material/report |
+| `direct_obligations_closed_at_ms` | bigint | 是 | task 直接外部义务收口时间 |
 | `pending` | boolean | 否 | 是否仍有需要轮询的业务义务 |
 | `next_check_at_ms` | bigint | 是 | 下一次公平检查时间 |
 
-约束如下。`plan_revision >= 0`。任务只有在所有 rack、BIN、material 和必需 report 都处于终态，且没有未消费平台证据时才允许 `COMPLETED`。`CANCELLED` 不表示物理动作完成。
+约束如下。`plan_revision >= 0`。AUTO 和 MANUAL 共用 task identity、工作线执行槽和 task callback 路由，但只有 AUTO 使用本 SPEC 的 `sorting_materials`。任务只有在所有本 owner 的 rack、BIN、material、必需 report 和 WMS completion confirm 都处于终态，且没有未消费平台证据时才允许 `COMPLETED`。`CANCELLED` 不表示物理动作完成。
 
 索引如下。
 
 - `(work_line_id, status)`
 - `(status, pending, next_check_at_ms)`
 - `(task_type, business_type, plan_revision)`
+- `(work_line_id, status, dispatch_sequence, issued_operation_id)`
 
-### 6.2 `sorting_racks`
+### 6.2 `sorting_task_inputs`
 
-一行代表任务计划分配的一个货架面。
+该表保存 task issued、queue_changed、plan_delta 和 cancel 的每次输入。它是输入历史和幂等边界，不用 task 当前列覆盖历史。
 
 | 字段 | 类型 | 空值 | 说明 |
 |---|---|---|---|
-| `rack_assignment_id` | uuid PK | 否 | 本地货架面分配身份 |
+| `input_id` | uuid PK | 否 | 本地输入身份 |
+| `task_id` | varchar(100) FK | 否 | 所属 task |
+| `operation` | varchar(128) | 否 | `sorting.task.issued@v1`、`sorting.task.queue_changed@v1`、`sorting.task.plan_delta@v1` 或 `sorting.task.cancel@v1` |
+| `operation_id` | varchar(200) | 否 | 原始 callback identity |
+| `request_timestamp` | bigint | 否 | 原始请求时间 |
+| `received_at_ms` | bigint | 否 | 首次保存时间 |
+| `effective_digest` | varchar(128) | 否 | 规范化请求摘要 |
+| `request_snapshot` | jsonb | 否 | 完整原始请求 |
+| `disposition` | enum | 否 | `APPLIED`、`BLOCKED`、`REJECTED`、`DUPLICATE`、`REVIEW` |
+| `block_reason` | varchar(128) | 是 | 阻塞原因 |
+| `plan_revision` | bigint | 是 | plan_delta 版本 |
+| `queue_revision` | bigint | 是 | queue_changed 版本 |
+| `cancel_scope` | enum | 是 | `TASK` 或 `PLAN_MEMBERS` |
+| `selector_snapshot` | jsonb | 是 | 精确取消 selector |
+| `response_snapshot` | jsonb | 是 | WMS callback 业务响应 |
+| `response_recorded_at_ms` | bigint | 是 | 响应保存时间 |
+| `canonical_input_id` | uuid FK | 是 | 重复输入指向首次 canonical input |
+| `applied_at_ms` | bigint | 是 | 实际应用时间 |
+
+约束如下。
+
+- `UNIQUE(operation, operation_id)`。
+- 已应用的 plan_delta 在同一 task 下按 `plan_revision` 唯一。
+- 只有完全相同的摘要和原始请求才能标记 `DUPLICATE`。
+- `PLAN_MEMBERS` 必须保存非空 selector，`TASK` 不得携带成员 selector。
+
+### 6.3 `sorting_task_requests`
+
+该表保存 `sorting.task.prepare@v1` 和 `sorting.task.completion_confirm@v1`。任务完成确认不能被 material 的最终状态替代。
+
+| 字段 | 类型 | 空值 | 说明 |
+|---|---|---|---|
+| `request_id` | uuid PK | 否 | 本地请求身份 |
+| `task_id` | varchar(100) FK | 否 | 所属 task |
+| `purpose` | enum | 否 | `PREPARE` 或 `COMPLETION_CONFIRM` |
+| `operation` | varchar(128) | 否 | 原始 WMS operation |
+| `operation_id` | varchar(200) | 否 | WMS 请求 identity |
+| `message_id` | bigint | 否 | 平台 message identity |
+| `requested_plan_revision` | bigint | 是 | completion confirm 使用的版本 |
+| `request_snapshot` | jsonb | 否 | 完整请求 |
+| `response_snapshot` | jsonb | 是 | 完整响应 |
+| `request_state` | enum | 否 | `REQUESTED`、`WAITING`、`CONSUMED`、`CONFLICT`、`UNKNOWN` |
+| `decision_code` | varchar(64) | 是 | WMS 结果码 |
+| `completion_result` | jsonb | 是 | completion confirm 的业务结果快照 |
+| `unresolved` | boolean | 否 | 是否仍待消费 |
+| `retry_after_ms` | bigint | 是 | 重试间隔 |
+| `next_eligible_at_ms` | bigint | 是 | 下一检查时间 |
+| `response_recorded_at_ms` | bigint | 是 | 响应保存时间 |
+| `consumed_at_ms` | bigint | 是 | 业务消费时间 |
+
+约束和索引如下。
+
+- `UNIQUE(operation, operation_id)`。
+- `UNIQUE(message_id)`。
+- 同一 task 同时最多一个未解决 PREPARE 和一个未解决 COMPLETION_CONFIRM。
+- `COMPLETION_CONFIRM` 的请求快照必须保存当时的 `last_applied_plan_revision` 和 completion basis。
+
+索引使用 `(task_id, purpose, unresolved, next_eligible_at_ms)`。
+
+### 6.4 `sorting_racks`
+
+一行代表任务计划分配的一个货架成员。带面货架成员是货架面，整架来源或直接取料成员不强行伪造 `rack_face`。
+
+| 字段 | 类型 | 空值 | 说明 |
+|---|---|---|---|
+| `rack_assignment_id` | uuid PK | 否 | 本地货架成员分配身份 |
 | `task_id` | varchar(100) FK | 否 | 所属任务 |
-| `plan_revision` | integer | 否 | 计划版本 |
-| `work_line_id` | varchar(100) | 否 | 工作线快照 |
+| `plan_revision` | bigint | 否 | 计划版本 |
+| `plan_input_id` | uuid FK | 否 | 应用该成员的 `sorting_task_inputs` |
+| `work_line_id` | bigint | 否 | 工作线身份快照 |
 | `workline_code` | varchar(100) | 否 | 工作线编码快照 |
 | `task_type` | varchar(32) | 否 | 任务类型快照 |
+| `assignment_kind` | enum | 否 | `BIN_SOURCE_FACE`、`INBOUND_SOURCE_RACK`、`OUTBOUND_TARGET_FACE`、`OUTBOUND_RETURN_FACE`、`MANUAL_DIRECT_PICK` |
+| `member_key` | varchar(300) | 否 | 规范化成员 identity |
 | `rack_id` | varchar(100) | 否 | 货架身份 |
-| `rack_face` | varchar(10) | 否 | 货架面 |
-| `rack_role` | varchar(32) | 否 | `SUPPLY`、`RETURN` 或其他已注册角色 |
+| `rack_face` | varchar(10) | 是 | 货架面，整架来源可以为空 |
+| `slot_id` | varchar(100) | 是 | 直接取料储位 |
+| `rack_role` | varchar(32) | 否 | `SUPPLY`、`TARGET`、`RETURN` |
 | `plan_operation_id` | varchar(200) | 否 | 计划消息 operation identity |
 | `plan_snapshot` | jsonb | 否 | 原始 plan_delta 相关字段 |
 | `rack_job_id` | varchar(200) | 是 | 公共货架调度 job 引用 |
 | `preparation_action_id` | varchar(200) | 是 | ENTER/ROTATE 准备动作引用 |
+| `departure_job_id` | varchar(200) | 是 | 公共 RackDispatch 原始离场 job identity |
+| `departure_action_id` | varchar(200) | 是 | 原始 `DEPARTURE_DECIDE` 或 `DEPART` action identity |
+| `departure_state` | enum | 否 | `NOT_REQUESTED`、`WAITING`、`READY`、`ACCEPTED`、`UNKNOWN`、`CLOSED`、`CLOSED_BY_SCOPE` |
+| `departure_submit_operation_id` | varchar(200) | 是 | 原始离场提交 operation identity |
+| `departure_submit_message_id` | bigint | 是 | 原始离场提交平台 message identity |
+| `departure_result_ref` | varchar(200) | 是 | 离场结果或交接证据引用 |
+| `departure_basis` | jsonb | 是 | RackDispatch public port 返回的冻结依据 |
+| `departure_observed_at_ms` | bigint | 是 | 最近一次离场事实观察时间 |
 | `arrival_state` | enum | 否 | `NOT_REQUESTED`、`REQUESTED`、`ARRIVED`、`FAILED`、`UNKNOWN` |
 | `status` | enum | 否 | `PLANNED`、`ACTIVE`、`COMPLETED`、`CANCELLED`、`REVIEW` |
 | `arrived_at_ms` | bigint | 是 | 到位事实时间 |
 | `cancelled_at_ms` | bigint | 是 | 取消事实时间 |
+| `cancelled_by_input_id` | uuid FK | 是 | 精确取消输入 |
 | `cancel_basis` | jsonb | 是 | 取消来源和证据引用 |
 | `closed_at_ms` | bigint | 是 | 货架面业务收口时间 |
 | `completion_basis` | jsonb | 是 | 面级收口依据 |
 | `pending` | boolean | 否 | 是否仍有待办 |
 | `next_check_at_ms` | bigint | 是 | 下一检查时间 |
 
-唯一约束如下。`UNIQUE(task_id, plan_revision, rack_id, rack_face)`。
+唯一约束如下。`UNIQUE(task_id, plan_revision, assignment_kind, member_key)`。有货架面的成员还必须满足 `(rack_id, rack_face)` 非空。成员取消只能改变命中的 assignment row，不能删除行。
 
 索引如下。
 
@@ -226,24 +333,39 @@ JSON 只用于以下内容。
 
 `rack_job_id` 和 `preparation_action_id` 只能保存公共调度返回的稳定身份，不能由业务层拼接或按“当前最新货架 job”猜测。
 
-### 6.3 `sorting_bins`
+`departure_*` 是 RackDispatch 的业务投影，不是 RackDispatch 内部表的替代品。离场请求、接纳和结果必须通过公开 port 获取原始 job/action identity。`ACCEPTED` 表示原始离场提交被正式接纳，`CLOSED` 只表示 RackDispatch 已按原始 identity 收口。它们都不能单独证明货架已经物理离开。`DEPARTURE_SUBMISSION_EXPIRED`、未知结果和未解决 predecessor 必须保留 `UNKNOWN` 或 `pending`，不能因新计划成员出现而清除旧离场责任。
 
-一行代表一个真实 BIN member。它的来源只能是当前货架面到位后消费的 `bin.inbound_batch READY.bins[]`。
+### 6.5 `sorting_bins`
+
+一行代表一个物理 BIN arrival。`association=TASK` 的行同时代表一个真实 BIN member，它的来源只能是当前货架面到位后消费的 `bin.inbound_batch READY.bins[]`。`NO_TASK` 和 `EXCEPTION` 行只保留物理事实，不进入 material 流程。
 
 | 字段 | 类型 | 空值 | 说明 |
 |---|---|---|---|
 | `sorting_bin_id` | uuid PK | 否 | BIN work 本地身份 |
-| `task_id` | varchar(100) FK | 否 | 所属任务 |
-| `plan_revision` | integer | 否 | 计划版本 |
-| `sorting_rack_id` | uuid FK | 否 | 来源货架面 |
-| `bin_member_ref` | varchar(200) | 否 | `bin.inbound_batch` 中的 member identity |
-| `bin_code` | varchar(100) | 否 | BIN 编码 |
+| `task_id` | varchar(100) FK | 是 | 已关联 task 的 BIN work。NO_TASK arrival 可以为空 |
+| `plan_revision` | bigint | 是 | 已关联 task 时的计划版本 |
+| `work_line_id` | bigint | 否 | 物理 arrival 所属工作线 |
+| `workline_code` | varchar(100) | 是 | 关联 task 的工作线编码快照，NO_TASK 可为空 |
+| `task_type` | varchar(32) | 是 | 关联 task 的任务类型快照，NO_TASK 可为空 |
+| `sorting_rack_id` | uuid FK | 是 | 来源货架面 |
+| `arrival_id` | varchar(200) | 否 | BinRoller 原始 arrival identity |
+| `device_code` | varchar(100) | 否 | SCAN2 设备快照 |
+| `raw_bin_code` | varchar(100) | 否 | 设备原始箱码 |
+| `scanned_at_ms` | bigint | 否 | 物理 arrival 的扫码时间 |
+| `association` | enum | 否 | `TASK`、`NO_TASK`、`EXCEPTION` |
+| `origin_kind` | enum | 否 | `RACK_BATCH`、`DIRECT_BIN` |
+| `bin_member_ref` | varchar(200) | 是 | `bin.inbound_batch` 中的 member identity，`TASK` 必填 |
+| `bin_code` | varchar(100) | 是 | BIN 编码，`TASK` 必填 |
 | `bin_location` | varchar(100) | 是 | WMS 原始 BIN 位置 |
 | `cell_id` | varchar(100) | 是 | 当前工作 Cell |
 | `inbound_batch_operation_id` | varchar(200) | 否 | 原批次 operation identity |
 | `inbound_snapshot` | jsonb | 否 | 原始 member 及批次快照 |
+| `arrival_snapshot` | jsonb | 否 | BinRoller passage 和 SCAN2 arrival 快照 |
 | `status` | enum | 否 | `PENDING`、`AT_SCAN2`、`COMPLETED`、`CANCELLED`、`REVIEW` |
 | `scan2_release_ref` | varchar(200) | 是 | SCAN2 release 的 ECS/业务证据引用 |
+| `scan2_release_command_code` | varchar(200) | 是 | 原 release command identity |
+| `scan2_release_result_snapshot` | jsonb | 是 | 原始 release Result 快照 |
+| `scan2_release_consumed_at_ms` | bigint | 是 | release Result 被业务消费的时间 |
 | `scan2_released_at_ms` | bigint | 是 | SCAN2 release 成功时间 |
 | `cancelled_at_ms` | bigint | 是 | BIN 取消时间 |
 | `cancel_basis` | jsonb | 是 | 取消来源和证据引用 |
@@ -251,36 +373,38 @@ JSON 只用于以下内容。
 | `pending` | boolean | 否 | 是否仍有待办 |
 | `next_check_at_ms` | bigint | 是 | 下一检查时间 |
 
-唯一约束如下。`UNIQUE(task_id, plan_revision, bin_code)`。推荐再约束 `UNIQUE(task_id, plan_revision, bin_member_ref)`，防止同一批次 member 被重复消费。
+唯一约束如下。`UNIQUE(work_line_id, arrival_id)` 保证物理 arrival 幂等。已关联 task 的 BIN 另有部分唯一约束 `UNIQUE(task_id, plan_revision, bin_code)` 和 `UNIQUE(task_id, plan_revision, bin_member_ref)`，防止同一计划版本重复创建 BIN member。
+
+约束要求 `association=TASK` 时 `task_id`、`plan_revision`、`sorting_rack_id`、`bin_member_ref` 和 `bin_code` 都非空。`NO_TASK`、`EXCEPTION` 只记录物理 arrival 和异常依据，不得被物料流程当作 WMS BIN member。
 
 状态规则如下。
 
-- 写入时必须能通过 `sorting_rack_id` 和 `inbound_batch_operation_id` 证明 BIN 属于当前货架面。
-- SCAN2 release 的原成功结果被消费后，在同一事务写 `status=COMPLETED`、`scan2_released_at_ms` 和 `completion_basis`。
+- 写入时必须能通过 `sorting_rack_id`、`inbound_batch_operation_id` 和 member 的 `source_locator` 证明 BIN 属于当前货架面。物理 arrival 关联通过 `arrival_id` 和 BinRoller 原始记录证明，不能按箱码或时间猜测。
+- SCAN2 release 的原成功结果被消费后，在同一事务写 `scan2_release_result_snapshot`、`scan2_release_consumed_at_ms`、`status=COMPLETED`、`scan2_released_at_ms` 和 `completion_basis`。只有写入消费时间才算业务已消费，收到 ACK 或创建 command 不算完成。
 - SCAN3/SCAN4 不更新为未完成，也不创建新的 BIN member。
 - 取消只写取消事实，不清除原批次或 SCAN2 证据。
 
-### 6.4 `sorting_materials`
+### 6.6 `sorting_materials`
 
 一行代表一次物料执行工作项，覆盖一个授权到最终反馈的生命周期。
 
-#### 6.4.1 主体、授权和来源
+#### 6.6.1 主体、授权和来源
 
 | 字段 | 类型 | 空值 | 说明 |
 |---|---|---|---|
 | `material_id` | uuid PK | 否 | 本地物料 work 身份 |
 | `task_id` | varchar(100) FK | 否 | 所属任务 |
-| `work_line_id` | varchar(100) | 否 | 工作线快照 |
+| `work_line_id` | bigint | 否 | 工作线身份快照 |
 | `workline_code` | varchar(100) | 否 | 工作线编码快照 |
 | `task_type` | varchar(32) | 否 | 任务类型快照 |
-| `plan_revision` | integer | 否 | 授权所属计划版本 |
+| `plan_revision` | bigint | 否 | 授权所属计划版本 |
 | `flow_kind` | enum | 否 | `PUTAWAY`、`OUTBOUND_BIN`、`OUTBOUND_RACKSLOT` |
 | `grant_kind` | enum | 否 | `WORK_PLAN`、`NEXT_SOURCE_ACTION`、`EMPTY_RETRY` |
-| `grant_origin` | enum | 否 | 授权的具体业务来源 |
-| `grant_round_id` | uuid FK | 是 | 产生授权的决定轮次 |
-| `grant_operation_id` | varchar(200) | 是 | 原 WMS operation identity |
+| `grant_round_id` | uuid FK | 否 | 产生授权的决定轮次 |
+| `grant_operation_id` | varchar(200) | 否 | 原 WMS operation identity |
 | `grant_snapshot` | jsonb | 否 | 完整授权快照 |
 | `authorized_by_material_id` | uuid FK | 是 | `NEXT_SOURCE_ACTION` 的父 material |
+| `source_assignment_id` | uuid FK | 是 | 来源货架成员 |
 | `source_kind` | enum | 否 | `RACK_BIN_CELL`、`BIN_CELL`、`RACK_SLOT` |
 | `sorting_rack_id` | uuid FK | 是 | 来源货架面 |
 | `sorting_bin_id` | uuid FK | 是 | 来源 BIN work |
@@ -291,15 +415,18 @@ JSON 只用于以下内容。
 | `source_cell_id` | varchar(100) | 是 | 实际来源 Cell |
 | `source_locator_snapshot` | jsonb | 否 | 来源完整快照 |
 | `source_params` | jsonb | 否 | WMS/ECS 来源参数 |
+| `source_rack_job_id` | varchar(200) | 是 | 来源货架的 RackDispatch job identity |
+| `source_preparation_action_id` | varchar(200) | 是 | 来源 ENTER/ROTATE action identity |
 
 来源约束如下。
 
-- `PUTAWAY` 必须是 `RACK_BIN_CELL`，`sorting_rack_id` 非空，`sorting_bin_id` 可按实际入库流程为空或指向当前 BIN work。
+- `PUTAWAY` 必须是 `RACK_BIN_CELL`，`sorting_rack_id` 和 `sorting_bin_id` 都非空。BIN identity 必须指向当前到位且已通过 `bin.inbound_batch` 关联的 BIN work。
 - `OUTBOUND_BIN` 必须是 `BIN_CELL`，`sorting_bin_id`、`source_bin_code`、`source_cell_id` 非空，不能填来源货架面。
 - `OUTBOUND_RACKSLOT` 必须是 `RACK_SLOT`，`sorting_rack_id`、`source_rack_id`、`source_rack_face`、`source_slot_id` 非空，不能填 BIN。
 - putaway 的 `source_racks[]` 只保存于本次决定 round 的请求快照和可选 `next_source_action`，不能改写当前 material 的实际来源。
+- `EMPTY_RETRY` 不直接由不存在的 material 产生。它必须引用一个 `EMPTY_DECIDE` round，该 round 保存零数量 PICK Result 和 WMS `RETRY` 授权。
 
-#### 6.4.2 扫码和决定
+#### 6.6.2 扫码和决定
 
 | 字段 | 类型 | 空值 | 说明 |
 |---|---|---|---|
@@ -309,7 +436,10 @@ JSON 只用于以下内容。
 | `scan_revision` | integer | 否 | 同一 PICK 下的扫码版本 |
 | `scan_event_ref` | varchar(200) | 是 | SCAN_COMPLETED 证据引用 |
 | `scan_attempt_count` | integer | 否 | 扫码尝试数 |
+| `platform_scan_revision` | integer | 否 | 设备平台扫码版本 |
+| `platform_scan_event_ref` | varchar(200) | 是 | 平台扫码事件 identity |
 | `scan_basis` | jsonb | 是 | 扫码来源和关联依据 |
+| `source_arrival_snapshot` | jsonb | 是 | 原始 PICK、设备和 arrival 关联快照 |
 | `decision_state` | enum | 否 | `NOT_REQUESTED`、`PENDING`、`WAITING`、`ACCEPTED`、`REJECTED`、`BARCODE_RESCAN` |
 | `current_decision_round_id` | uuid FK | 是 | 当前决定轮次 |
 | `final_decision_round_id` | uuid FK | 是 | 最终决定轮次 |
@@ -322,7 +452,7 @@ JSON 只用于以下内容。
 
 同一 material 只能有一个最终 `ACCEPT` 或 `REJECT`。WAIT 可以形成新的决定 round，但不得改写已经终局的决定。
 
-#### 6.4.3 后继授权
+#### 6.6.3 后继授权
 
 | 字段 | 类型 | 空值 | 说明 |
 |---|---|---|---|
@@ -340,7 +470,7 @@ JSON 只用于以下内容。
 
 任何步骤失败都回滚。重复唤醒只能读取 `next_source_material_id`，不能重新创建后继。
 
-#### 6.4.4 目标和准备
+#### 6.6.4 目标和准备
 
 | 字段 | 类型 | 空值 | 说明 |
 |---|---|---|---|
@@ -354,8 +484,9 @@ JSON 只用于以下内容。
 | `target_locator_snapshot` | jsonb | 是 | WMS 原始目标快照 |
 | `target_params` | jsonb | 是 | 设备需要的动态目标参数 |
 | `target_preparation` | enum | 是 | `ROTATE`、`REPLACE` |
+| `target_rack_job_id` | varchar(200) | 是 | 目标货架的 RackDispatch job identity |
 | `target_preparation_action_id` | varchar(200) | 是 | 公共货架准备动作引用 |
-| `target_preparation_state` | enum | 是 | `NOT_REQUIRED`、`PENDING`、`SUCCEEDED`、`FAILED`、`UNKNOWN` |
+| `target_preparation_state` | enum | 是 | `NOT_REQUIRED`、`PENDING`、`APPLIED`、`FAILED`、`UNKNOWN` |
 
 约束如下。
 
@@ -364,8 +495,9 @@ JSON 只用于以下内容。
 - 任意 `REJECT` 只能是 `NG_ZONE`。
 - `REJECT` 不写正常 target 字段。
 - `target_params` 保留 WMS 原值，WES 不根据前盘结果自行计算层数、深度或容量。
+- RackSlot 的目标准备只有在公共 RackDispatch 返回的 action phase 为 `APPLIED`、其 outcome.status 为 `SUCCEEDED`，且实际 point 和 face 与目标严格一致时，才允许 PUT。
 
-#### 6.4.5 ECS 执行和物理结果
+#### 6.6.5 ECS 执行和物理结果
 
 | 字段 | 类型 | 空值 | 说明 |
 |---|---|---|---|
@@ -382,10 +514,13 @@ JSON 只用于以下内容。
 | `put_consumed_at_ms` | bigint | 是 | result 消费时间 |
 | `physical_failure_code` | varchar(128) | 是 | 设备失败码 |
 | `physical_failure_basis` | jsonb | 是 | 失败和未知依据 |
+| `source_closed_basis` | jsonb | 是 | 来源 `CLOSE` 的业务依据 |
+| `physical_closure_basis` | jsonb | 是 | 物理收口依据 |
+| `direct_obligations_closed_at_ms` | bigint | 是 | 直接义务收口时间 |
 
 ACK、command 创建、transport 创建、设备 online、预计到位都不能单独把物理状态改为成功。`PUT_SUCCEEDED` 必须来自匹配 material identity 的 ECS Result，且满足本业务要求的成功数量和结果字段。
 
-#### 6.4.6 movement report
+#### 6.6.6 movement report
 
 | 字段 | 类型 | 空值 | 说明 |
 |---|---|---|---|
@@ -400,12 +535,13 @@ ACK、command 创建、transport 创建、设备 online、预计到位都不能�
 
 `RECORDED` 和 `DUPLICATE` 都是业务成功收口。未知或冲突必须保留待办，不能伪造成功。
 
-#### 6.4.7 业务状态、取消和轮询
+#### 6.6.7 业务状态、取消和轮询
 
 | 字段 | 类型 | 空值 | 说明 |
 |---|---|---|---|
 | `business_status` | enum | 否 | `OPEN`、`COMPLETED`、`CANCELLED`、`REVIEW` |
 | `parent_cancelled_at_ms` | bigint | 是 | 父级取消观察时间 |
+| `parent_cancel_operation_id` | varchar(200) | 是 | 父级取消 identity |
 | `parent_cancel_basis` | jsonb | 是 | 父级取消来源和引用 |
 | `completion_basis` | jsonb | 是 | 业务完成依据 |
 | `completed_at_ms` | bigint | 是 | 业务完成时间 |
@@ -420,52 +556,83 @@ ACK、command 创建、transport 创建、设备 online、预计到位都不能�
 - `(source_kind, source_rack_id, source_bin_code, source_cell_id)`
 - `(decision_state, decision_next_eligible_at_ms)`
 - `(report_state, pending, next_check_at_ms)`
+- `(flow_kind, execution_state, pick_state, put_state)`
 
 推荐唯一约束如下。
 
 ```text
-UNIQUE(task_id, plan_revision, flow_kind, source identity, scan_revision)
+UNIQUE(grant_round_id)
+UNIQUE(task_id, plan_revision, flow_kind, sorting_bin_id, source_bin_code, source_cell_id, scan_revision)
+UNIQUE(task_id, plan_revision, flow_kind, source_rack_id, source_rack_face, source_slot_id, scan_revision)
 ```
 
-其中 `source identity` 按 `flow_kind` 具体展开，不用可空列组成一个依赖数据库 NULL 行为的万能唯一键。实现时应为三类来源分别建立部分唯一索引，保证同一授权不会生成两个 material。
+其中两组来源索引按 `flow_kind` 建立部分唯一索引，`PUTAWAY` 使用来源货架、BIN 和 cell 的完整 identity。不要使用一组包含多个可空列、依赖数据库 NULL 行为的万能唯一键。`grant_round_id` 是授权轮次的幂等边界，保证同一 READY 或 EMPTY_RETRY 授权不会生成两个 material。
 
-### 6.5 `sorting_decision_rounds`
+### 6.7 `sorting_decision_rounds`
 
-该表保存一次 WMS 决定请求的完整轮次，包含 WAIT 链和最终结果。它不是第三套业务状态，也不是 HTTP exchange 的替代品。
+该表保存 WMS 工作计划、空取决定和 material.decide 的完整轮次，包含 WAIT 链和最终结果。它不是 HTTP exchange 的替代品。`sorting_task_requests` 负责 task prepare 和 completion confirm，两者不能混入此表。
 
 | 字段 | 类型 | 空值 | 说明 |
 |---|---|---|---|
 | `decision_round_id` | uuid PK | 否 | 本地决定轮次身份 |
-| `material_id` | uuid FK | 否 | 所属 material |
-| `task_id` | varchar(100) FK | 否 | 冗余查询键 |
-| `flow_kind` | enum | 否 | 物料类型快照 |
-| `operation` | varchar(128) | 否 | 三类 operation 名称 |
+| `task_id` | varchar(100) FK | 否 | 所属 task |
+| `purpose` | enum | 否 | `WORK_PLAN`、`EMPTY_DECIDE`、`MATERIAL_DECIDE` |
+| `subject_kind` | enum | 否 | `RACK_MEMBER`、`BIN` 或 `MATERIAL` |
+| `sorting_rack_id` | uuid FK | 是 | rack subject |
+| `sorting_bin_id` | uuid FK | 是 | BIN subject |
+| `material_id` | uuid FK | 是 | material subject |
+| `flow_kind` | enum | 是 | `PUTAWAY`、`OUTBOUND_BIN`、`OUTBOUND_RACKSLOT` |
+| `stage_key` | varchar(200) | 否 | 同一主体的稳定阶段键 |
+| `round_no` | integer | 否 | 阶段轮次，从 1 开始 |
+| `normal_continuation` | boolean | 否 | 是否为已授权正常续问 |
+| `operation` | varchar(128) | 否 | WMS operation 名称 |
 | `operation_id` | varchar(200) | 否 | WMS 请求 identity |
-| `attempt_no` | integer | 否 | 同一 material 的决定轮次 |
-| `previous_round_id` | uuid FK | 是 | WAIT 续问前一轮 |
+| `message_id` | bigint | 否 | 平台 message identity |
+| `previous_round_id` | uuid FK | 是 | WAIT 或续问前一轮 |
 | `request_snapshot` | jsonb | 否 | 完整 WMS 请求 |
+| `source_rack_bindings` | jsonb | 是 | 来源架与公共调度 action 的冻结关联 |
 | `response_snapshot` | jsonb | 是 | 完整 WMS 响应 |
-| `round_state` | enum | 否 | `REQUESTED`、`WAITING`、`ACCEPTED`、`REJECTED`、`UNKNOWN`、`CONFLICT` |
-| `result` | enum | 是 | `ACCEPT`、`REJECT`、`WAIT` |
+| `round_state` | enum | 否 | `REQUESTED`、`WAITING`、`ACCEPTED`、`REJECTED`、`RETRY`、`SOURCE_DONE`、`UNKNOWN`、`CONFLICT` |
+| `result` | enum | 是 | `READY`、`ACCEPT`、`REJECT`、`WAIT`、`RETRY`、`SOURCE_DONE`、`NO_WORK` |
+| `unresolved` | boolean | 否 | 是否仍待消费 |
 | `retry_after_ms` | bigint | 是 | WAIT 的重试间隔 |
+| `next_eligible_at_ms` | bigint | 是 | 下一检查时间 |
 | `requested_at_ms` | bigint | 否 | 请求时间 |
 | `response_received_at_ms` | bigint | 是 | 响应保存时间 |
 | `consumed_at_ms` | bigint | 是 | 业务消费时间 |
-| `message_id` | varchar(200) | 是 | 平台消息引用 |
-| `evidence_ref` | varchar(200) | 是 | HTTP exchange 或 reliable message 引用 |
 | `error_code` | varchar(128) | 是 | 技术错误或冲突码 |
+
+主体约束如下。
+
+- `WORK_PLAN` 可以关联 BIN 或货架成员，不能关联 material。`outbound.return_rack.work_plan@v1` 必须使用 `RACK_MEMBER`，不能创建虚构 BIN。
+- `EMPTY_DECIDE` 可以关联 BIN、货架成员或 material 的来源主体，不能凭空创建 material。
+- `MATERIAL_DECIDE` 必须关联一个 material。
+- `previous_round_id`、`task_id`、subject identity 和 `operation` 必须属于同一 owner 和同一任务。
+
+operation 允许以下集合。
+
+```text
+putaway.work_plan@v1
+outbound.bin.work_plan@v1
+outbound.return_rack.work_plan@v1
+putaway.source.empty_decide@v1
+outbound.source.empty_decide@v1
+putaway.material.decide@v1
+outbound.bin.material.decide@v1
+outbound.rackslot.material.decide@v1
+```
 
 约束和索引如下。
 
 - `UNIQUE(operation, operation_id)`。
-- `UNIQUE(material_id, attempt_no)`。
-- `(material_id, attempt_no DESC)`。
-- `(round_state, response_received_at_ms)`。
-- `operation` 只能是 `putaway.material.decide@v1`、`outbound.bin.material.decide@v1` 或 `outbound.rackslot.material.decide@v1`。
+- `UNIQUE(task_id, purpose, stage_key, round_no)`。
+- 同一 `task_id + purpose + stage_key` 最多一个 `unresolved` round。
+- `(task_id, subject_kind, stage_key, round_no DESC)`。
+- `(unresolved, next_eligible_at_ms, decision_round_id)`。
 
 WMS 的 `operation_id` 是 WMS 请求幂等 identity，不使用第一阶段 PICK 的 `command_code` 作为 material.decide 主键。PICK command、PUT command、WMS operation 和本地 material 各自保留身份，通过显式外键或引用关联。
 
-### 6.6 旧实体边界
+### 6.8 旧实体边界
 
 本次不把任何旧 `smt_auto_*` 或 `smt_manual_*` 实体带入新模型，也不做旧表迁移映射、兼容视图、兼容写入口或回填目标。新模型只由本 SPEC 定义的业务表组成。人工流程另行定义，不与 AUTO material 共用状态机。
 
@@ -525,6 +692,23 @@ retry_after_ms?
 
 当前正式文档把 outbound `BARCODE_INVALID` 描述为重新扫码。该规则已被本 SPEC 的冻结决策替代。实现新 schema 和新服务时，WMS/ECS 契约必须同步改为 outbound `BARCODE_INVALID -> REJECT -> NG PUT -> outbound movement_report`，不能保留旧分支。
 
+### 7.4 外部 operation 的业务主体
+
+每个 operation 都必须带上它实际作用的主体，不能使用“当前 task”或“最近一次 material”代替主体身份。
+
+| operation | 业务主体 |
+|---|---|
+| `putaway.work_plan@v1` | `sorting_bins` 中的 BIN |
+| `outbound.bin.work_plan@v1` | `sorting_bins` 中的 BIN |
+| `outbound.return_rack.work_plan@v1` | `sorting_racks` 中的 return rack member |
+| `putaway.source.empty_decide@v1` | 物料来源 BIN 或来源货架成员 |
+| `outbound.source.empty_decide@v1` | 物料来源 BIN 或 return rack member |
+| 三类 `material.decide` | 一个 `sorting_materials` work |
+| `putaway.material.movement_report@v1`、`outbound.material.movement_report@v1` | 一个已完成 PUT 的 `sorting_materials` work |
+| `sorting.task.completion_confirm@v1` | 一个 `sorting_tasks` task |
+
+operation identity、message identity 和对应主体必须在同一业务事务中落库。HTTP 交换记录仍由平台 evidence 保存，业务表只保存稳定引用和必要快照。
+
 ## 8. 状态机
 
 ### 8.1 决定轮次
@@ -539,6 +723,25 @@ REQUESTED
 ```
 
 技术未知只能恢复原 operation identity 和原请求，不以新 identity 伪造新的业务决定。
+
+工作计划和空取 round 的业务结果必须单独处理。
+
+- `WORK_PLAN/READY` 只授予一次 READY material grant。没有 READY 不得创建 material。
+- `WORK_PLAN/NO_WORK` 只结束当前 BIN 或货架成员的取料授权，不证明物理离场或 task 完成。
+- `EMPTY_DECIDE/RETRY` 只授予一次 `EMPTY_RETRY`。它引用零数量 PICK Result，不创建虚构 material。
+- `EMPTY_DECIDE/SOURCE_DONE` 关闭当前来源的后续取料义务，不改写已经完成的 material。
+- `WAIT` 只在 `next_eligible_at_ms` 到期后续问。回调和周期扫描都必须复用同一 round 链。
+
+任务级状态还必须经过 WMS completion confirm。
+
+```text
+QUEUED -> PREPARING -> EXECUTING
+EXECUTING -> (业务事实完整 + completion_confirm=COMPLETED) -> COMPLETED
+QUEUED/PREPARING/EXECUTING -> CANCELLED
+CANCELLED -> (取消收口证据完整) -> CANCELLED
+```
+
+`completion_confirm` 返回 `PLAN_REVISION_STALE`、`BUSINESS_IN_PROGRESS` 或未知结果时，task 保持 `pending`。task 取消后的 completion confirm 允许记录取消收口，但不能把未消费的物理 command/result 当作完成。
 
 ### 8.2 物料主状态
 
@@ -625,15 +828,16 @@ SCAN2 release 的成功消费是唯一的 BIN 业务完成转换。SCAN3/SCAN4 �
 
 ## 10. 父级取消和在途证据
 
-取消处理按以下顺序执行。
+取消处理按范围执行。
 
-1. 锁定 task、rack/bin/material 及相关 evidence identity。
-2. 写入取消来源、时间、operation/message 和原始快照引用。
-3. 禁止新业务授权和新 ECS/WMS intent。
+1. 锁定 task、被 selector 命中的 rack/BIN/material 及相关 evidence identity。
+2. 写入取消来源、时间、operation/message、cancel scope、selector 和原始快照引用。
+3. `TASK` scope 禁止整个 task 的新业务授权和新物理 intent。`PLAN_MEMBERS` scope 只禁止命中成员的新 intent，未命中的成员继续运行。
 4. 扫描已有 pending command、result、WMS response 和 report。
 5. 继续消费已有证据，按原 identity 更新执行状态。
-6. 证据全部收口后，根据完成证据、取消事实和冲突情况决定 `COMPLETED`、`CANCELLED` 或 `REVIEW`。
-7. 取消对账由 WMS 继续处理，WES 只保留证据和状态，不阻塞其他新任务。
+6. task scope 允许登记一次 `sorting.task.completion_confirm@v1`，成员 scope 不得借此关闭整个 task。
+7. 证据全部收口后，根据完成证据、取消事实和冲突情况决定 material、BIN、rack 和 task 的终态。
+8. 取消对账由 WMS 继续处理，WES 只保留证据和状态，不阻塞其他新任务。
 
 取消不允许以下行为。
 
@@ -645,13 +849,27 @@ SCAN2 release 的成功消费是唯一的 BIN 业务完成转换。SCAN3/SCAN4 �
 
 ## 11. 幂等、并发和事务边界
 
+### 11.0 运行时编排和并发边界
+
+新业务继续使用 catalog-owned progression，由 API、worker 和 Beat 共享同一个 business-owned `advance_pending` 入口。业务不能自行创建第二个 Celery progression、结果反查任务或第二个 outbox sender。
+
+- 外部 callback、WMS response、ECS ACK/Result 和 Transport 事实提交后，通过 `after_commit` 发 immediate wakeup。
+- Beat 每 5 秒发起一次 periodic fallback。Redis lease 只用于合并同一 business 的并发唤醒，不是业务状态真相。
+- worker 崩溃、Redis 短暂失败或 periodic lease 超时不能丢失数据库中的 `pending`。60 秒 recheck 负责恢复被错误停发的 business。
+- periodic terminal 只有在数据库 pending 扫描、RackDispatch pending（包括 `DEPARTURE_SUBMISSION_EXPIRED` 的恢复检查）、BinRoller pending 和未消费平台证据都为空时才能停发。离场提交暂停后，恢复条件必须重新从原始 RackDispatch job/action 读取，不能新建一条替代 job。
+
+业务事务按仓库已有锁序执行。需要物理推进的写事务在第一条 SQL 前设置 `SERIALIZABLE`，只读候选扫描和 SCAN2 release 使用 `REPEATABLE READ`。锁顺序固定为 WorkLine、按 ID 排序的 Devices、按 ID 排序的 RackJobs、按固定类型和主键排序的业务主体、按 ID 排序的 RackActions，最后写入当前 material 或 round。`40001` 包括 commit 阶段都必须在新的 session 中完整重试，最多三次。
+
+新业务必须通过 `BinRoller` 和 `RackDispatch` 的公开 port 读写物理事实，不直接查询或写组件内部表。ECS 负责设备、货架和传输安全锁，WES 只登记业务授权和证据引用。
+
 ### 11.1 幂等键
 
 - 任务计划：`task_id + plan_revision + plan_operation_id`。
-- 货架面：`task_id + plan_revision + rack_id + rack_face`。
-- BIN member：`task_id + plan_revision + bin_code`。
+- 任务输入：`operation + operation_id`，应用版本按 task 和 plan revision 唯一。
+- 货架成员：`task_id + plan_revision + assignment_kind + member_key`。
+- BIN member：`work_line_id + arrival_id`，已关联 task 的业务 member 再按 `task_id + plan_revision + bin_code` 唯一。
 - material.decide：`operation + operation_id`。
-- 本地决定轮次：`material_id + attempt_no`。
+- 本地决定轮次：`task_id + purpose + stage_key + round_no`。
 - ECS PICK/PUT：各自的固定 `call_key` 和 `command_code`，不互用。
 - movement report：使用其自身 operation identity，不能以 PICK command 代替。
 
@@ -659,15 +877,17 @@ SCAN2 release 的成功消费是唯一的 BIN 业务完成转换。SCAN3/SCAN4 �
 
 以下组合必须在同一业务事务中提交。
 
-- `plan_delta` 证据和新 `sorting_racks`。
+- callback receipt、`sorting_task_inputs` 应用结果和新 `sorting_racks`。
+- task prepare/completion request intent 和 `sorting_task_requests`。
 - `bin.inbound_batch` 证据和新 `sorting_bins`。
 - SCAN2 release 结果消费和 `sorting_bins.status=COMPLETED`。
+- WORK_PLAN/EMPTY_DECIDE response 消费和对应 round 状态更新。
 - WMS ACCEPT、`next_source_action` 保存、后继 material 创建和消费标记。
 - ECS Result 消费和 material execution state 更新。
 - movement report 结果消费和 report state 更新。
 - 父级取消记录与禁止新动作的业务状态更新。
 
-事务失败必须整体回滚。重试使用新数据库会话，不能在已失败的会话中继续写。
+事务失败必须整体回滚。外部发送只通过 reliable outbox，发送不在业务事务中直接执行。提交后的通知失败不能回滚已保存事实，pending 扫描必须能够恢复。重试使用新数据库会话，不能在已失败的会话中继续写。
 
 ### 11.3 未知和冲突
 
@@ -677,11 +897,14 @@ SCAN2 release 的成功消费是唯一的 BIN 业务完成转换。SCAN3/SCAN4 �
 
 ### 12.1 外键
 
-- 所有 `sorting_racks.task_id`、`sorting_bins.task_id`、`sorting_materials.task_id`、`sorting_decision_rounds.task_id` 外键指向 `sorting_tasks.task_id`。
+- 所有 `sorting_task_inputs.task_id`、`sorting_task_requests.task_id`、`sorting_racks.task_id`、`sorting_bins.task_id`、`sorting_materials.task_id`、`sorting_decision_rounds.task_id` 外键指向 `sorting_tasks.task_id`。
+- `sorting_tasks.prepare_request_id` 和 `sorting_tasks.completion_request_id` 外键指向 `sorting_task_requests.request_id`。
+- `sorting_racks.plan_input_id`、`sorting_racks.cancelled_by_input_id` 外键指向 `sorting_task_inputs.input_id`。
+- `sorting_task_inputs.canonical_input_id` 外键指向自身。
 - `sorting_bins.sorting_rack_id` 外键指向 `sorting_racks.rack_assignment_id`。
-- `sorting_materials.sorting_rack_id`、`sorting_materials.sorting_bin_id` 外键分别指向对应业务主体。
+- `sorting_materials.source_assignment_id`、`sorting_materials.sorting_rack_id`、`sorting_materials.sorting_bin_id` 外键分别指向对应业务主体。
 - material 的 `authorized_by_material_id` 和 `next_source_material_id` 是同表自引用。
-- decision round 的 `material_id`、`previous_round_id` 使用外键。
+- decision round 的 `sorting_rack_id`、`sorting_bin_id`、`material_id`、`previous_round_id` 使用外键。
 - 外部 ECS/WMS identity 不能直接作为数据库外键，使用不可变引用列并由平台证据查询验证。
 
 ### 12.2 删除
@@ -698,13 +921,14 @@ SCAN2 release 的成功消费是唯一的 BIN 业务完成转换。SCAN3/SCAN4 �
 
 1. 停止旧 API、worker、beat，禁止旧代码继续写入。
 2. 对联调数据库做完整备份，并核对备份可读性。
-3. 按明确的 SMT-AUTO 表清单清理旧业务数据和会导致新系统误认身份的旧交互记录。其他业务域的数据不在本次清理范围。
-4. 创建新业务 schema 和所需平台证据引用结构。
-5. 执行全新 Alembic migration，目标为唯一 head。
-6. 启动新 API、worker、beat。
-7. 检查 Alembic head、API `/ready`、worker ping 和任务扫描器。
-8. 只通过正式入口创建新任务，不导入旧任务、不回填旧计划、不恢复旧 command/result/report。
-9. 按第 14 节验收新链路。
+3. 确认 callback receipt、reliable outbox、ECS Result、WMS response、Transport/RackDispatch evidence 已进入停机窗口，且没有仍需被旧进程消费的外部消息。
+4. 优先使用全新数据库或与旧数据完全隔离的新 schema。新 schema 只创建本 SPEC 的表和明确需要的外部 evidence 引用。
+5. 如果联调环境必须复用原数据库，只能执行带 owner scope、allowlist 和 retention hold 检查的清理脚本。`sorting_task`、callback receipt、reliable message、ECS/WMS/Transport evidence 等共享表禁止直接 `TRUNCATE`，禁止删除仍被任何未解决 command、result、report、RackDispatch action 或 retention hold 引用的行。
+6. 执行全新 Alembic migration，目标为唯一 head。清理脚本和 migration 必须在事务中先做前置计数、删除后计数和引用完整性检查，任一步失败都回滚并禁止启动新服务。
+7. 启动新 API、worker、beat。
+8. 检查 Alembic head、API `/ready`、worker ping、periodic wakeup lease 和 pending 扫描器。
+9. 只通过正式入口创建新任务，不导入旧任务、不回填旧计划、不恢复旧 command/result/report。
+10. 按第 14 节验收新链路。
 
 ### 13.2 明确禁止
 
@@ -714,6 +938,8 @@ SCAN2 release 的成功消费是唯一的 BIN 业务完成转换。SCAN3/SCAN4 �
 - 不做旧表到新表的映射。
 - 不双写旧表。
 - 不用旧 operation、command、report 续接新任务。
+- 不直接清空或截断共享平台 evidence 表。
+- 不绕过 retention hold、owner scope 或未解决引用检查删除任何旧行。
 - 不在清理失败时启动新业务服务。
 
 如需保留审计，旧数据库备份作为离线归档保存。新系统不得查询该归档来决定任务、货架面、BIN、material 或 report 的当前状态。

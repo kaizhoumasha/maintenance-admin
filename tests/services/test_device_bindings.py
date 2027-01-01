@@ -166,6 +166,22 @@ async def test_device_has_only_one_logical_role(db):
         )
 
 
+async def test_ecs_v119_work_completion_device_resolves_work_role_for_events(db):
+    line, device = await line_device(db, code="OP-WORK01", line_code="OPEN-LINE-01")
+    from app.models import WorkLine
+
+    line_model = await db.get(WorkLine, line.id)
+    line_model.device_bindings = {"WORK": device.device_code, "COMPLETION": device.device_code}
+    await db.commit()
+
+    from app.services.device_bindings import resolve_binding
+
+    binding = await resolve_binding(db, device.device_code)
+
+    assert binding is not None
+    assert binding.device_role == "WORK"
+
+
 async def test_cached_membership_cannot_bypass_a_new_role_binding(db):
     from sqlalchemy.ext.asyncio import AsyncSession
 

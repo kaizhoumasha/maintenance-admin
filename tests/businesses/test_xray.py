@@ -1114,6 +1114,97 @@ async def test_rack_replace_with_zero_dimensions_still_waits_for_arrival(xray):
     assert put["params"]["target"]["reel_thickness"] == 0
 
 
+async def test_rack_accept_without_target_preparation_puts_directly(xray):
+    x = xray
+    x.decisions["put_target_decide"] = rack_slot(x)
+
+    source = await outlet(x)
+    await x.drain()
+
+    assert x.transports == []
+    assert not await x.rack_jobs()
+    put = x.commands[-1]
+    assert put["task_type"] == "PUT_TO_RACK"
+    assert put["device_code"] != x.commands[0]["device_code"]
+    assert put["params"]["source_event_id"] == source
+    assert put["params"]["target"] == {
+        "location_id": x.point,
+        "location_type": "RETURN_RACK",
+        "rack_id": "RACK-A",
+        "rack_face": "A",
+        "slot_id": "A-03",
+        "rack_layer": 2,
+        "rack_column": 3,
+        "reel_diameter": 13,
+        "reel_thickness": 15.3,
+    }
+
+
+@pytest.mark.parametrize(
+    "target", [{"rack": "RACK-B", "face": "B"}, {"rack": "RACK-A", "face": "B"}]
+)
+async def test_missing_target_preparation_uses_latest_wms_accept_when_ready_rack_mismatches(
+    xray, target
+):
+    x = xray
+    initial = await ready_rack_put(x)
+    await placed(x, initial)
+    await x.drain()
+    existing_puts = [command for command in x.commands if command["task_type"] == "PUT_TO_RACK"]
+    existing_transports = x.transports[:]
+
+    x.decisions["put_target_decide"] = rack_slot(x, **target)
+    source = await outlet(x, reel_id=str(uuid4()))
+    await x.drain()
+
+    puts = [command for command in x.commands if command["task_type"] == "PUT_TO_RACK"]
+    assert puts[:-1] == existing_puts
+    assert puts[-1]["params"]["source_event_id"] == source
+    assert puts[-1]["params"]["target"]["rack_id"] == target["rack"]
+    assert x.transports == existing_transports
+
+
+async def test_missing_target_preparation_ignores_pending_rack_dispatch(xray):
+    x = xray
+    initial = await ready_rack_put(x)
+    await placed(x, initial)
+    await x.drain()
+    x.decisions["put_target_decide"] = rack_slot(x, rack="RACK-B", face="B") | {
+        "target_preparation": "REPLACE"
+    }
+    x.decisions["departure_decide"] = {
+        "result": "READY",
+        "rack_destination": {"type": "ZONE", "location_code": "RETURN-STOCK"},
+    }
+    await outlet(x, reel_id=str(uuid4()))
+    await x.drain()
+    existing_transports = x.transports[:]
+
+    x.decisions["put_target_decide"] = rack_slot(x, rack="RACK-C", face="B")
+    source = await outlet(x, reel_id=str(uuid4()))
+    await x.drain()
+
+    puts = [command for command in x.commands if command["task_type"] == "PUT_TO_RACK"]
+    assert puts[-1]["params"]["source_event_id"] == source
+    assert puts[-1]["params"]["target"]["rack_id"] == "RACK-C"
+    assert x.transports == existing_transports
+
+
+async def test_missing_target_preparation_is_idempotent_for_same_reel_operation(xray):
+    x = xray
+    reel = str(uuid4())
+    x.decisions["put_target_decide"] = rack_slot(x)
+    await outlet(x, reel_id=reel)
+    await x.drain()
+    puts = [command for command in x.commands if command["task_type"] == "PUT_TO_RACK"]
+    assert len(puts) == 1
+
+    await x.advance_reel(reel)
+    await x.drain()
+
+    assert [command for command in x.commands if command["task_type"] == "PUT_TO_RACK"] == puts
+
+
 async def test_xray_transport_stores_workline_database_id(xray):
     x = xray
     x.decisions["put_target_decide"] = rack_slot(x) | {"target_preparation": "REPLACE"}
@@ -1450,20 +1541,11 @@ async def test_conflicting_replacement_after_departure_allows_new_plan_with_vaca
     healthy = await outlet(x, reel_id=str(uuid4()))
     await x.drain()
     assert len(x.transports) == 2
-    assert x.commands[-1]["task_type"] == "APPLY_PKG_DECISION"
-
-    await x.transport_result(
-        departure, final_position={"kind": "RACK_POSITION", "location_code": "STOCK-SLOT"}
-    )
-    await x.drain()
-    assert len(x.transports) == 3
-    incoming = x.transports[-1]
-    assert incoming["data"]["rack_id"] == "RACK-C"
-    await x.transport_result(incoming)
-    await x.drain()
-    put = x.commands[-1]
-    assert put["task_type"] == "PUT_TO_RACK"
+    put = [command for command in x.commands if command["task_type"] == "PUT_TO_RACK"][-1]
     assert put["params"]["source_event_id"] == healthy
+    assert put["params"]["target"]["rack_id"] == "RACK-C"
+
+    assert departure["data"]["rack_id"] == "RACK-A"
 
 
 async def test_conflicting_reel_retains_original_entry_until_result(xray):
@@ -1487,13 +1569,12 @@ async def test_conflicting_reel_retains_original_entry_until_result(xray):
     x.restart()
     await x.drain()
     assert x.transports == [enter]
-    assert x.commands[-1]["task_type"] == "APPLY_PKG_DECISION"
+    put = [command for command in x.commands if command["task_type"] == "PUT_TO_RACK"][-1]
+    assert put["params"]["source_event_id"] == healthy
 
     await x.transport_result(enter)
     await x.drain()
-    put = x.commands[-1]
-    assert put["task_type"] == "PUT_TO_RACK"
-    assert put["params"]["source_event_id"] == healthy
+    assert [command for command in x.commands if command["task_type"] == "PUT_TO_RACK"][-1] == put
     await placed(x, put)
     await x.drain()
 
@@ -1529,11 +1610,6 @@ async def test_reel_releases_rack_preparation_after_proven_nonarrival(xray, sett
             mode="BYPASS",
             ready_for_pick=True,
         )
-    x.decisions["put_target_decide"] = rack_slot(x, rack="RACK-C", face="B")
-    await outlet(x, reel_id=str(uuid4()))
-    await x.drain()
-    assert x.transports == original_requests
-
     if settlement == "newer-observation":
         await x.transport_result(original, outcome_revision=2, arrival_face="B")
     if settlement == "unknown":
@@ -1921,15 +1997,12 @@ async def test_replacement_waits_for_an_authorized_plate_while_arm_is_busy(xray)
     assert not any(r["operation"] == "rack.departure_decide@v1" for r in x.requests)
 
 
-@pytest.mark.parametrize("plan", ["unknown", "wrong-point", "wrong-face-result", "missing-face"])
-async def test_unproved_rack_never_allows_put_or_second_enter(xray, plan):
+@pytest.mark.parametrize("plan", ["wrong-point", "wrong-face-result", "missing-face"])
+async def test_invalid_rack_preparation_never_allows_put_or_second_enter(xray, plan):
     x = xray
-    if plan == "unknown":
-        x.decisions["put_target_decide"] = rack_slot(x)
-    else:
-        x.decisions["put_target_decide"] = replenish(x)
-        if plan == "wrong-point":
-            x.decisions["put_target_decide"]["location_code"] = "ANOTHER-WORKLINE"
+    x.decisions["put_target_decide"] = replenish(x)
+    if plan == "wrong-point":
+        x.decisions["put_target_decide"]["location_code"] = "ANOTHER-WORKLINE"
     await outlet(x)
     await x.drain()
     entered = plan in {"wrong-face-result", "missing-face"}
@@ -2069,7 +2142,7 @@ async def test_wait_keeps_original_unsettled_command_eligible(xray):
     assert len(x.commands) == 1
 
 
-async def test_departure_wait_reuses_original_and_implicit_entry_requires_vacancy(xray):
+async def test_departure_wait_reuses_original_and_explicit_replacement_requires_vacancy(xray):
     x = xray
     first = await ready_rack_put(x)
     await placed(x, first)
@@ -2100,19 +2173,22 @@ async def test_departure_wait_reuses_original_and_implicit_entry_requires_vacanc
     assert original["operation_id"] != renewed["operation_id"]
     assert original["data"] == renewed["data"]
 
-    x.decisions["put_target_decide"] = rack_slot(x, rack="RACK-B", face="B")
+    x.decisions["put_target_decide"] = rack_slot(x, rack="RACK-B", face="B") | {
+        "target_preparation": "REPLACE"
+    }
     x.clock.advance(1)
     await x.drain()
-    assert len(x.transports) == 2  # Departure submission alone does not prove vacancy.
+    assert len(x.transports) == 3
     target = target_requests(x)[-1]
+    departure, replacement = x.transports[-2:]
 
     await x.transport_result(
-        x.transports[-1], final_position={"kind": "RACK_POSITION", "location_code": "STOCK-SLOT"}
+        departure, final_position={"kind": "RACK_POSITION", "location_code": "STOCK-SLOT"}
     )
     await x.drain()
     assert len(x.transports) == 3
-    assert x.transports[-1]["data"]["rack_id"] == "RACK-B"
-    await x.transport_result(x.transports[-1])
+    assert replacement["data"]["rack_id"] == "RACK-B"
+    await x.transport_result(replacement)
     await x.drain()
     assert target_requests(x)[-1] == target
     assert x.commands[-1]["task_type"] == "PUT_TO_RACK"
