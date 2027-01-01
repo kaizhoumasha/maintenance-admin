@@ -279,7 +279,7 @@ async def test_return_face_consumes_only_exact_original_grant(direction_host, de
             )
 
 
-async def test_started_face_cancellation_preserves_original_member(direction_host):
+async def test_started_face_cancellation_stops_new_work(direction_host):
     from app.businesses._components.sorting_task.contracts import Cancel
     from app.businesses.smt_auto.task_service import AutoTaskService
     from app.businesses.smt_auto.work_plans import WorkPlans

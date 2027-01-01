@@ -15,16 +15,21 @@ from app.businesses.opening_machine.models import (
 from app.core.identifiers import uuid7
 from app.models import CallbackReceipt
 
+# Start legacy migration exercises before the irreversible sorting cutover.
+opening_migration = pytest.mark.parametrize(
+    "callback_db", ["sqlite", pytest.param("om_wait_reason_20261227", id="postgres")], indirect=True
+)
 
-@pytest.fixture(params=["sqlite", "postgres"])
+
+@pytest.fixture(params=["sqlite", pytest.param("head", id="postgres")])
 async def callback_db(request, tmp_path, monkeypatch, sqlite_tables):
     from app.main import app
     from tests.migration_helpers import isolated_schema_database
 
     async with AsyncExitStack() as stack:
-        if request.param == "postgres":
+        if request.param != "sqlite":
             _, engine = await stack.enter_async_context(
-                isolated_schema_database(request.getfixturevalue("pg_url"))
+                isolated_schema_database(request.getfixturevalue("pg_url"), revision=request.param)
             )
         else:
             engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'opening.db'}")
@@ -433,6 +438,7 @@ async def _build_line(
         "oversize",
     ],
 )
+@opening_migration
 async def test_scanned_carton_requires_outbound_open_and_arrival_before_loading(
     opening_line, scenario, callback_client, callback_store, monkeypatch
 ):
@@ -4306,6 +4312,7 @@ async def test_waiting_orders_do_not_starve_later_close(opening_line, callback_s
         assert await db.scalar(select(func.count()).select_from(OpeningAction)) == 1
 
 
+@opening_migration
 async def test_two_lines_claim_one_outbound_validation(
     opening_line, callback_store, callback_client
 ):
@@ -4629,6 +4636,7 @@ async def test_removed_refusal_allows_fresh_validation_once(
     assert not await line.store.claim(1, line.targets)
 
 
+@opening_migration
 async def test_upgrade_accepts_original_arm02_scan_once(
     opening_line, callback_store, callback_client
 ):
@@ -4726,6 +4734,7 @@ async def test_removal_without_rejection_never_releases_pick(
 
 
 @pytest.mark.parametrize("decision", ["unrequested", "reject", "allow", "opened"])
+@opening_migration
 async def test_removal_survives_legacy_pick_and_committed_open(
     opening_line, callback_store, callback_client, decision
 ):
@@ -4820,6 +4829,7 @@ async def test_missing_removal_binding_blocks_admission_until_restored(
 
 
 @pytest.mark.parametrize("failed", [False, True])
+@opening_migration
 async def test_opening_alone_accounts_for_whole_carton_before_arrival(
     opening_line, callback_store, callback_client, failed
 ):

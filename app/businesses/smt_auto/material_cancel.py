@@ -4,12 +4,12 @@ from sqlalchemy import or_, select
 
 from app.integrations.ecs_command.contracts import ResultEnvelope
 
-from ._execution_facts import observe_arm_result, read_decision
+from ._execution_facts import notification_cleared, observe_arm_result, read_decision
 from .ecs_command import ArmResult
-from .inbound_contracts import Reject, Target
+from .inbound_contracts import Reject, Retry, SourceAbsent, Target
 from .material_models import SortingBin, SortingDecisionRound, SortingMaterial
 from .material_state import decision_received, finish_cancel, put_succeeded
-from .outbound_contracts import validate_material_decision
+from .outbound_contracts import EMPTY_DECISION, validate_material_decision
 from .work_plan_contracts import Wait
 
 
@@ -133,6 +133,17 @@ async def drain_material(session, flow, material, owner, now_ms):
             material.execution_state = "FAILED"
             material.physical_failure_code = data.pick_and_put_result
             material.physical_failure_basis = raw
+    snapshot = material.source_arrival_snapshot or {}
+    notify = snapshot.get("exception_notify")
+    if (
+        notify
+        and notify.get("consumed_at_ms") is None
+        and await notification_cleared(flow.ecs, session, owner, notify)
+    ):
+        material.source_arrival_snapshot = {
+            **snapshot,
+            "exception_notify": {**notify, "consumed_at_ms": now_ms},
+        }
     unresolved = await drain_decisions(session, flow, material, now_ms)
     finish_cancel(material, now_ms, unresolved=unresolved)
     return material
@@ -176,6 +187,21 @@ async def drain_decisions(session, flow, material, now_ms, *, superseded_only=Fa
             except (TypeError, KeyError, ValueError):
                 unresolved = True
                 continue
+        elif decision.purpose == "EMPTY_DECIDE":
+            try:
+                if material.flow_kind == "PUTAWAY":
+                    {"RETRY": Retry, "SOURCE_ABSENT": SourceAbsent, "WAIT": Wait}[
+                        data["result"]
+                    ].model_validate(data)
+                else:
+                    EMPTY_DECISION.validate_python(data)
+            except (TypeError, KeyError, ValueError):
+                unresolved = True
+                continue
+            if data["result"] == "WAIT":
+                decision.wait_recorded_at_ms = now_ms
+                decision.retry_after_ms = data["retry_after_ms"]
+                decision.next_eligible_at_ms = now_ms + decision.retry_after_ms
         decision.response_snapshot = dict(
             http_status=200,
             code="DECIDED",

@@ -307,3 +307,24 @@ async def test_prepare_acceptance_does_not_install_a_local_first_plan_deadline(a
         assert task.prepare_accepted_at_ms == 0
         assert task.first_plan_wait_ms is None
         assert task.first_plan_deadline_ms is None
+
+
+async def test_prepare_reuses_operation_id_after_serialization_failure(auto_receiver, monkeypatch):
+    from types import SimpleNamespace
+
+    from sqlalchemy.exc import DBAPIError
+
+    flow = auto_receiver
+    original = flow.transactions.host.prepare_next
+    ids = []
+
+    async def interrupted(session, **kw):
+        task_id = await original(session, **kw)
+        ids.append(await session.scalar(select(AutoTaskRequest.operation_id)))
+        if len(ids) == 1:
+            raise DBAPIError(None, None, SimpleNamespace(sqlstate="40001"), False)
+        return task_id
+
+    monkeypatch.setattr(flow.transactions.host, "prepare_next", interrupted)
+    await start(flow)
+    assert len(ids) == 2 and ids[0] == ids[1]

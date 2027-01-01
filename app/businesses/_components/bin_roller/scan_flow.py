@@ -75,9 +75,14 @@ async def accept_scan(roller, ctx: EcsEventContext, payload: ScanCompletedData):
         raise ValueError("scan business does not match component owner")
     repo = roller.repository(ctx.work_line_id)
     # The receiver owns WorkLine/source Device; acquire original jobs before host/checkpoints.
-    jobs = await roller.lock_jobs_on_line(ctx.session, ctx.work_line_id)
+    task_id = None
+    scan_owner_id = getattr(roller.production, "scan_owner_id", None)
+    if ctx.device_role in ("SCAN1", "SCAN2") and scan_owner_id is not None:
+        # Discover only the owner before job locks. Validate under the original task lock.
+        task_id = await scan_owner_id(ctx.session, work_line_id=ctx.work_line_id)
+    jobs = await roller.lock_jobs_on_line(ctx.session, ctx.work_line_id, task_id=task_id)
     current = await roller.production.resolve_scan2_task(ctx.session, work_line_id=ctx.work_line_id)
-    await roller.lock_production_subjects(ctx.session, ctx.work_line_id, jobs)
+    await roller.lock_production_subjects(ctx.session, ctx.work_line_id, jobs, task_id=task_id)
     await repo.line_state(ctx.session)
     # Version the point collection so a waiting Repeatable Read receiver retries its old snapshot.
     await repo.update(ctx.session, "workline_state")
@@ -110,10 +115,7 @@ async def accept_scan(roller, ctx: EcsEventContext, payload: ScanCompletedData):
         same
         and previous is not None
         and key == "bin_passage"
-        and (
-            previous["closed_at"] is not None
-            or (point == "SCAN2" and getattr(roller.production, "task_scoped_scan2", False) is True)
-        )
+        and (previous["closed_at"] is not None or (point == "SCAN2" and scan_owner_id is not None))
         and previous["scope_kind"] == "TASK"
         and current.is_valid
         and current.task_id is not None
@@ -167,6 +169,31 @@ async def accept_scan(roller, ctx: EcsEventContext, payload: ScanCompletedData):
     task_scope = point in ("SCAN1", "SCAN2") and current.is_valid and current.task_id is not None
     row = None
     if point == "SCAN2" and task_scope and bin_code is not None:
+        existing_visit = getattr(roller.production, "original_scan2_visit", None)
+        if existing_visit and payload.bin_code == f"{bin_code}-C":
+            original_id = await existing_visit(
+                ctx.session, task_id=current.task_id, bin_code=bin_code
+            )
+            if original_id is not None:
+                original = await repo._one(ctx.session, table, table.c.id == original_id)
+                if (
+                    not original
+                    or original["scope_kind"] != "TASK"
+                    or original["scope_id"] != current.task_id
+                    or original["bin_code"] != bin_code
+                    or not original["scan2_event_id"]
+                ):
+                    raise ValueError("conflicting original SCAN2 identity")
+                ctx.bind_application(
+                    EventApplicationRef(
+                        key.upper(),
+                        original_id,
+                        original["scan2_event_id"],
+                        predecessor_event_id,
+                        separator,
+                    )
+                )
+                return
         candidates = (
             await ctx.session.execute(
                 select(table)
@@ -417,13 +444,9 @@ async def accept_scan(roller, ctx: EcsEventContext, payload: ScanCompletedData):
             else MoveLeft(bin_code=payload.bin_code)
         )
         await create_direction(roller, ctx.session, repo, row, point, ctx.device_code, command)
-    jobs = await roller.rack_dispatch.jobs(
-        ctx.session,
-        work_line_id=ctx.work_line_id,
-        source_kinds=("ROLLER_ORDINARY", "ROLLER_DRAIN"),
-        pending=True,
+    await roller.rack_dispatch.note_facts_changed(
+        ctx.session, job_ids=tuple(job.id for job in jobs)
     )
-    await roller.rack_dispatch.note_facts_changed(ctx.session, job_ids=tuple(j.id for j in jobs))
     if key == "bin_return" and point == "SCAN4" and row["return_state"] == "READY":
         from .return_flow import advance_drain
 

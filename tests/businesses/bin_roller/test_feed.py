@@ -249,3 +249,52 @@ async def test_inbound_request_is_strict_three_fields_and_opaque_face(roller_fee
     ):
         with pytest.raises(ValidationError):
             InboundBatch(**values)
+
+
+@pytest.mark.parametrize("before", [True, False])
+async def test_auto_withdrawal_consumes_original_move_and_stops_next_segment(
+    roller_current, monkeypatch, before
+):
+    from unittest.mock import AsyncMock
+
+    from app.businesses._components.bin_roller.ports import SourceFaceRef, SupplyChange
+
+    f = roller_current
+    fid = await f.ready_supply_current(count=5)
+    row = (await f.current_rows("face_work"))[0]
+    await f.complete_transport(row["current_transport_task_id"])
+    if not before:
+        await f.advance_current("FACE", fid)
+    async with f.factory.begin() as s:
+        ref = SourceFaceRef(row["plan_revision"], row["rack_id"], row["rack_face"])
+        await f.roller.apply_supply_change(s, SupplyChange(1, row["scope_id"], "stop", (), (ref,)))
+    monkeypatch.setattr(
+        type(f.roller.production),
+        "accept_inbound_batch",
+        AsyncMock(return_value=False),
+        raising=False,
+    )
+    await f.advance_current("FACE", fid)
+    latest = (await f.current_rows("face_work"))[0]
+    assert latest["demand_state"] == "WITHDRAWN"
+    assert latest["feed_cursor"] == 4
+    assert latest["phase"] != "FEED_MOVE"
+
+
+async def test_rack_entry_retry_reuses_original_cycle_and_request(roller_current):
+    flow = roller_current
+    face_id = await flow.demand_current()
+    identities = []
+    values = {}
+    for _ in range(2):
+        async with flow.factory() as session:
+            session.info["retry_values"] = values
+            await flow.roller.advance(session, RollerWorkRef("FACE", face_id))
+            face = await flow.roller.original_record(session, "face_work", face_id)
+            job = await flow.roller.rack_dispatch.progress(session, job_id=face["rack_job_id"])
+            action = job.actions[0]
+            identities.append(
+                (job.id, action.id, action.client_request_id, action.transport_task_id)
+            )
+            await session.rollback()
+    assert identities[0] == identities[1]

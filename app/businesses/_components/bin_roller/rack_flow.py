@@ -16,6 +16,7 @@ from app.businesses._components.rack_dispatch.contracts import (
 from app.core.identifiers import uuid7
 from app.integrations.wms_transport import TransportCaller
 from app.reliable import ScopeRef
+from app.transactions import retry_value
 
 
 async def register_job(
@@ -38,7 +39,12 @@ async def register_job(
             resources["positions"]["FIVE_RACK"],
             face,
             TransportCaller(resources["caller_workline_id"], resources["station_id"]),
-            cycle_id or str(uuid7()),
+            cycle_id
+            or retry_value(
+                session,
+                ("roller_cycle", repo.owner_domain, task_id, kind, source_ref, rack, face),
+                lambda: str(uuid7()),
+            ),
             resources,
         ),
         scope=scope,
@@ -347,7 +353,7 @@ def _withdrawn_before_use(face):
 
 
 async def advance_cycle(roller, session, cycle_id):
-    from .feed_flow import advance_face, start_feed
+    from .feed_flow import advance_face, start_feed, supply_stopped
     from .return_flow import _has_direct_box_move, read_drain_manifest
 
     job = await roller.rack_dispatch.progress(session, job_id=cycle_id)
@@ -539,6 +545,9 @@ async def advance_cycle(roller, session, cycle_id):
         face = await repo._one(session, table, table.c.id == face["id"])
         if not await can_use_face(roller, session, face):
             return "WAITING_FOR_ORIGINAL_POSITION"
+        if ordinary and supply_stopped(roller, face):
+            await repo.close(session, "face_work", face["id"], "WITHDRAWN")
+            return "CLOSED"
         if ordinary:
             await start_feed(roller, session, demand_id=face["id"])
         else:

@@ -51,19 +51,31 @@ async def matching_arrival(roller, session, work):
 
 
 class RollerPorts:
-    task_scoped_scan2 = True
-
     def __init__(self, *, work_plans=None, task_flow=None):
         self.work_plans = work_plans
         self.task_flow = task_flow
 
-    async def read_current_task(self, session: AsyncSession, *, work_line_id: int) -> CurrentTask:
-        task = await session.scalar(
-            select(AutoTask).where(
+    @staticmethod
+    def _active_tasks(work_line_id):
+        return (
+            select(AutoTask)
+            .where(
                 AutoTask.work_line_id == work_line_id,
                 AutoTask.status.in_(("PREPARING", "EXECUTING")),
             )
+            .order_by(AutoTask.task_id)
         )
+
+    async def scan_owner_id(self, session, *, work_line_id):
+        return await session.scalar(
+            self._active_tasks(work_line_id).with_only_columns(AutoTask.task_id)
+        )
+
+    async def read_current_task(self, session: AsyncSession, *, work_line_id: int) -> CurrentTask:
+        task = await session.scalar(self._active_tasks(work_line_id))
+        return await self._current_task(session, work_line_id, task)
+
+    async def _current_task(self, session, work_line_id, task):
         line = await session.get(WorkLine, work_line_id, populate_existing=True)
         valid = bool(
             task
@@ -89,16 +101,8 @@ class RollerPorts:
         return accepted_prepare(task, preparations)
 
     async def resolve_scan2_task(self, session: AsyncSession, *, work_line_id: int) -> CurrentTask:
-        await session.execute(
-            select(AutoTask.task_id)
-            .where(
-                AutoTask.work_line_id == work_line_id,
-                AutoTask.status.in_(("PREPARING", "EXECUTING")),
-            )
-            .order_by(AutoTask.task_id)
-            .with_for_update()
-        )
-        return await self.read_current_task(session, work_line_id=work_line_id)
+        task = await session.scalar(self._active_tasks(work_line_id).with_for_update())
+        return await self._current_task(session, work_line_id, task)
 
     async def read_successor(self, session: AsyncSession, *, work_line_id: int) -> SuccessorContext:
         current = await self.read_current_task(session, work_line_id=work_line_id)
@@ -280,6 +284,20 @@ class RollerPorts:
         await session.flush()
         return True
 
+    async def original_scan2_visit(self, session, *, task_id, bin_code):
+        return await session.scalar(
+            select(AutoBinWork.arrival_id)
+            .join(AutoTask, AutoTask.task_id == AutoBinWork.task_id)
+            .where(
+                AutoBinWork.task_id == task_id,
+                AutoBinWork.plan_revision == AutoTask.plan_revision,
+                AutoBinWork.bin_code == bin_code,
+                AutoBinWork.association == "TASK",
+                AutoBinWork.status.in_(("CANCELLED", "COMPLETED", "AT_SCAN2")),
+                AutoBinWork.arrival_id.is_not(None),
+            )
+        )
+
     async def accept_scan2(self, ctx: EcsEventContext, arrival: Scan2Arrival) -> str:
         session = ctx.session
         original = await session.scalar(
@@ -304,7 +322,7 @@ class RollerPorts:
                         AutoBinWork.work_line_id == arrival.work_line_id,
                         AutoBinWork.bin_code == arrival.bin_code,
                         AutoBinWork.origin_kind == "RACK_BATCH",
-                        AutoBinWork.status == "PENDING",
+                        AutoBinWork.status.in_(("PENDING", "CANCELLED")),
                         AutoBinWork.arrival_id.is_(None),
                     )
                     .order_by(AutoBinWork.id)
@@ -315,15 +333,8 @@ class RollerPorts:
             if len(candidates) == 1:
                 member = candidates[0]
             elif not candidates and arrival.raw_bin_code == f"{arrival.bin_code}-C":
-                completed = await session.scalar(
-                    select(AutoBinWork.arrival_id).where(
-                        AutoBinWork.task_id == task.task_id,
-                        AutoBinWork.plan_revision == task.plan_revision,
-                        AutoBinWork.bin_code == arrival.bin_code,
-                        AutoBinWork.association == "TASK",
-                        AutoBinWork.status == "COMPLETED",
-                        AutoBinWork.release_consumed_at_ms.is_not(None),
-                    )
+                completed = await self.original_scan2_visit(
+                    session, task_id=task.task_id, bin_code=arrival.bin_code
                 )
                 if completed is not None:
                     return completed
@@ -386,7 +397,9 @@ class RollerPorts:
                 work_line_id=arrival.work_line_id,
                 workline_code=task.workline_code if task else None,
                 task_type=task.task_type if task else None,
-                plan_revision=task.plan_revision if task and not reason else None,
+                plan_revision=task.plan_revision
+                if task and reason in (None, "CONFIRMATION_PENDING")
+                else None,
                 business_type=task.business_type if task else None,
                 association=association,
             )
@@ -396,6 +409,10 @@ class RollerPorts:
         member.device_code, member.scanned_at = arrival.device_code, arrival.scanned_at
         member.arrival_snapshot = asdict(arrival)
         member.production_hold_reason, member.exception_basis = reason, exception_basis
+        if member.cancelled_at_ms is not None:
+            member.production_hold_reason = None
+            await session.flush()
+            return arrival.arrival_id
         member.pending = reason in (None, "CONFIRMATION_PENDING")
         member.status = "AT_SCAN2" if member.pending else "REVIEW"
         await session.flush()

@@ -408,7 +408,10 @@ class Inbound:
                     or grant.operation != DECIDE
                     or not expected
                     or canonical_digest(expected) != parent.next_source_action_digest
-                    or parent.parent_cancelled_at_ms is not None
+                    or (
+                        parent.parent_cancelled_at_ms is not None
+                        and parent.sorting_rack_id == plate.sorting_rack_id
+                    )
                 ):
                     return plate
             if plate.grant_kind == "EMPTY_RETRY":

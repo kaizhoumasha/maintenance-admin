@@ -87,6 +87,25 @@ async def observe_arm_result(ecs, session, plate, phase, *, owner):
     setattr(plate, f"{phase}_result_ref", canonical_digest(result))
 
 
+async def notification_cleared(ecs, session, owner, notify):
+    view = await ecs.get_command(session, owner=owner, command_code=notify["command_code"])
+    if (
+        view is None
+        or view.command_code != notify["command_code"]
+        or view.task_type != "EXCEPTION_NOTIFY"
+        or view.device_code != notify["device_code"]
+        or view.status != "SUCCEEDED"
+        or view.hold_reason
+        or not view.result
+        or view.result.get("result") != "SUCCESS"
+    ):
+        return False
+    try:
+        return ExceptionNotifyResult.model_validate(view.result.get("data")).resolution == "CLEARED"
+    except ValidationError:
+        return False
+
+
 async def ensure_exception_cleared(ecs, session, plate, *, owner, command_code, device_code):
     # Rack and completion evidence readers can reach this path via earlier arm failures.
     if session.info.get("smt_auto_periodic_check"):
@@ -94,15 +113,9 @@ async def ensure_exception_cleared(ecs, session, plate, *, owner, command_code, 
     snapshot = dict(plate.source_arrival_snapshot or {})
     notify = snapshot.get("exception_notify")
     if notify is not None:
-        view = await ecs.get_command(session, owner=owner, command_code=notify.get("command_code"))
-        if view is not None and view.result and view.result.get("result") == "SUCCESS":
-            try:
-                resolution = ExceptionNotifyResult.model_validate(view.result.get("data"))
-            except ValidationError:
-                resolution = None
-            if resolution is not None and resolution.resolution == "CLEARED":
-                plate.pending = False
-                return True
+        if await notification_cleared(ecs, session, owner, notify):
+            plate.pending = False
+            return True
         return False
     try:
         command = await ecs.create(

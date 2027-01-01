@@ -294,3 +294,35 @@ async def test_first_target_after_blocked_plan_enters_once_while_material_waits(
         assert early.disposition == "BLOCKED" and early.target_job_id is None
         task = await session.get(AutoTask, "t")
         assert task.prepare_accepted and task.prepare_accepted_at_ms == 1
+
+
+@pytest.mark.parametrize("preparation", ["ROTATE", "REPLACE"])
+async def test_cancelled_material_cannot_prepare_a_target(decided_outbound, preparation):
+    from app.businesses.smt_auto.material_cancel import stop_materials
+    from app.businesses.smt_auto.outbound_racks import OutboundRacks
+
+    host = decided_outbound
+    target = accepted_target(
+        rack_face="B",
+        preparation=preparation,
+        rack_id="other" if preparation == "REPLACE" else "target",
+    )
+    await host.settle("outbound.bin.material.decide@v1", target)
+    async with host.factory.begin() as session:
+        plate = await host.outbound.advance(
+            session, work_line_id=1, plate_id=host.plate_id, now_ms=60
+        )
+        assert plate.final_decision_round_id and not plate.put_command_code
+        await stop_materials(session, "t", 60, dict(kind="PLAN_MEMBERS", operation_id="cancel"))
+        await session.flush()
+        assert plate.business_status == "CANCELLED"
+        await OutboundRacks(host.outbound).advance(session, task_id="t", now_ms=61)
+        jobs = await host.dispatch.jobs(
+            session, work_line_id=1, source_kinds=("AUTO_OUTBOUND_TARGET",)
+        )
+        assert not any(
+            action.source_ref == f"PLATE_TARGET:{plate.id}"
+            for job in jobs
+            for action in job.actions
+        )
+        assert not any(job.origin.rack_id == "other" for job in jobs)

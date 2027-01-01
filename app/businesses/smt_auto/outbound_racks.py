@@ -215,6 +215,8 @@ class OutboundRacks:
             select(AutoOutboundPlate)
             .where(
                 AutoOutboundPlate.task_id == task_id,
+                AutoOutboundPlate.parent_cancelled_at_ms.is_(None),
+                AutoOutboundPlate.business_status == "OPEN",
                 AutoOutboundPlate.final_decision_round_id.is_not(None),
                 AutoOutboundPlate.put_call_key.is_(None),
             )
@@ -226,6 +228,8 @@ class OutboundRacks:
             data = (round_.response_snapshot or {}).get("data", {}) if round_ else {}
             preparation = data.get("target_preparation")
             if data.get("result") != "ACCEPT" or target_registered:
+                continue
+            if not await self.outbound.platform_clear(session, plate):
                 continue
             target = data["target_locator"]
             auth = RackAuthorization("PLATE_TARGET", plate.id)

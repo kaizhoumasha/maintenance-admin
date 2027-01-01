@@ -45,38 +45,47 @@ class BinRoller:
             self.context.domain, work_line_id, rack_dispatch=self.rack_dispatch, tables=self.tables
         )
 
-    async def lock_jobs_on_line(self, session, work_line_id):
-        jobs = await self.rack_dispatch.jobs(
-            session, work_line_id=work_line_id, source_kinds=ROLLER_SOURCES, pending=True
-        )
+    async def lock_jobs_on_line(self, session, work_line_id, *, task_id=None):
         admission = await self.rack_dispatch.admission_jobs(
-            session, work_line_id=work_line_id, include_late_arrivals=True
+            session, work_line_id=work_line_id, include_late_arrivals=True, task_id=task_id
         )
         await self.rack_dispatch.lock_jobs(
             session, job_ids=tuple(j.id for j in admission if j.owner_domain == self.context.domain)
         )
-        return jobs
+        return tuple(
+            job
+            for job in admission
+            if job.owner_domain == self.context.domain
+            and job.pending
+            and job.source_kind in ROLLER_SOURCES
+        )
 
-    async def lock_production_subjects(self, session, work_line_id, jobs):
+    async def lock_production_subjects(
+        self, session, work_line_id, jobs, *, task_id=None, nowait=False
+    ):
         repo = self.repository(work_line_id)
         for key in ("bin_passage", "bin_return", "face_work", "workline_state"):
             table = self.tables[key]
             condition = table.c.closed_at.is_(None) if key != "workline_state" else True
+            if task_id is not None and key == "bin_passage":
+                condition &= or_(table.c.scope_kind == "LINE", table.c.scope_id == task_id)
+            elif task_id is not None and key == "face_work":
+                condition &= or_(table.c.purpose == "DRAIN", table.c.scope_id == task_id)
             await session.execute(
                 select(*table.primary_key)
                 .where(*repo.scoped(table), condition)
                 .order_by(*table.primary_key)
-                .with_for_update()
+                .with_for_update(nowait=nowait)
             )
 
-    async def original_record(self, session, key, record_id, *, for_update=False):
+    async def original_record(self, session, key, record_id, *, for_update=False, nowait=False):
         table = self.tables[key]
         identity = table.c.line_run_id if key == "workline_state" else table.c.id
         query = select(table).where(
             table.c.owner_domain == self.context.domain, identity == record_id
         )
         if for_update:
-            query = query.with_for_update()
+            query = query.with_for_update(nowait=nowait)
         row = (await session.execute(query)).mappings().one_or_none()
         if row is None:
             raise ValueError("original roller checkpoint is missing")
@@ -413,7 +422,15 @@ class BinRoller:
 
         return await advance_drain(self, session, work_line_id)
 
-    async def close_scope(self, session, scope: ScopeRef, *, reason, preserve_bin_passage_ids=()):
+    async def close_scope(
+        self,
+        session,
+        scope: ScopeRef,
+        *,
+        reason,
+        preserve_bin_passage_ids=(),
+        preserve_message_ids=(),
+    ):
         from .return_flow import close_scope
 
         await close_scope(
@@ -422,6 +439,7 @@ class BinRoller:
             scope,
             reason=reason,
             preserve_bin_passage_ids=preserve_bin_passage_ids,
+            preserve_message_ids=preserve_message_ids,
         )
 
     async def consume_return_fact(self, session, *, return_id):

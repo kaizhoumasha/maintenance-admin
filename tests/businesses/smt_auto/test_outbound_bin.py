@@ -2,7 +2,7 @@
 from tests.businesses.smt_auto._outbound_support import *  # noqa: F401,F403
 
 
-async def _start_outbound_bin(host):
+async def _start_outbound_bin(host, **extra):
     async with host.factory.begin() as session:
         work = await session.get(AutoBinWork, host.work_id)
         await host.work_plans.start_bin(
@@ -19,6 +19,7 @@ async def _start_outbound_bin(host):
             reel_thickness=15.3,
             size_inch=7,
             reel_diameter=179,
+            **extra,
         ),
     )
     async with host.factory.begin() as session:
@@ -639,7 +640,9 @@ async def test_original_bin_pick_put_report_survives_wait_and_disable(
         assert await session.scalar(select(func.count()).select_from(EcsCommand)) == 2
 
 
-@pytest.mark.parametrize("case", ["rejected", "mismatch", "recorded", "in_flight", "rollback"])
+@pytest.mark.parametrize(
+    "case", ["rejected", "mismatch", "recorded", "in_flight", "rollback", "pending_plan"]
+)
 async def test_rejected_ng_report_can_be_manually_overridden_to_resume(decided_outbound, case):
     from app.businesses.smt_auto.service import SmtAutoService
     from app.businesses.smt_auto.task_flow import TaskFlow
@@ -670,6 +673,8 @@ async def test_rejected_ng_report_can_be_manually_overridden_to_resume(decided_o
             ng_locator=dict(type="NG_ZONE", zone_code="MATERIAL_NG_01"),
         ),
     )
+    if case != "pending_plan":
+        await host.settle("outbound.bin.work_plan@v1", ready_bin())
     async with host.factory.begin() as session:
         plate = await host.outbound.advance(
             session, work_line_id=1, plate_id=host.plate_id, now_ms=60
@@ -732,6 +737,14 @@ async def test_rejected_ng_report_can_be_manually_overridden_to_resume(decided_o
             async with host.factory.begin() as session:
                 await recover(session)
         return
+    if case == "pending_plan":
+        with pytest.raises(ValueError, match="未完成计划"):
+            async with host.factory.begin() as session:
+                await recover(session)
+        async with host.factory() as session:
+            assert (await session.get(AutoBinWork, host.work_id)).release_command_code is None
+            assert (await session.get(ReliableMessage, mid)).status == "PENDING"
+        return
     if case == "rollback":
         with pytest.raises(RuntimeError, match="abort"):
             async with host.factory.begin() as session:
@@ -768,6 +781,13 @@ async def test_rejected_ng_report_can_be_manually_overridden_to_resume(decided_o
             == "RELEASED"
         )
         assert (await recover(session))["release_state"] == "RELEASED"
+        assert not await session.scalar(
+            select(AutoOutboundDecisionRound.id).where(
+                AutoOutboundDecisionRound.purpose == "WORK_PLAN",
+                AutoOutboundDecisionRound.unresolved,
+            )
+        )
+        assert await session.scalar(select(func.count()).select_from(AutoOutboundPlate)) == 1
         assert (await session.get(AutoTask, "t")).status == "EXECUTING"
     other = await host.scan(timestamp=120, bin_code="A000000002-C")
     async with host.factory.begin() as session:
@@ -1205,6 +1225,7 @@ async def test_bin_pick_empty_consumes_source_done_on_periodic_scan(outbound_hos
     async with host.factory() as session:
         plate = await session.get(AutoOutboundPlate, plate_id)
         assert plate.pending is False
+        assert plate.business_status == "COMPLETED" and plate.completed_at_ms
         assert plate.source_closed_basis is not None
         assert plate.source_closed_basis["kind"] == "SOURCE_DONE"
         decision = await session.get(AutoOutboundDecisionRound, plate.final_decision_round_id)
@@ -1261,3 +1282,302 @@ async def test_periodic_keeps_deferred_work_alive(outbound_host):
         (await session.get(AutoTask, "t")).next_check_at_ms = 4_000_000_000_000
         (await session.get(AutoBinWork, host.work_id)).next_check_at_ms = 4_000_000_000_000
     assert not await periodic_service(host).periodic_terminal()
+
+
+@pytest.mark.parametrize("decided_outbound", ["noread"], indirect=True)
+async def test_first_read_after_no_read_requests_one_successor_plan(decided_outbound):
+    host = decided_outbound
+    async with host.factory() as session:
+        plate = await session.get(AutoOutboundPlate, host.plate_id)
+        assert plate.decision_operation_id is None
+    scan = await host.platform_scan(
+        plate.pick_command_code, barcode="confirmed", timestamp=101, scan_revision=2
+    )
+    assert scan.status_code == 200
+    async with host.factory.begin() as session:
+        for now in (102, 103):
+            plate = await host.outbound.advance(
+                session, work_line_id=1, plate_id=plate.id, now_ms=now
+            )
+        assert plate.decision_operation_id and plate.barcode == "confirmed"
+        plans = await session.scalars(
+            select(AutoOutboundDecisionRound).where(
+                AutoOutboundDecisionRound.purpose == "WORK_PLAN",
+                AutoOutboundDecisionRound.trigger_plate_id == plate.id,
+            )
+        )
+        assert plans.one().unresolved
+    await host.settle("outbound.bin.material.decide@v1", accepted_target())
+    async with host.factory.begin() as session:
+        plate = await host.outbound.advance(session, work_line_id=1, plate_id=plate.id, now_ms=104)
+        assert plate.put_command_code
+
+
+async def test_scan_after_final_accept_preserves_target_while_waiting_for_rack(decided_outbound):
+    host = decided_outbound
+    await host.settle(
+        "outbound.bin.material.decide@v1", accepted_target(rack_id="other", preparation="REPLACE")
+    )
+    async with host.factory.begin() as session:
+        plate = await host.outbound.advance(
+            session, work_line_id=1, plate_id=host.plate_id, now_ms=60
+        )
+        assert plate.final_decision_round_id and not plate.put_command_code
+    scan = await host.platform_scan(
+        plate.pick_command_code, barcode="confirmed", timestamp=101, scan_revision=2
+    )
+    assert scan.status_code == 200 and scan.diagnostic
+    async with host.factory.begin() as session:
+        current = await host.outbound.advance(
+            session, work_line_id=1, plate_id=plate.id, now_ms=102
+        )
+        assert (
+            current.final_decision_round_id
+            == current.current_decision_round_id
+            == plate.final_decision_round_id
+        )
+        assert current.barcode == plate.barcode and current.target_rack_id == "other"
+        assert not current.source_arrival_snapshot.get("pending_platform_scan")
+        assert current.decision_attempt_count == 1
+
+
+@pytest.mark.parametrize(
+    "phase", ["ready_before_close", "put_pending", "report_pending", "cancelled"]
+)
+async def test_close_blocks_same_cell_pick_before_ng_report(decided_outbound, phase):
+    host = decided_outbound
+    if phase == "ready_before_close":
+        await host.settle("outbound.bin.work_plan@v1", ready_bin("C1", 1))
+        async with host.factory.begin() as session:
+            await consume_bin_plan(host, session, now_ms=55)
+    await host.settle(
+        "outbound.bin.material.decide@v1",
+        dict(
+            result="REJECT",
+            source_disposition="CLOSE",
+            business_exception_code="BARCODE_INVALID",
+            ng_locator=dict(type="NG_ZONE", zone_code="MATERIAL_NG_01"),
+        ),
+    )
+    async with host.factory.begin() as session:
+        plate = await host.outbound.advance(
+            session, work_line_id=1, plate_id=host.plate_id, now_ms=60
+        )
+        assert plate.source_disposition == "CLOSE" and plate.put_command_code
+        if phase == "cancelled":
+            from app.businesses._components.sorting_task.ports import ForceCloseRequest
+            from app.businesses.smt_auto.task_service import AutoTaskService
+
+            await AutoTaskService().force_close_task(
+                session,
+                ForceCloseRequest(
+                    task_id="t", reason="manual", source="test", operator="tester", evidence={}
+                ),
+            )
+    if phase == "report_pending":
+        await host.arm_result(plate.put_command_code)
+        async with host.factory.begin() as session:
+            plate = await host.outbound.advance(
+                session, work_line_id=1, plate_id=plate.id, now_ms=65
+            )
+            assert plate.report_message_id and plate.report_consumed_at_ms is None
+    if phase != "ready_before_close":
+        await host.settle("outbound.bin.work_plan@v1", ready_bin("C1", 1))
+    async with host.factory.begin() as session:
+        plan = await consume_bin_plan(host, session, now_ms=70)
+        if phase == "cancelled":
+            assert not plan.unresolved and plan.response_snapshot["data"] == ready_bin("C1", 1)
+            assert not (await session.get(AutoBinWork, host.work_id)).pending
+        child = await session.scalar(
+            select(AutoOutboundPlate).where(AutoOutboundPlate.id != host.plate_id)
+        )
+        if phase == "ready_before_close":
+            assert child is not None
+            await host.outbound.advance(session, work_line_id=1, plate_id=child.id, now_ms=80)
+            assert not child.pick_command_code
+        else:
+            assert child is None
+
+
+@pytest.mark.parametrize("direction_host", ["sqlite", "postgres"], indirect=True)
+async def test_bin_empty_retry_grants_exactly_one_pick_on_the_original_source(outbound_host):
+    host = outbound_host
+    _, plate_id, pick_code = await _start_outbound_bin(host)
+    assert (await host.arm_result(pick_code, status="FAILED", empty=True)).status_code == 200
+    async with host.factory.begin() as session:
+        await host.outbound.advance(session, work_line_id=1, plate_id=plate_id, now_ms=50)
+    await host.settle("outbound.source.empty_decide@v1", {"result": "WAIT", "retry_after_ms": 2})
+    async with host.factory.begin() as session:
+        for now in (51, 52, 53):
+            await host.outbound.advance(session, work_line_id=1, plate_id=plate_id, now_ms=now)
+        assert await session.scalar(select(func.count()).select_from(AutoOutboundPlate)) == 1
+    await host.settle(
+        "outbound.source.empty_decide@v1", {"result": "RETRY", "detailMessage": "retry once"}
+    )
+    async with host.factory.begin() as session:
+        for now in (60, 70):
+            plate = await host.outbound.advance(
+                session, work_line_id=1, plate_id=plate_id, now_ms=now
+            )
+        assert plate.business_status == "COMPLETED" and not plate.pending
+        children = await session.scalars(
+            select(AutoOutboundPlate).where(AutoOutboundPlate.id != plate.id)
+        )
+        child = children.one()
+        assert child.grant_round_id == plate.final_decision_round_id
+        assert child.source_locator == plate.source_locator
+        assert child.grant_kind == "EMPTY_RETRY"
+        await host.outbound.advance(session, work_line_id=1, plate_id=child.id, now_ms=80)
+        assert child.pick_command_code and child.pick_command_code != pick_code
+        work = await session.get(AutoBinWork, host.work_id)
+        assert work.terminal_basis is None and work.release_command_code is None
+
+
+async def test_cancelled_put_drains_without_creating_report_or_holding_target(decided_outbound):
+    from app.businesses.smt_auto.material_cancel import stop_materials
+
+    host = decided_outbound
+    await host.settle("outbound.bin.material.decide@v1", accepted_target())
+    async with host.factory.begin() as session:
+        plate = await host.outbound.advance(
+            session, work_line_id=1, plate_id=host.plate_id, now_ms=60
+        )
+        assert plate.put_command_code and plate.target_rack_job_id
+        await stop_materials(session, "t", 62, {"kind": "PLAN_MEMBERS", "operation_id": "stop"})
+        assert not await host.outbound.target_reports_closed(
+            session, job_id=plate.target_rack_job_id
+        )
+    await host.arm_result(plate.put_command_code)
+    async with host.factory.begin() as session:
+        plate = await host.outbound.advance(session, work_line_id=1, plate_id=plate.id, now_ms=63)
+        assert plate.business_status == "CANCELLED" and not plate.pending
+        assert plate.put_result_ref and not plate.report_message_id
+        assert await host.outbound.target_reports_closed(session, job_id=plate.target_rack_job_id)
+
+
+async def test_bin_ready_ignores_peer_metadata_and_preserves_original_evidence(outbound_host):
+    host = outbound_host
+    _, plate_id, code = await _start_outbound_bin(host, detailMessage="extra")
+    assert code
+    async with host.factory() as session:
+        plate = await session.get(AutoOutboundPlate, plate_id)
+        grant = await session.get(AutoOutboundDecisionRound, plate.grant_round_id)
+        assert grant.response_snapshot["data"]["detailMessage"] == "extra"
+        assert "detailMessage" not in plate.source_params
+
+
+@pytest.mark.parametrize("put_first", [True, False])
+@pytest.mark.parametrize("rotate", [True, False])
+async def test_successor_decides_during_previous_put_but_waits_for_target(
+    decided_outbound, put_first, rotate
+):
+    from app.businesses.smt_auto.outbound_racks import OutboundRacks
+
+    host = decided_outbound
+
+    async def start_put(now_ms):
+        await host.settle("outbound.bin.material.decide@v1", accepted_target())
+        async with host.factory.begin() as session:
+            first = await host.outbound.advance(
+                session, work_line_id=1, plate_id=host.plate_id, now_ms=now_ms
+            )
+            assert first.put_command_code
+            return first.put_command_code
+
+    if put_first:
+        put_code = await start_put(60)
+    await host.settle("outbound.bin.work_plan@v1", ready_bin())
+    async with host.factory.begin() as session:
+        await consume_bin_plan(host, session, now_ms=61)
+        child = await session.scalar(
+            select(AutoOutboundPlate).where(AutoOutboundPlate.id != host.plate_id)
+        )
+        await host.outbound.advance(session, work_line_id=1, plate_id=child.id, now_ms=62)
+        assert child.pick_command_code
+    if not put_first:
+        put_code = await start_put(63)
+    await host.arm_result(child.pick_command_code, scan=True)
+    async with host.factory.begin() as session:
+        child = await host.outbound.advance(session, work_line_id=1, plate_id=child.id, now_ms=70)
+        assert child.decision_operation_id
+    target = accepted_target(rack_face="B", preparation="ROTATE") if rotate else accepted_target()
+    await host.settle("outbound.bin.material.decide@v1", target)
+    async with host.factory.begin() as session:
+        child = await host.outbound.advance(session, work_line_id=1, plate_id=child.id, now_ms=71)
+        assert child.final_decision_round_id and not child.put_command_code
+        await OutboundRacks(host.outbound).advance(session, task_id="t", now_ms=72)
+        assert not child.target_preparation_action_id
+    await host.arm_result(put_code)
+    async with host.factory.begin() as session:
+        child = await host.outbound.advance(session, work_line_id=1, plate_id=child.id, now_ms=73)
+        if rotate:
+            await OutboundRacks(host.outbound).advance(session, task_id="t", now_ms=74)
+            assert child.target_preparation_action_id and not child.put_command_code
+        else:
+            assert child.put_command_code and child.put_command_code != put_code
+
+
+async def test_cancelled_empty_pick_keeps_malformed_wait_unresolved(outbound_host):
+    from app.businesses.smt_auto.material_cancel import stop_materials
+
+    host = outbound_host
+    _, plate_id, code = await _start_outbound_bin(host)
+    await host.arm_result(code, status="FAILED", empty=True)
+    async with host.factory.begin() as session:
+        await host.outbound.advance(session, work_line_id=1, plate_id=plate_id, now_ms=50)
+        await stop_materials(session, "t", 51, {"kind": "PLAN_MEMBERS", "operation_id": "stop"})
+    await host.settle("outbound.source.empty_decide@v1", {"result": "WAIT"})
+    async with host.factory.begin() as session:
+        plate = await host.outbound.advance(session, work_line_id=1, plate_id=plate_id, now_ms=55)
+        decision = await session.scalar(
+            select(AutoOutboundDecisionRound).where(
+                AutoOutboundDecisionRound.purpose == "EMPTY_DECIDE"
+            )
+        )
+        assert decision.unresolved and plate.pending
+
+
+async def test_put_waits_for_result_from_the_immediately_preceding_plate(decided_outbound):
+    host = decided_outbound
+    await host.settle("outbound.bin.material.decide@v1", accepted_target())
+    async with host.factory.begin() as session:
+        first = await host.outbound.advance(
+            session, work_line_id=1, plate_id=host.plate_id, now_ms=60
+        )
+    await host.arm_ack(first.put_command_code)
+    successors = []
+    for index in (2, 3):
+        now = 60 + index * 10
+        await host.settle("outbound.bin.work_plan@v1", ready_bin(f"C{index}", index))
+        async with host.factory.begin() as session:
+            plan = await consume_bin_plan(host, session, now_ms=now)
+            plate_id = await session.scalar(
+                select(AutoOutboundPlate.id).where(AutoOutboundPlate.grant_round_id == plan.id)
+            )
+            plate = await host.outbound.advance(
+                session, work_line_id=1, plate_id=plate_id, now_ms=now + 1
+            )
+            assert plate.pick_command_code
+        await host.arm_result(plate.pick_command_code, scan=True)
+        async with host.factory.begin() as session:
+            await host.outbound.advance(session, work_line_id=1, plate_id=plate_id, now_ms=now + 2)
+        await host.settle("outbound.bin.material.decide@v1", accepted_target())
+        async with host.factory.begin() as session:
+            plate = await host.outbound.advance(
+                session, work_line_id=1, plate_id=plate_id, now_ms=now + 3
+            )
+            assert plate.final_decision_round_id and not plate.put_command_code
+            successors.append(plate.id)
+    second_id, third_id = successors
+    await host.arm_result(first.put_command_code)
+    async with host.factory.begin() as session:
+        third = await host.outbound.advance(session, work_line_id=1, plate_id=third_id, now_ms=100)
+        assert not third.put_command_code
+        second = await host.outbound.advance(
+            session, work_line_id=1, plate_id=second_id, now_ms=101
+        )
+        assert second.put_command_code
+    await host.arm_result(second.put_command_code)
+    async with host.factory.begin() as session:
+        third = await host.outbound.advance(session, work_line_id=1, plate_id=third_id, now_ms=102)
+        assert third.put_command_code and third.put_command_code != second.put_command_code

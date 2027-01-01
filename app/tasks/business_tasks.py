@@ -6,6 +6,9 @@ from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass
 from functools import partial
 
+from redis.asyncio import Redis
+from redis.asyncio.retry import Retry
+from redis.backoff import NoBackoff
 from redis.exceptions import RedisError
 from sqlalchemy import text
 
@@ -45,6 +48,39 @@ class PendingAdvanceResult:
     terminal: bool
 
 
+@dataclass
+class _BusyHints:
+    """Short-lived scheduling hints for component IDs without a host deadline."""
+
+    redis: Redis
+    business: str
+    deferred: bool = False
+    available: bool = True
+
+    def _key(self, kind, identity):
+        return f"celery:pending-busy:{self.business}:{kind}:{identity}"
+
+    async def due(self, kind, ids):
+        if not self.available:
+            return ids
+        try:
+            busy = await self.redis.mget([self._key(kind, identity) for identity in ids])
+        except RedisError:
+            self.available = False
+            return ids
+        self.deferred |= any(busy)
+        return tuple(identity for identity, held in zip(ids, busy, strict=True) if not held)
+
+    async def defer(self, kind, identity, delay_ms):
+        self.deferred = True
+        if self.available:
+            try:
+                await self.redis.set(self._key(kind, identity), "1", px=delay_ms)
+            except RedisError:
+                # Original database work remains pending for the next scan.
+                self.available = False
+
+
 def _runtime(factory, business: str | None):
     from app.integrations import history as history_records
 
@@ -73,14 +109,19 @@ def _runtime(factory, business: str | None):
 
 
 @asynccontextmanager
-async def _scan_guard(factory, business: str, yield_if_busy: Callable[[], bool] | None):
+async def _scan_guard(
+    factory, business: str, yield_if_busy: Callable[[], bool] | None, *, scoped=False
+):
     # Hold only a session lock, never a business transaction, across the scan.
     # PostgreSQL queues contenders, so even exact notifications keep their identity.
     async with factory() as guard:
         if guard.get_bind().dialect.name != "postgresql":
             yield True
             return
-        await guard.connection(execution_options={"isolation_level": "AUTOCOMMIT"})
+        connection = await guard.connection(execution_options={"isolation_level": "AUTOCOMMIT"})
+        if scoped:
+            # Discovery uses its own snapshot, even with a one-slot pool.
+            connection.sync_connection.detach()
         try:
             keys = "hashtext('business.advance_pending'), hashtext(:code)"
             params = {"code": business}
@@ -114,7 +155,15 @@ async def advance_pending(
     yield_if_busy: Callable[[], bool] | None = None,
 ) -> int | PendingAdvanceResult:
     runtime = _runtime(factory, business)
-    guard = partial(_scan_guard, factory, business, yield_if_busy)
+    yielded = False
+
+    @asynccontextmanager
+    async def guard():
+        nonlocal yielded
+        async with _scan_guard(factory, business, yield_if_busy, scoped=scoped) as acquired:
+            yielded = not acquired
+            yield acquired
+
     service = getattr(runtime, "services", {}).get(business)
     scoped = getattr(service, "scoped_pending", False) is True
     async with nullcontext(True) if scoped else guard() as acquired:
@@ -126,13 +175,24 @@ async def advance_pending(
             kwargs.update(
                 operation=operation, operation_id=operation_id, notified_at_ms=notified_at_ms
             )
-        result = await runtime.progressions[business](**kwargs)
-        if not evaluate_terminal:
+        hints = None
+        if scoped and getattr(service, "component_busy_hints", False) is True:
+            async with Redis.from_url(
+                get_settings().REDIS_URL,
+                socket_connect_timeout=1,
+                socket_timeout=1,
+                retry=Retry(NoBackoff(), 0),
+            ) as redis:
+                hints = _BusyHints(redis, business)
+                result = await runtime.progressions[business](**kwargs, busy_hints=hints)
+        else:
+            result = await runtime.progressions[business](**kwargs)
+        if yielded or not evaluate_terminal:
             return result
         checker = runtime.periodic_terminals.get(business)
         return PendingAdvanceResult(
             progressed=result,
-            terminal=await checker() if checker is not None else False,
+            terminal=checker is not None and not (hints and hints.deferred) and await checker(),
         )
 
 

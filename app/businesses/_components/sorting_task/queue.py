@@ -7,6 +7,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from app.core.identifiers import uuid7
 from app.integrations.wms_callback import Conflict
 from app.reliable import ScopeRef
+from app.transactions import retry_value
 
 from .contracts import Issued, QueueChanged
 from .request.sorting_task_prepare_v1 import Prepare
@@ -78,7 +79,9 @@ async def prepare_next(session, table, *, line, owner_domain, now_ms, wms):
     )
     if task_id is None:
         return None
-    operation_id = str(uuid7())
+    operation_id = retry_value(
+        session, ("prepare", owner_domain, task_id, line.line_code), lambda: str(uuid7())
+    )
     payload = Prepare(task_id=task_id, workline_code=line.line_code)
     message = await wms.send(
         session, payload, operation_id=operation_id, scope=ScopeRef(owner_domain, "TASK", task_id)

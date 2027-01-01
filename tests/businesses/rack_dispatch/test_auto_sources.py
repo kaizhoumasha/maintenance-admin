@@ -659,9 +659,7 @@ async def test_saved_late_ack_resumes_auto_without_changing_expired_delivery(
 
 
 @pytest.mark.parametrize("auto_departure", [SOURCES[0]], indirect=True)
-async def test_due_inbound_archive_waits_for_its_own_expired_departure(
-    callback_db, auto_departure, monkeypatch
-):
+async def test_offline_archives_do_not_mask_recovered_departure(callback_db, auto_departure):
     from app.businesses.smt_auto.models import AutoTask
 
     service, job, _, depart = auto_departure
@@ -691,19 +689,14 @@ async def test_due_inbound_archive_waits_for_its_own_expired_departure(
     assert await service.periodic_terminal()
     assert await service.scan_pending() == 0
     await closed_task("another-task")
-    assert not await service.periodic_terminal()
-    seen = []
-
-    async def record_archive(db, *, task_id, now_ms, nowait=False):
-        seen.append(task_id)
-        return False
-
-    monkeypatch.setattr(service.archive, "clean", record_archive)
-    await service.scan_pending()
-    assert seen == ["another-task"]
+    assert await service.periodic_terminal()
+    assert await service.scan_pending() == 0
     async with callback_db.begin() as db:
         await accept_departure(db, depart)
-    assert (await service.advance("RACK", job)).closure_reason == "DEPARTURE_ACK"
-    seen.clear()
-    await service.scan_pending()
-    assert set(seen) == {"task", "another-task"}
+    assert not await service.periodic_terminal()
+    assert await service.scan_pending() == 1
+    async with callback_db.begin() as db:
+        assert (await service.dispatch.progress(db, job_id=job)).closure_reason == "DEPARTURE_ACK"
+        for task_id in ("task", "another-task"):
+            assert not (await db.get(AutoTask, task_id)).details_cleaned
+    assert await service.periodic_terminal()

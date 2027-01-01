@@ -46,7 +46,16 @@ async def lock_workline(session, work_line_id, *, nowait=False):
     return line
 
 
-async def lock_line(
+async def lock_line(session, dispatch, work_line_id, *, nowait=False, **scope):
+    try:
+        return await _lock_line(session, dispatch, work_line_id, nowait=nowait, **scope)
+    except DBAPIError as error:
+        if nowait and database_failure_code(error) == "55P03":
+            raise WorkLineBusy(work_line_id) from error
+        raise
+
+
+async def _lock_line(
     session,
     dispatch,
     work_line_id,
@@ -76,7 +85,10 @@ async def lock_line(
             if (roller is None or roller is prior_roller) and covered.issuperset(include_job_ids):
                 # Own writes can admit another job even under a stable snapshot.
                 current = await dispatch.admission_jobs(
-                    session, work_line_id=work_line_id, include_late_arrivals=roller is not None
+                    session,
+                    work_line_id=work_line_id,
+                    include_late_arrivals=roller is not None,
+                    task_id=task_id,
                 )
                 if all(job.id in covered for job in current):
                     return bindings
@@ -103,35 +115,50 @@ async def lock_line(
         device.device_code: await resolve_binding(session, device.device_code) for device in devices
     }
     jobs = await dispatch.admission_jobs(
-        session, work_line_id=work_line_id, include_late_arrivals=roller is not None
+        session,
+        work_line_id=work_line_id,
+        include_late_arrivals=roller is not None,
+        task_id=task_id,
     )
     original = tuple(sorted(job.id for job in jobs))
     job_ids = tuple(sorted(set(original) | set(include_job_ids)))
-    await dispatch.lock_admission_jobs(session, job_ids=job_ids)
+    await dispatch.lock_admission_jobs(session, job_ids=job_ids, nowait=nowait)
     current = await dispatch.admission_jobs(
-        session, work_line_id=work_line_id, include_late_arrivals=roller is not None
+        session,
+        work_line_id=work_line_id,
+        include_late_arrivals=roller is not None,
+        task_id=task_id,
     )
     if tuple(sorted(job.id for job in current)) != original:
         raise RackLockSetChanged("original AUTO dispatch jobs changed during lock acquisition")
-    task_scope = select(AutoTask.task_id).where(AutoTask.work_line_id == work_line_id)
-    if task_id is not None:
-        task_scope = task_scope.where(AutoTask.task_id == task_id)
-    if material_id is None:
-        task_scope = task_scope.with_for_update(nowait=nowait)
-    tasks = tuple(await session.scalars(task_scope.order_by(AutoTask.task_id)))
-    for model in (
-        AutoTaskInput,
-        SortingRack,
-        AutoBinWork,
-        SortingMaterial,
-        SortingDecisionRound,
-        AutoTaskRequest,
-    ):
+    if task_id is None and roller is not None:
+        # A line-scoped roller checkpoint owns no task. Only unbound arrivals
+        # can belong to this scope; do not admit unrelated business history.
+        tasks = ()
+        models = (AutoBinWork,)
+    else:
+        task_scope = select(AutoTask.task_id).where(AutoTask.work_line_id == work_line_id)
+        if task_id is not None:
+            task_scope = task_scope.where(AutoTask.task_id == task_id)
+        if material_id is None:
+            task_scope = task_scope.with_for_update(nowait=nowait)
+        tasks = tuple(await session.scalars(task_scope.order_by(AutoTask.task_id)))
+        models = (
+            AutoTaskInput,
+            SortingRack,
+            AutoBinWork,
+            SortingMaterial,
+            SortingDecisionRound,
+            AutoTaskRequest,
+        )
+    for model in models:
         condition = model.task_id.in_(tasks)
         if model is AutoBinWork:
             condition = model.work_line_id == work_line_id
             if task_id is not None:
                 condition &= model.task_id.in_(tasks)
+            elif roller is not None:
+                condition &= model.task_id.is_(None)
         if material_id is not None:
             if model is SortingMaterial:
                 condition &= model.id == material_id
@@ -155,10 +182,15 @@ async def lock_line(
             select(model.id).where(condition).order_by(model.id).with_for_update(nowait=nowait)
         )
     if roller is not None and material_id is None:
-        await roller.lock_production_subjects(session, work_line_id, jobs)
-    await dispatch.lock_admission_actions(session, job_ids=job_ids)
+        await roller.lock_production_subjects(
+            session, work_line_id, jobs, task_id=task_id, nowait=nowait
+        )
+    await dispatch.lock_admission_actions(session, job_ids=job_ids, nowait=nowait)
     current = await dispatch.admission_jobs(
-        session, work_line_id=work_line_id, include_late_arrivals=roller is not None
+        session,
+        work_line_id=work_line_id,
+        include_late_arrivals=roller is not None,
+        task_id=task_id,
     )
     if tuple(sorted(job.id for job in current)) != original:
         raise RackLockSetChanged("original AUTO dispatch jobs changed during lock acquisition")

@@ -3,6 +3,7 @@
 from app.core.identifiers import uuid7
 from app.integrations.wms_transport import BinMove, HandoffPosition, RackBinSlot
 from app.reliable import ScopeRef
+from app.transactions import retry_value
 
 from .ports import SourceFaceRef
 from .request.bin_inbound_batch_v1 import DECISION, OPERATION, InboundBatch
@@ -53,11 +54,18 @@ def face_scope(roller, face):
     )
 
 
+def supply_stopped(roller, face):
+    return (
+        face["demand_state"] == "WITHDRAWN"
+        and getattr(roller.production, "accept_inbound_batch", None) is not None
+    )
+
+
 async def start_feed(roller, session, *, demand_id):
     from .rack_flow import can_use_face
 
     face = await roller.original_record(session, "face_work", demand_id)
-    if face["closed_at"] or face["purpose"] != "SUPPLY":
+    if face["closed_at"] or face["purpose"] != "SUPPLY" or supply_stopped(roller, face):
         return None
     if face["feed_operation_id"]:
         return face["id"]
@@ -66,7 +74,7 @@ async def start_feed(roller, session, *, demand_id):
         return None
     if not await can_use_face(roller, session, face):
         return None
-    operation_id = str(uuid7())
+    operation_id = retry_value(session, ("feed", face["scope_id"], demand_id), lambda: str(uuid7()))
     message = await roller.capabilities.wms.send(
         session,
         InboundBatch(
@@ -102,6 +110,9 @@ async def advance_face(roller, session, face_id):
     manifest = await read_feed_manifest(roller.capabilities, session, face)
     if manifest is None:
         return "WAITING_FOR_ALLOCATION"
+    if supply_stopped(roller, face) and face["phase"] == "WAIT_FEED_DECISION":
+        await repo.close(session, "face_work", face_id, "WITHDRAWN")
+        return "CLOSED"
     if manifest["result"] == "RACK_FACE_DONE":
         await repo.update(
             session,
@@ -113,7 +124,11 @@ async def advance_face(roller, session, face_id):
         )
         return "RETURN_WINDOW"
     accept_batch = getattr(roller.production, "accept_inbound_batch", None)
-    if accept_batch is not None and face["feed_cursor"] == 0:
+    if (
+        accept_batch is not None
+        and face["feed_cursor"] == 0
+        and face["phase"] == "WAIT_FEED_DECISION"
+    ):
         accepted = await accept_batch(
             session,
             task_id=face["scope_id"],
@@ -137,7 +152,11 @@ async def advance_face(roller, session, face_id):
     if face["phase"] == "WAIT_FEED_DECISION":
         if not await can_use_face(roller, session, face):
             return "WAITING_FOR_ORIGINAL_POSITION"
-        client_id, step_id = str(uuid7()), str(uuid7())
+        client_id, step_id = retry_value(
+            session,
+            ("feed_move", face_id, face["feed_cursor"]),
+            lambda: (str(uuid7()), str(uuid7())),
+        )
         handle = await roller.capabilities.transport.move_bins(
             session,
             client_request_id=client_id,
@@ -224,6 +243,19 @@ async def advance_face(roller, session, face_id):
     ):
         return "WAITING_FOR_FEED_RESULT"
     cursor = face["feed_cursor"] + len(members)
+    if supply_stopped(roller, face):
+        await repo.close(session, "face_work", face_id, "WITHDRAWN")
+        await repo.update(
+            session,
+            "face_work",
+            face_id,
+            phase="WAIT_FEED_DECISION",
+            feed_cursor=cursor,
+            step_id=None,
+            current_client_request_id=None,
+            current_transport_task_id=None,
+        )
+        return "CLOSED"
     await repo.update(
         session,
         "face_work",

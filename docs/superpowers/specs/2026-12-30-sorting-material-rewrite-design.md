@@ -842,7 +842,13 @@ SCAN2 release 的成功消费是唯一的 BIN 业务完成转换。SCAN3/SCAN4 �
 - NG PUT 成功后发送 outbound movement report。
 - report 收口后按 BIN 的 `CONTINUE/CLOSE` 或 RackSlot 的 `CLOSE` 继续父级编排。
 
+### 9.5 完成确认与本地完成
+
+原生产终局和唯一 SCAN2 放行意图已同事务保存，且其他前置满足时，即可登记 `sorting.task.completion_confirm`。WMS 返回 COMPLETED 后保存原响应、身份和首次记录时间。只要任一必要的直接执行义务仍未闭合，任务保持 EXECUTING，继续复核同一份确认，禁止重发。复核发现同一身份的响应与首次记录不一致时保留原快照并返回冲突。所有应放行 BIN 必须消费严格匹配、无 hold、无需对账的原成功 Result 才能完成本地任务。SCAN3/4 退箱独立推进。
+
 ## 10. 父级取消和在途证据
+
+SMT-AUTO 按原 task_id、成员版本和选择器停止受影响对象的新增授权，包含已开工来源、已获但尚未执行的后继、目标准备、投箱、放行及新报告。保留并消费已登记的 WMS、ECS 和 Transport 原身份与迟到结果，未受影响的同级成员继续。重复扫码保留原到位关联。已取消且从未登记放行的 BIN 无需补发 NG 放行。WMS 整单取消仍仅限 QUEUED/PREPARING 且版本为 0，执行中按成员撤回或由管理员强制关闭。硬件互锁由 ECS 负责。
 
 取消处理按范围执行。
 
@@ -876,7 +882,7 @@ SCAN2 release 的成功消费是唯一的 BIN 业务完成转换。SCAN3/SCAN4 �
 
 业务事务按仓库已有锁序执行。需要物理推进的短写事务在第一条 SQL 前设置 `SERIALIZABLE`，只读候选扫描优先使用索引覆盖的 `READ COMMITTED`，需要一致证据快照的 SCAN2 release 和只读快照使用 `REPEATABLE READ`。不能把 WMS/ECS/Transport 网络等待、序列化请求或响应解析放在持有 WorkLine、Device、RackDispatch 或业务行锁的事务中。锁顺序固定为 WorkLine、按 ID 排序的 Devices、按 ID 排序的 RackJobs、按固定类型和主键排序的业务主体、按 ID 排序的 RackActions，最后写入当前 material 或 round。
 
-`40001` 包括 commit 阶段都必须在新的 session 中完整重试，最多三次。重试必须保留原 operation、operation_id、call_key、command_code 和 outbox identity，并使用有限指数退避和随机抖动，退避上限由运行时配置固定，不能无限等待或现场重建身份。`55P03` 表示短时物理资源繁忙，不是业务失败。捕获后必须回滚当前事务、保留 `pending`，写入带抖动的 `next_check_at_ms` 并重新入队或等待下一轮，不能把 task、material 或证据置为 `FAILED`，也不能在同一会话继续执行。
+`40001` 包括 commit 阶段都必须在新的 session 中完整重试，最多三次。重试必须保留原 operation、operation_id、call_key、command_code 和 outbox identity，并使用有限指数退避和随机抖动，退避上限由运行时配置固定，不能无限等待或现场重建身份。`55P03` 表示短时物理资源繁忙，不是业务失败。捕获后必须回滚当前事务、保留 `pending`，有重试时间字段的主体按实际争用时间写入带抖动的 `next_check_at_ms`。共享货架和滚筒组件没有该字段时，Celery 只为原候选写入短期 Redis 退避标记，Redis 不可用时仍由下一轮数据库扫描恢复。不能把 task、material 或证据置为 `FAILED`，也不能在同一会话继续执行。
 
 新业务必须通过 `BinRoller` 和 `RackDispatch` 的公开 port 读写物理事实，不直接查询或写组件内部表。ECS 负责设备、货架和传输安全锁，WES 只登记业务授权和证据引用。
 
@@ -949,7 +955,7 @@ PICK 与 PUT 使用不同的 command identity、`call_key` 和 evidence 引用�
 
 ### 12.2 删除
 
-运行中的业务表禁止级联删除。任务清理只能在任务处于终态、没有待消费 evidence 且完成离线归档后执行。正常运行不物理删除 material、decision round、取消和冲突证据。
+运行中的业务表禁止级联删除。AUTO 入库归档仅在线下核验备份后按单个 task_id 执行，调用方提供可追查的 archive_ticket。保留期从最后一项直接义务和证据消费中较晚的时间起算，至少七天。未完成的离场、未消费回执、未知状态或缺失原始依据均阻止清理。Celery 不自动删除，整线清理脚本只允许只读盘点。任务清理只能在任务处于终态、没有待消费 evidence 且完成离线归档后执行。正常运行不物理删除 material、decision round、取消和冲突证据。
 
 ## 13. 全新 schema 和旧数据清理方案
 

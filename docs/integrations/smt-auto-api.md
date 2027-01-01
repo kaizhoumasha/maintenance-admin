@@ -697,13 +697,13 @@ WMS → WES events。取消不推进plan_revision、不改原计划正文或issu
 
 原收据、成员变化及供箱变更在receiver同一事务保存，提交后202/RECEIVED/data={}；同身份同有效内容重放200/DUPLICATE，保留原时间，不重复apply_supply_change。合法选择器中不存在、已取消、当前不可取消者跳过，全部跳过仍成功，不增逐成员响应列表。WMS先获得计划成功再撤销成员；不存在任务REFERENCE_CONFLICT，TASK阶段非法STATE_CONFLICT，身份漂移IDEMPOTENCY_CONFLICT，结构/类型/null/重复/禁用字段422/INVALID_DATA。
 
-未开始需求停止，原有效READY/后继、已取出盘、已入线箱、在途或未知动作、成功报告及公共冻结回流义务继续。取消不伪造来源取尽/成功，不强行离架，不阻断另一侧独立合法授权。已在制段取消后按原上下文与实际到位继续该阶段第一次合法WMS求值；未决请求恢复原身份，不因上游取消或task非EXECUTING丢掉义务。inbound仅剩终态摘要时按9.3拒绝重建成员；outbound不新增该清理政策。
+AUTO 按原版本、成员和任务停止受影响对象的一切新生产授权，包括已开工但尚未登记的后继、取放、投箱、放行及报告。已经登记的 WMS 请求、ECS 指令与 Transport 沿原身份消费结果，不补发新动作，不伪造成功，不影响其他成员。
 
-方向执行边界：outbound RETURN面沿手工“未开始可撤回、STARTED保留”，自动将首次本面work_plan原意图登记作为开始依据，不等READY或首盘命令才保护；已开始面跳过取消，仍按原面终局/直接义务处理。目标TRANSFER不在选择器内。五层供箱仍按组件自身开始/撤回语义，不能套面生产判断。
+outbound RETURN 面已开始仍可精确取消。目标 TRANSFER 不在选择器内，取消来源后不得借原盘授权新目标准备。
 
-2026-11-02用户确认的inbound单层增量：同次在位的所有有效成员覆盖被按原版本精确撤回后，停止新选该来源；仍有其他有效覆盖则不退架。原授权、可能授权本架的未决求值、在途/未知取盘及安全交出责任全部收口后，可用“全部成员已撤回”作为离场依据，沿现有四字段rack.departure_decide求去向，再登记唯一原搬离，不必另等WMS标记取尽、不填写source_rack_exhausted。已可靠取离盘的目标放盘/报告独立继续；该依据不产生箱/面终局、不改变原释放/整单前置。原首次离场决定意图登记前重查覆盖，已登记后不因新计划重建/撤销原离场链；详细关联见[模型§10.2](../superpowers/specs/2026-11-02-smt-auto-data-model-design.md#102-成员撤回点位无需求与原架交出)。
+2026-11-02用户确认的inbound单层增量：同次在位的所有有效成员覆盖被按原版本精确撤回后，停止新选该来源；仍有其他有效覆盖则不退架。原授权、可能授权本架的未决求值、在途/未知取盘及安全交出责任全部收口后，可用“全部成员已撤回”作为离场依据，沿现有四字段rack.departure_decide求去向，再登记唯一原搬离，不必另等WMS标记取尽、不填写source_rack_exhausted。仅已登记的放盘/报告继续消费；该依据不产生箱/面终局、不改变原释放/整单前置。原首次离场决定意图登记前重查覆盖，已登记后不因新计划重建/撤销原离场链；详细关联见[模型§10.2](../superpowers/specs/2026-11-02-smt-auto-data-model-design.md#102-成员撤回点位无需求与原架交出)。
 
-全撤回必须有非空原成员集合及各原版本撤回依据，空查询/缺引用不是无需求。AUTO在原公共job作用域提供完整PointDemand(NONE/CONTINUE/UNKNOWN)与DirectHandoff(CLEAR/BLOCKED/UNKNOWN)，由RackDispatch统一离场，不自己建departure_basis表/WAIT链/Transport。全撤回后原冻结求值若仍可能许可该架，保持原身份等待并消费真实响应；晚到READY/NEXT/RETRY不按“已撤回”丢弃，也不据旧许可绕过实际取盘条件或强行退架。正常生产须原ENTER/ROTATE严格成功；原非成功搬运已可靠终结、实际终位与安全条件可确认时，公共NOT_ARRIVED/安全离场仅结束调度责任，不能补认生产到位或成员履约。
+全撤回必须有非空原成员集合及各原版本撤回依据，空查询/缺引用不是无需求。AUTO在原公共job作用域提供完整PointDemand(NONE/CONTINUE/UNKNOWN)与DirectHandoff(CLEAR/BLOCKED/UNKNOWN)，由RackDispatch统一离场，不自己建departure_basis表/WAIT链/Transport。全撤回后原冻结求值若仍可能许可该架，保持原身份等待并消费真实响应；晚到READY/NEXT/RETRY保留证据且不能产生已撤回成员的新动作，也不据旧许可绕过实际取盘条件或强行退架。正常生产须原ENTER/ROTATE严格成功；原非成功搬运已可靠终结、实际终位与安全条件可确认时，公共NOT_ARRIVED/安全离场仅结束调度责任，不能补认生产到位或成员履约。
 
 各方向RACK/BIN/PLATE及TASK/roller架流按[模型事务约束](../superpowers/specs/2026-11-02-smt-auto-data-model-design.md#7-真相源事务及调度事实)在首SQL前SERIALIZABLE；锁WorkLines→Devices→RackJobs→宿主主体→RackActions，锁后复核集合、原事实及当前授权，40001/锁集合变化整事务新会话最多3次重试。receiver/既有冻结输入不改隔离/身份，事实变更同事务note_facts_changed，不能凭旧快照查空或只发通知证明NONE/CLEAR。
 
@@ -832,7 +832,7 @@ AUTO/outbound 首版仅含 `target_rack` 时，即使目标架已经到位，只
 | --- | --- | --- | --- |
 | 准备与计划 | 原prepare收口，最高连续plan_revision明确，无早到/缺版/其他待处理计划；无首版仅走3.7.2 | 相同 | 相同 |
 | 五层供箱需求 | 原任务成员+公开SupplyProgress精确匹配SourceFaceRef；有效需求有完成依据且无pending，未开始撤销按原成员事实；pending=false/缺引用/空结果不证明成功 | 不查公共在途/SCAN1旁路箱全集 | 不反查每个BIN所属原供箱架/面/批次或投箱Transport |
-| 方向来源需求 | 只查本任务实际存在的需求；取消不伪造取尽，原授权/在途独立收口 | 原单层成员有WMS取尽/终局或合法取消依据 | 未撤回/已开始的原RackSlot来源面有明确终局；开始前合法撤回按取消依据，不补面终局；无RackSlot计划的BIN任务不补面结束条件 |
+| 方向来源需求 | 只查本任务实际存在的需求；取消不伪造取尽，原授权/在途独立收口 | 原单层成员有WMS取尽/终局或合法取消依据 | 未撤回的原RackSlot来源面有明确终局；合法撤回按取消依据，不补面终局；无RackSlot计划的BIN任务不补面结束条件 |
 | 已受理生产 | 原授权、求值、取放/扫码、异常阶段、WAIT/RETRY、待消费前序事实及未知义务按所属合同结清；不能因尚无下一请求行而漏计 | 原SCAN2接料作业按5.6收口 | BIN按5.6收口；RackSlot按6.3面级终局与全部原盘义务收口，关闭一个SLOT不等于面结束 |
 | 必报事实 | 原确定成功及movement_report已可靠消费RECORDED/DUPLICATE | 只含正常目标成功报告；FAILED/NG不新增报告/待成功报告 | 正常及NG成功均必报；空取无成功移动不报 |
 | 原SCAN2释放意图 | 原生产终局及原 arrival/task/line/device/bin/scanned_at 与唯一放行命令关联已同事务保存；不等待该命令 Result，也不把命令号/ACK/未知/失败当物理释放成功 | 必须满足 | BIN必须满足；RackSlot不伪造SCAN2释放 |
@@ -979,7 +979,7 @@ AUTO/outbound 首版仅含 `target_rack` 时，即使目标架已经到位，只
 | --- | --- | --- |
 | COMPLETED | 本任务新需求及作业授权 | 正常完成前已按 §3.7.1 核对本任务生产报告及原释放；迟到/重复结果仍只处理原记录，独立公共回流/离场继续。历史终态若有未决原义务仍保留，不倒填成功或改挂新任务 |
 | TASK 取消 | 原合同允许阶段的新准备/计划执行 | 迟到准备响应及计划不激活任务；原已发生事实及冻结义务沿原合同处理，不扩为执行中急停 |
-| PLAN_MEMBERS 取消 | 精确指定成员的未开始需求 | 原 READY/后继授权、已取盘、在途动作及报告继续，不改变父任务或其他成员；公共在制段继续求值沿 §8 引用合同 |
+| PLAN_MEMBERS 取消 | 精确指定成员及其关联工作 | 停止新增授权，原在途动作和请求继续消费，其他成员独立推进 |
 | 合法任务切换 | 不再向旧任务登记新作业 | 新生产关联按本业务准入建立；旧 task/成员/arrival/请求/命令/报告不迁移给新任务 |
 
 原业务 pending 继续发现旧任务未决责任，不只筛当前任务或 EXECUTING。任务终态不清空公共 FIFO，不取消原物理动作，也不据“保留义务”自行补料、重授或重建动作；公共内部恢复只引用 §8。
@@ -2285,7 +2285,7 @@ source_rack_exhausted只作用原source所属计划/同次在位，重报不重�
 2. 已发授权均处理，无待消费授权/NG或空取前序事实、未决work_plan/material.decide/empty_decide、异常/WAIT/RETRY阶段、在途或未知取放扫码；不能用“下一请求尚未登记”漏掉原义务。
 3. 原物理事实确定且必报已可靠应用RECORDED/DUPLICATE。inbound仅正常目标成功报告；明确FAILED与NG不新增报告/待成功报告，失败不代替终局。outbound正常及NG成功均必报；空取无移动不报，失败/位置未定按本方向原合同保留，不能补成功。
 
-条件、释放决定、调用BIN_Roller.release_scan2(session, arrival_id=原arrival)及返回原command_code在原事务保存；重复只取得原命令，原未知不能造替代MOVE_FORWARD。参数、绑定、优先级、时间/期限沿组件冻结合同；原公开已应用成功及核对依据才证明释放，ACK、命令号、None、UNKNOWN或失败均不证明离位，物理释放结果独立恢复；原生产收口并保存该唯一意图后，整单即可按 §3.7 请求确认，不等尾箱 Result。
+条件、释放决定、调用BIN_Roller.release_scan2(session, arrival_id=原arrival)及返回原command_code在原事务保存；重复只取得原命令，原未知不能造替代MOVE_FORWARD。参数、绑定、优先级、时间/期限沿组件冻结合同；原公开已应用成功及核对依据才证明释放，ACK、命令号、None、UNKNOWN或失败均不证明离位，物理释放结果独立恢复；原生产收口并保存该唯一意图后，整单即可按 §3.7 请求确认，不等尾箱 Result。 WMS 已确认时保存原响应并等待全部必要直接义务闭合，包含原放行成功 Result，才在本地完成任务。
 
 只核对本箱生产，不回查原供箱架/面/投箱成员/Transport，不等公共回流、整架离场或整单completion_confirm；出库末盘的终局由原箱 work_plan 正常续问判定，无需额外的 clearance_decide 或私有回架请求。首次无有效任务的直通、不可读箱及确认未决按8.2；已有在制取消不能改走无任务直通。下游新到位及旧释放结果隔离沿组件合同。
 
@@ -2796,7 +2796,7 @@ NO_WORK 已可靠应用，表示本箱取料终局成立，但此前正常盘的
 | --- | --- |
 | 原报告 RECORDED 已可靠消费，NO_WORK 有效，且本箱再无待消费授权/前序事实、异常/空取/WAIT/RETRY 阶段或未知取放 | 在原推进事务保存本 arrival 的释放决定，调用 release_scan2(session, arrival_id=原 arrival)，保存返回的原 command_code；不另发 MOVE_FORWARD |
 | 方法返回原 command_code 或仅取得 ECS ACK | 仅证明释放意图/接纳，不证明物理释放；保持原义务，尚不满足正常整单完成前置 |
-| get_scan2_release_result 返回原公开已应用成功结果，且当前版本仍为 2、本任务其他完成条件仍全部成立 | 本箱原释放闭合，才可登记下一份 sorting.task.completion_confirm，不等待公共 SCAN3/4、回架、drain 或独立架离场 |
+| 原放行意图及其他前置已保存，WMS 先返回 COMPLETED | 保留原确认，待 get_scan2_release_result 原成功结果消费后本地完成，不等待公共 SCAN3/4 |
 | 重复 NO_WORK、原报告确认、释放登记重报或重启 | 恢复原阶段和原释放命令，不创建第二条放行，不刷新本箱事实或重开取料 |
 | 原释放仍未知/失败，或出现新到位/新计划 | 未结释放不补成功；新事实按 §3.7.3 保存/复核，不能套用下面的完成响应关闭新增工作 |
 
@@ -4052,7 +4052,7 @@ WES 按该新命令的完整 barcode/scanned_at、原来源和最新 source_rack
 | apply_supply_change(session, change) | 原receiver计划/取消事务内交SupplyChange的work_line_id/task_id/稳定change_id/精确added/withdrawn；change_id关联原受理消息 |
 | SourceFaceRef | 原plan_revision/rack_id/单值rack_face；只由added_bin_source_racks展开，保留数组原序和跨版成员。inbound单层、outbound RackSlot/目标架不进入SupplyChange |
 
-工厂构造BinRoller(context, capabilities, production, rack_dispatch=同一原对象)放components['bin_roller']，公共对象也放components['rack_dispatch']；两个read方法使用调用方session，不查库构造第二运行时。具体架号/箱格/逐盘参数来自原计划或决定，不作为静态占位配置。取消后本地在制段仍按原上下文和实际到位继续对应阶段首次合法求值，未决恢复原请求，未开始需求才停止。
+工厂构造BinRoller(context, capabilities, production, rack_dispatch=同一原对象)放components['bin_roller']，公共对象也放components['rack_dispatch']；两个read方法使用调用方session，不查库构造第二运行时。具体架号/箱格/逐盘参数来自原计划或决定，不作为静态占位配置。取消后仅恢复已登记请求，不授权新动作。
 
 <a id="scan2-admission"></a>
 ### 8.2 SCAN2 唯一委托、方向准入与释放
@@ -4206,7 +4206,7 @@ inbound已清理任务通知的唯一例外顺序见9.3：身份漂移先冲突�
 
 本任务归档不等待公共 SCAN3/4、回架或 drain 排空，也不删除这些独立义务；无 task_id 的共用请求不为归档强加 task_id。公共恢复仍需的原关联/事实按公共保存合同保留，本任务归档不能删除组件恢复依据；本文不另定组件数据清理算法。
 
-关闭时间与直接义务收口时间分别记录；7 天从任务已终止且相关直接义务已收口时起算，不按 issued、任务终态响应或 ACK 起算。清理前重验未决责任，只清理已闭合且不再作为恢复依据的明细；公共仍需的关联可单独保留，不因此把全部业务明细保留绑定到全局回流排空。最小终态摘要持续保留，重复消息不重置期限。
+关闭时间与直接义务收口时间分别记录。7 天从任务终止、直接义务收口和最后证据消费三者的最晚时间起算。AUTO 入库明细仅在线下核验备份后按任务清理，必须记录归档凭据引用 `archive_ticket`。周期扫描不删除明细。清理前重验未决责任，只清理已闭合且不再作为恢复依据的明细；公共仍需的关联可单独保留，不因此把全部业务明细保留绑定到全局回流排空。最小终态摘要持续保留，重复消息不重置期限。
 
 新自动上架 issued、queue_changed、plan_delta、cancel 和来源取尽五个通知显式接入只读归档检查。公共先校验信封/DTO 并比较原消息身份内容，漂移仍先 IDEMPOTENCY_CONFLICT；业务按原 task_id 确认“终态且业务明细已实际清理”后，返回 409 / CONFLICT、STATE_CONFLICT，timestamp 取持久化清理完成时间，原成功收据不能短路此拒绝。未清理或仅到期不作归档；公共恢复引用单独保留不撤销已清理标记。未命中才沿原收据重放/原未成功计划有限重验/首次受理；旧接口默认不变，查询失败 503 不回退成功。
 
@@ -4311,7 +4311,7 @@ inbound已清理任务通知的唯一例外顺序见9.3：身份漂移先冲突�
 | A34 | outbound | 原 SOURCE_DONE 重报，或其后同面仍有其他合法需求 | 只结清原 Cell/SLOT；满足 §5.9.2 时一次登记合法异常续问，有既有授权/未决请求时不并发第二份，没有条件时不强行跳转。无移动不报告，不把箱/面或整单认作完成 |
 | A35 | outbound | NG 成功/报告确认或 SOURCE_DONE 消费时外层事务回滚 | RR原报告消费回滚不留下收妥标记，已提交交付事实不回退；SSI中NG/SOURCE_DONE异常触发消费、原阶段及下一work_plan意图同提交/回滚。两事务之间崩溃仍发现未消费触发，重复只恢复唯一原意图；RR不顺带发生产请求，不留下已消费却无请求或同一事实触发两次续问 |
 | A36 | outbound | work_plan 已 NO_WORK 后，再收到旧异常确认或补架计划 | 不登记异常续问重开原箱/面；原报告/释放继续收口，新计划只按其有效成员与后续合法到位推进 |
-| A37 | 共同（按方向合同） | 本地段已在制，上游取消后原箱/架才到位，且此前尚未登记该阶段的 WMS 请求 | 沿 U03 以原执行上下文及实际到位继续对应阶段第一次合法求值；未开始需求停止，未决请求恢复原身份，迟到决定不改挂新任务 |
+| A37 | 共同 | 取消后原箱/架迟到，此前尚未登记该阶段请求 | 保留原关联，不再授权，已登记请求按原身份消费 |
 | A38 | 共同（按方向合同） | 有效任务且可读箱缺 SCAN1/投箱成员；可读无任务无原在制；不可读箱 | 分别验证直接登记原 work_plan、只走原释放、仅保留到位/异常不发虚假请求；均保存原事实。原在制取消到位沿 U03，完成确认未决不按无任务直通 |
 | A39 | 共同（按方向合同） | 所属 work_plan、material.decide 或 empty_decide 返回 WAIT，期间有报告确认、新扫码/唤醒或重启 | 均保持原固定最早续问时点；到期前不登记新求值，到期且原条件成立只登记一次，业务字段仅按 §5.3 的方向规则变化。异常阶段不二次消费 NG/SOURCE_DONE；响应未知只恢复原请求，不转成 WAIT 或换号 |
 | A40 | 共同（按方向合同） | 所属 work_plan/material.decide 响应未知或 503，随后原结果可靠到达 | 原 operation_id、timestamp 和正文恢复；不创建第二份求值，不重取或绕过已形成的最终决定。收到原有效结果后按所属分支推进；未知不产生终局、异常续问或释放许可 |

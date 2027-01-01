@@ -224,7 +224,7 @@ async def test_force_closed_task_consumes_completion_and_clears_task_pending(s5_
         assert task.status == "CANCELLED" and not task.pending
 
 
-async def test_force_close_allows_cancelled_bin_ng_release(s5_roller):
+async def test_force_close_never_authorizes_a_new_release(s5_roller):
     from app.businesses._components.sorting_task.ports import ForceCloseRequest
     from app.businesses.smt_auto.task_flow import TaskFlow
     from app.businesses.smt_auto.task_service import AutoTaskService
@@ -261,12 +261,12 @@ async def test_force_close_allows_cancelled_bin_ng_release(s5_roller):
                 arrival_id=work.arrival_id,
                 now_ms=220,
             )
-            == "RELEASING"
+            == "WAITING"
         )
         work = await session.get(AutoBinWork, work.id)
-        assert work.terminal_basis == {"kind": "TASK_CANCELLED", "bin_route": "NG"}
+        assert work.status == "CANCELLED" and work.release_command_code is None
         passage = await host.roller.original_record(session, "bin_passage", work.arrival_id)
-        assert passage["bin_route"] == "NG" and passage["closed_at"] is None
+        assert passage["release_command_code"] is None and passage["closed_at"] is not None
 
 
 async def test_cancelled_task_advances_racks_when_line_configuration_is_unavailable(
@@ -464,7 +464,7 @@ async def test_completion_accounts_for_original_cancelled_bin_at_scan3(
     host = s5_roller
     await completed_supply(host, count=2)
     flow = TaskFlow(host.requests, roller=host.roller, dispatch=host.dispatch)
-    await terminal_bin(host, flow)
+    work = await terminal_bin(host, flow)
     await host.scan(point="SCAN1", timestamp=200, bin_code="A000000002-B")
     if cancelled:
         async with host.factory.begin() as session:
@@ -503,7 +503,16 @@ async def test_completion_accounts_for_original_cancelled_bin_at_scan3(
     if expected == "CONFIRMING":
         await complete_result(host, {"result": "COMPLETED"})
         async with host.factory.begin() as session:
-            assert await flow.advance(session, task_id="t", now_ms=250) == "COMPLETED"
+            assert await flow.advance(session, task_id="t", now_ms=250) == "CONFIRMING"
+        assert (await host.result(work.release_command_code)).status_code == 200
+        async with host.factory.begin() as session:
+            assert (
+                await flow.consume_release(
+                    session, work_line_id=1, arrival_id=work.arrival_id, now_ms=251
+                )
+                == "RELEASED"
+            )
+            assert await flow.advance(session, task_id="t", now_ms=252) == "COMPLETED"
 
 
 async def test_completion_accounts_for_recorded_manual_scan1_scan2_bypass(s5_roller):
@@ -575,10 +584,15 @@ async def test_successful_supply_waits_for_bins_to_enter_production(s5_roller, c
                 )
     await complete_result(host, {"result": "COMPLETED"})
     async with host.factory.begin() as session:
-        assert await flow.advance(session, task_id="t", now_ms=400) == "COMPLETED"
-        member = await session.scalar(select(AutoSupplyMember))
-        assert member.status == "COMPLETED" and not member.pending
-        assert member.completion_basis["operation_id"] and member.closed_at_ms == 400
+        assert await flow.advance(session, task_id="t", now_ms=400) == "CONFIRMING"
+        assert (await session.get(AutoTask, "t")).status == "EXECUTING"
+        confirmation = await session.scalar(
+            select(AutoTaskRequest).where(AutoTaskRequest.purpose == "COMPLETION")
+        )
+        assert confirmation.response_recorded_at_ms == 400
+        assert confirmation.response_snapshot["data"]["result"] == "COMPLETED"
+        operation_id = confirmation.operation_id
+        assert await flow.advance(session, task_id="t", now_ms=401) == "CONFIRMING"
         task = await session.get(AutoTask, "t")
         assert await flow.retention_basis(session, task, now_ms=401) is None
         assert await flow.original_inprocess(session, work_line_id=1, bin_code=work.bin_code)
@@ -591,6 +605,18 @@ async def test_successful_supply_waits_for_bins_to_enter_production(s5_roller, c
             == "RELEASED"
         )
         task = await session.get(AutoTask, "t")
+        assert await flow.advance(session, task_id="t", now_ms=419) == "COMPLETED"
+        assert (await session.get(AutoTaskRequest, confirmation.id)).response_recorded_at_ms == 400
+        member = await session.scalar(select(AutoSupplyMember))
+        assert member.status == "COMPLETED" and not member.pending
+        assert (
+            member.completion_basis["operation_id"] == operation_id and member.closed_at_ms == 419
+        )
+        assert list(
+            await session.scalars(
+                select(AutoTaskRequest.operation_id).where(AutoTaskRequest.purpose == "COMPLETION")
+            )
+        ) == [operation_id]
         assert await flow.retention_basis(session, task, now_ms=420) == task.confirmation_basis
         assert not await flow.original_inprocess(session, work_line_id=1, bin_code=work.bin_code)
 
@@ -692,12 +718,14 @@ async def test_inbound_retention_waits_for_original_tail_result(s5_roller, cance
             assert await flow.advance(session, task_id="t", now_ms=160) == "CONFIRMING"
         await complete_result(host, {"result": "COMPLETED"})
         async with host.factory.begin() as session:
-            assert await flow.advance(session, task_id="t", now_ms=170) == "COMPLETED"
+            assert await flow.advance(session, task_id="t", now_ms=170) == "CONFIRMING"
     archive = Archive(flow, AutoRackPorts(host.dispatch))
     async with host.factory.begin() as session:
         task = await session.get(AutoTask, "t")
-        late = task.closed_at_ms + RETENTION_MS + 100
-        assert not await archive.clean(session, task_id="t", now_ms=late)
+        late = (task.closed_at_ms or 170) + RETENTION_MS + 100
+        assert not await archive.clean(
+            session, task_id="t", archive_ticket="backup-verified", now_ms=late
+        )
     assert (await host.result(work.release_command_code)).status_code == 200
     async with host.factory.begin() as session:
         assert (
@@ -706,8 +734,14 @@ async def test_inbound_retention_waits_for_original_tail_result(s5_roller, cance
             )
             == "RELEASED"
         )
-        assert not await archive.clean(session, task_id="t", now_ms=late + RETENTION_MS - 1)
-        assert await archive.clean(session, task_id="t", now_ms=late + RETENTION_MS)
+        if not cancelled:
+            assert await flow.advance(session, task_id="t", now_ms=late) == "COMPLETED"
+        assert not await archive.clean(
+            session, task_id="t", archive_ticket="backup-verified", now_ms=late + RETENTION_MS - 1
+        )
+        assert await archive.clean(
+            session, task_id="t", archive_ticket="backup-verified", now_ms=late + RETENTION_MS
+        )
 
 
 async def test_explicit_empty_supply_can_confirm_without_production(s5_roller):
@@ -1076,3 +1110,260 @@ async def test_confirmation_ignores_blocked_target_but_requires_contiguous_plans
             )
         )
         assert await flow.advance(session, task_id="t", now_ms=20) == expected
+
+
+@pytest.mark.parametrize("direction_host", ["postgres"], indirect=True)
+async def test_force_close_cancels_unarrived_batch_members(s5_roller):
+    from app.businesses._components.sorting_task.ports import ForceCloseRequest
+    from app.businesses.smt_auto.task_service import AutoTaskService
+
+    host = s5_roller
+    await completed_supply(host, count=2)
+    async with host.factory.begin() as session:
+        await AutoTaskService(roller=host.roller, wms=host.requests).force_close_task(
+            session,
+            ForceCloseRequest(
+                task_id="t", reason="manual", source="test", operator="tester", evidence={}
+            ),
+        )
+    async with host.factory.begin() as session:
+        assert (await session.get(AutoTask, "t")).status == "CANCELLED"
+        assert list(await session.scalars(select(AutoBinWork.status))) == ["CANCELLED"] * 2
+
+
+@pytest.mark.parametrize("direction_host", ["postgres"], indirect=True)
+async def test_same_revision_rescan_reuses_released_passage(s5_roller):
+    from app.businesses.smt_auto.task_flow import TaskFlow
+
+    host = s5_roller
+    await completed_supply(host, count=2)
+    flow = TaskFlow(host.requests, roller=host.roller, dispatch=host.dispatch)
+    work = await terminal_bin(host, flow)
+    assert (await host.result(work.release_command_code)).status_code == 200
+    async with host.factory.begin() as session:
+        assert (
+            await flow.consume_release(
+                session, work_line_id=1, arrival_id=work.arrival_id, now_ms=180
+            )
+            == "RELEASED"
+        )
+    await host.scan(timestamp=190, bin_code="A000000001-C")
+    async with host.factory.begin() as session:
+        table = host.roller.tables["bin_passage"]
+        rows = list(
+            (
+                await session.execute(
+                    select(
+                        table.c.id,
+                        table.c.production_record_id,
+                        table.c.closed_at,
+                        table.c.release_command_code,
+                    )
+                )
+            ).all()
+        )
+        assert len(rows) == 1, rows
+
+
+@pytest.mark.parametrize("direction_host", ["postgres"], indirect=True)
+async def test_late_scan_binds_cancelled_batch_without_starting_work(s5_roller):
+    from app.businesses._components.sorting_task.contracts import Cancel
+    from app.businesses.smt_auto.task_service import AutoTaskService
+    from app.integrations.wms_callback import CallbackContext
+
+    host = s5_roller
+    await completed_supply(host, count=2)
+    async with host.factory.begin() as session:
+        c = Cancel(
+            task_id="t",
+            cancel_scope="PLAN_MEMBERS",
+            bin_source_racks=[dict(plan_revision=1, rack_id="R", rack_face=["90"])],
+        )
+        ctx = CallbackContext(
+            session, 1, "cancel", 100, c.model_dump(mode="json"), operation="sorting.task.cancel@v1"
+        )
+        await AutoTaskService(roller=host.roller).accept_task_cancel(ctx, c)
+    await host.scan(timestamp=190, bin_code="A000000001-C")
+    async with host.factory.begin() as session:
+        rows = list(
+            (
+                await session.execute(
+                    select(AutoBinWork.status, AutoBinWork.production_hold_reason)
+                )
+            ).all()
+        )
+        assert rows == [("CANCELLED", None)] * 2
+        arrived = await session.scalar(
+            select(AutoBinWork).where(AutoBinWork.arrival_id.is_not(None))
+        )
+        assert arrived and not arrived.pending and arrived.release_command_code is None
+        from app.businesses.smt_auto.task_flow import TaskFlow
+
+        flow = TaskFlow(host.requests, roller=host.roller, dispatch=host.dispatch)
+        assert await flow.advance(session, task_id="t", now_ms=210) == "CONFIRMING"
+    await host.scan(timestamp=220, bin_code="A000000002-C")
+    await complete_result(host, {"result": "COMPLETED"})
+    async with host.factory.begin() as session:
+        assert await flow.advance(session, task_id="t", now_ms=230) == "COMPLETED"
+
+
+@pytest.mark.parametrize("direction_host", ["postgres"], indirect=True)
+async def test_face_advance_ignores_locked_historical_task(s5_roller):
+    from app.businesses.smt_auto.service import SmtAutoService
+
+    host = s5_roller
+    await completed_supply(host, count=2)
+    async with host.factory.begin() as session:
+        face = host.roller.tables["face_work"]
+        fid = await session.scalar(select(face.c.id))
+        await host.roller.repository(1).update(
+            session, "face_work", fid, closed_at=None, close_reason=None, phase="WAIT_RACK"
+        )
+        session.add(
+            AutoTask(
+                task_id="old",
+                business_type="outbound",
+                work_line_id=1,
+                workline_code="LINE",
+                issued_operation_id="old",
+                issued_timestamp=1,
+                issued_data={},
+                status="COMPLETED",
+                dispatch_sequence=2,
+                plan_revision=0,
+            )
+        )
+    svc = SmtAutoService(host.dispatch.capabilities)
+    svc.roller = host.roller
+    async with host.factory.begin() as holder:
+        await holder.get(AutoTask, "old", with_for_update=True)
+        await svc.advance("FACE", fid, now_ms=101)
+
+
+@pytest.mark.parametrize("withdraw_first", [False, True])
+async def test_force_close_keeps_registered_completion_and_original_release(
+    s5_roller, withdraw_first
+):
+    from app.businesses._components.sorting_task.contracts import Cancel
+    from app.businesses._components.sorting_task.ports import ForceCloseRequest
+    from app.businesses.smt_auto.task_flow import TaskFlow
+    from app.businesses.smt_auto.task_service import AutoTaskService
+    from app.integrations.wms_callback import CallbackContext
+
+    host = s5_roller
+    await completed_supply(host, count=1)
+    flow = TaskFlow(host.requests, roller=host.roller, dispatch=host.dispatch)
+    work = await terminal_bin(host, flow)
+    async with host.factory.begin() as session:
+        assert await flow.advance(session, task_id="t", now_ms=200) == "CONFIRMING"
+        request = await session.scalar(
+            select(AutoTaskRequest).where(AutoTaskRequest.purpose == "COMPLETION")
+        )
+        operation_id = request.operation_id
+        service = AutoTaskService(roller=host.roller, wms=host.requests)
+        if withdraw_first:
+            cancel = Cancel(
+                task_id="t",
+                cancel_scope="PLAN_MEMBERS",
+                bin_source_racks=[dict(plan_revision=1, rack_id="R", rack_face=["90"])],
+            )
+            ctx = CallbackContext(
+                session,
+                1,
+                "withdraw",
+                201,
+                cancel.model_dump(mode="json"),
+                operation="sorting.task.cancel@v1",
+            )
+            await service.accept_task_cancel(ctx, cancel)
+            assert (await session.get(AutoBinWork, work.id)).status == "CANCELLED"
+        await service.force_close_task(
+            session,
+            ForceCloseRequest(
+                task_id="t", reason="manual", source="test", operator="tester", evidence={}
+            ),
+        )
+        assert (await session.get(ReliableMessage, request.message_id)).status == "PENDING"
+    assert (await host.result(work.release_command_code)).status_code == 200
+    await complete_result(host, {"result": "COMPLETED"})
+    async with host.factory.begin() as session:
+        assert (
+            await flow.consume_release(
+                session, work_line_id=1, arrival_id=work.arrival_id, now_ms=201
+            )
+            == "RELEASED"
+        )
+        assert await flow.advance(session, task_id="t", now_ms=202) == "CANCELLED"
+        assert (await session.get(AutoBinWork, work.id)).status == "CANCELLED"
+        requests = list(
+            await session.scalars(
+                select(AutoTaskRequest).where(AutoTaskRequest.purpose == "COMPLETION")
+            )
+        )
+        assert (
+            len(requests) == 1
+            and requests[0].operation_id == operation_id
+            and requests[0].response_recorded_at_ms == 202
+            and not requests[0].unresolved
+        )
+
+
+async def test_waiting_release_preserves_first_confirmation_on_conflicting_evidence(
+    s5_roller, monkeypatch
+):
+    from dataclasses import replace
+
+    from app.businesses.smt_auto.task_flow import TaskFlow
+
+    host = s5_roller
+    await completed_supply(host, count=1)
+    flow = TaskFlow(host.requests, roller=host.roller, dispatch=host.dispatch)
+    await terminal_bin(host, flow)
+    async with host.factory.begin() as session:
+        assert await flow.advance(session, task_id="t", now_ms=200) == "CONFIRMING"
+    await complete_result(host, {"result": "COMPLETED"})
+    async with host.factory.begin() as session:
+        assert await flow.advance(session, task_id="t", now_ms=201) == "CONFIRMING"
+        confirmation = await session.scalar(
+            select(AutoTaskRequest).where(AutoTaskRequest.purpose == "COMPLETION")
+        )
+        saved = confirmation.response_snapshot.copy()
+        get_result = host.requests.get_result
+
+        async def conflicting_result(session, **kwargs):
+            result = await get_result(session, **kwargs)
+            return replace(result, response_timestamp=result.response_timestamp + 1)
+
+        monkeypatch.setattr(host.requests, "get_result", conflicting_result)
+        assert await flow.advance(session, task_id="t", now_ms=202) == "CONFLICT"
+        assert confirmation.unresolved and confirmation.response_recorded_at_ms == 201
+        assert confirmation.response_snapshot == saved
+
+
+@pytest.mark.parametrize("point", ["SCAN1", "SCAN2"])
+async def test_scan_does_not_load_action_history_of_all_pending_racks(s5_roller, point):
+    from sqlalchemy import event
+
+    host = s5_roller
+    await completed_supply(host, count=1)
+    reads = []
+
+    def observe(connection, cursor, statement, parameters, context, executemany):
+        if statement.lstrip().startswith("SELECT"):
+            reads.append((statement, parameters))
+
+    engine = host.factory.kw["bind"].sync_engine
+    event.listen(engine, "before_cursor_execute", observe)
+    try:
+        await host.scan(timestamp=190, point=point)
+    finally:
+        event.remove(engine, "before_cursor_execute", observe)
+    assert not any(
+        "JOIN" in sql and "rack_dispatch_action" in sql and "rack_dispatch_job" in sql
+        for sql, _ in reads
+    )
+    # Task discovery before job locks needs the owner ID only. PREPARE is checked at
+    # admission, and again for SCAN2 member binding and WORK_PLAN authorization.
+    assert sum("sorting_task_requests" in sql and "PREPARE" in params for sql, params in reads) <= (
+        1 if point == "SCAN1" else 3
+    )

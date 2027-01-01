@@ -212,7 +212,12 @@ class Outbox:
             raise DuplicateMessage("identity already has different scope")
 
     async def stop_scope(
-        self, session: AsyncSession, scope: ScopeRef, *, reason: str
+        self,
+        session: AsyncSession,
+        scope: ScopeRef,
+        *,
+        reason: str,
+        preserve_message_ids: tuple[int, ...] = (),
     ) -> tuple[ScopeStopItem, ...]:
         from .lifecycle import transaction_limits
         from .store import TERMINAL, AttemptOutcome, MessageStore
@@ -231,6 +236,9 @@ class Outbox:
                     ReliableMessage.scope_owner == scope.owner_domain,
                     ReliableMessage.scope_kind == scope.kind,
                     ReliableMessage.scope_id == scope.scope_id,
+                    ReliableMessage.id.not_in(preserve_message_ids)
+                    if preserve_message_ids
+                    else True,
                 )
                 .order_by(ReliableMessage.id)
             )

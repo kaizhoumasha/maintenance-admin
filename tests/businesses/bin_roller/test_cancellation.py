@@ -96,3 +96,25 @@ async def test_late_ready_belongs_to_original_segment(roller_current):
         and rows[old_id]["feed_message_id"] == old["feed_message_id"]
     )
     assert rows[new_id]["feed_message_id"] is None
+
+
+async def test_auto_withdrawal_before_arrival_never_requests_bins(roller_current, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    flow = roller_current
+    monkeypatch.setattr(type(flow.production), "accept_inbound_batch", AsyncMock(), raising=False)
+    face_id = await flow.demand_current()
+    await flow.advance_current("FACE", face_id)
+    face = (await flow.current_rows("face_work"))[0]
+    async with flow.factory() as session:
+        job = await flow.roller.rack_dispatch.progress(session, job_id=face["rack_job_id"])
+    await withdraw(flow, face_id)
+    await flow.complete_transport(job.actions[0].transport_task_id)
+    await flow.advance_current("FACE", face_id)
+    face = (await flow.current_rows("face_work"))[0]
+    assert face["close_reason"] == "WITHDRAWN" and face["feed_message_id"] is None
+    async with flow.factory() as session:
+        progress = await flow.roller.get_supply_progress(
+            session, work_line_id=1, task_id="task-original"
+        )
+        assert progress[0].fed_bin_count == 0 and not progress[0].pending

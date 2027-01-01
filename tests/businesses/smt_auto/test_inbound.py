@@ -475,9 +475,14 @@ async def test_one_normal_plate_original_public_physical_report_chain(inbound_ho
         assert original.kind == "DEPARTURE_DECIDE"
         assert member.status == "COMPLETED" and member.arrival_state == "ARRIVED"
         assert member.departure_state == "WAITING" and member.departure_result_ref is None
-        assert await archive.clean(session, task_id=task.task_id, now_ms=114 + RETENTION_MS)
-        assert task.details_cleaned
-        assert await session.scalar(select(func.count()).select_from(AutoInboundPlate)) == 0
+        assert not await archive.clean(
+            session,
+            task_id=task.task_id,
+            archive_ticket="backup-verified",
+            now_ms=114 + RETENTION_MS,
+        )
+        assert not task.details_cleaned
+        assert await session.scalar(select(func.count()).select_from(AutoInboundPlate)) == 1
         assert (await ports.facts(session, job_id=job_id))[0].state == "NONE"
         await respond(
             session,
@@ -1627,3 +1632,85 @@ async def test_last_withdrawn_source_drains_empty_wait_once(ready_inbound):
             host.requests, roller=host.roller, dispatch=host.dispatch, inbound=host.inbound
         )
         assert await flow.start_release(session, **args, now_ms=80) == "RELEASING"
+
+
+async def test_cancelled_arm_failure_drains_original_notification(ready_inbound):
+    from app.businesses._shared.exception_notify import ExceptionNotify
+
+    host = ready_inbound
+    _, annexes = compile_commands(ExceptionNotify)
+    host.ecs.annexes.update(annexes)
+    async with host.factory.begin() as session:
+        plate = await host.inbound.advance(
+            session, work_line_id=1, plate_id=host.plate_id, now_ms=40
+        )
+    assert (
+        await host.arm_result(plate.pick_command_code, status="FAILED", empty="PICK_FAILED")
+    ).status_code == 200
+    async with host.factory.begin() as session:
+        plate = await host.inbound.advance(
+            session, work_line_id=1, plate_id=host.plate_id, now_ms=50
+        )
+        notification = plate.source_arrival_snapshot["exception_notify"]["command_code"]
+        await cancel_source(session)
+        plate = await host.inbound.advance(
+            session, work_line_id=1, plate_id=host.plate_id, now_ms=51
+        )
+        assert plate.pending and plate.direct_obligations_closed_at_ms is None
+    assert (
+        await host.arm_result(notification, resolution="CLEARED", operator_note="checked")
+    ).status_code == 200
+    async with host.factory.begin() as session:
+        plate = await host.inbound.advance(
+            session, work_line_id=1, plate_id=host.plate_id, now_ms=52
+        )
+        assert not plate.pending and plate.business_status == "CANCELLED"
+        assert plate.source_arrival_snapshot["exception_notify"]["consumed_at_ms"] == 52
+        assert await session.scalar(select(func.count()).select_from(EcsCommand)) == 2
+
+
+async def test_withdrawal_preserves_granted_pick_from_other_rack(ready_inbound):
+    host = ready_inbound
+
+    async def advance(plate_id, now):
+        async with host.factory.begin() as session:
+            return await host.inbound.advance(
+                session, work_line_id=1, plate_id=plate_id, now_ms=now
+            )
+
+    first = await advance(host.plate_id, 40)
+    await host.arm_result(first.pick_command_code, scan=True)
+    await advance(first.id, 50)
+    source = {
+        **first.source_locator,
+        **first.source_params,
+        "rack_id": "other",
+        "location_code": "Q",
+    }
+    target = dict(
+        bin_code="A000000001",
+        cell_id="DEST",
+        bin_type=9,
+        cell_index=2,
+        reel_layer=0,
+        reel_thickness=20,
+        size_inch=13,
+        reel_diameter=330.2,
+        reel_totalthickness=0,
+    )
+    await host.settle(
+        "putaway.material.decide@v1",
+        dict(result="ACCEPT", target=target, next_source_action=source),
+    )
+    async with host.factory.begin() as session:
+        (await session.get(WorkLine, 1)).is_enabled = False
+    first = await advance(first.id, 60)
+    async with host.factory.begin() as session:
+        child = await session.get(AutoInboundPlate, first.next_source_material_id)
+        assert child is not None and not child.pick_command_code
+        await cancel_source(session)
+        (await session.get(WorkLine, 1)).is_enabled = True
+    child = await advance(child.id, 70)
+    assert child.pick_command_code and child.parent_cancelled_at_ms is None
+    first = await advance(first.id, 71)
+    assert first.business_status == "CANCELLED" and not first.put_command_code

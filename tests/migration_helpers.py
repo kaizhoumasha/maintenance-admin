@@ -113,10 +113,10 @@ def drop_migration_templates():
 
 
 @asynccontextmanager
-async def cloned_revision_database(pg_url, _revision, *, downgrade_base):
+async def cloned_revision_database(pg_url, revision, *, downgrade_base):
     url = await _clone_database(pg_url)
     try:
-        upgrade_postgres_to_head(url)
+        upgrade_postgres_revision(url, revision)
         yield url
     finally:
         admin = create_async_engine(pg_url, isolation_level="AUTOCOMMIT")
@@ -129,8 +129,8 @@ async def cloned_revision_database(pg_url, _revision, *, downgrade_base):
 
 
 @asynccontextmanager
-async def isolated_schema_database(pg_url):
-    async with cloned_revision_database(pg_url, "head", downgrade_base=False) as url:
+async def isolated_schema_database(pg_url, *, revision="head"):
+    async with cloned_revision_database(pg_url, revision, downgrade_base=False) as url:
         engine = create_database_engine(url)
         try:
             yield url, engine

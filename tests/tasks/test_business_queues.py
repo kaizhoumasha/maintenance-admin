@@ -116,3 +116,25 @@ async def test_discovery_guard_ends_before_execution(pg_sessions, monkeypatch):
     finally:
         release.set()
         await sweep
+
+
+async def test_yielded_discovery_does_not_stop_or_reset_periodic_scans(pg_sessions, monkeypatch):
+    async def scan(*, discovery_guard, **kwargs):
+        async with discovery_guard() as acquired:
+            assert not acquired
+            return 0
+
+    async def terminal():
+        pytest.fail("a yielded scan has no terminal evidence")
+
+    runtime = SimpleNamespace(
+        progressions={"auto": scan},
+        services={"auto": SimpleNamespace(scoped_pending=True)},
+        periodic_terminals={"auto": terminal},
+    )
+    monkeypatch.setattr(tasks, "_runtime", lambda *_: runtime)
+    async with tasks._scan_guard(pg_sessions, "auto", None):
+        result = await tasks.advance_pending(
+            pg_sessions, "auto", evaluate_terminal=True, yield_if_busy=lambda: True
+        )
+    assert result == 0

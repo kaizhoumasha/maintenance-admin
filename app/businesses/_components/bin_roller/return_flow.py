@@ -9,8 +9,9 @@ from sqlalchemy import select
 from app.core.identifiers import uuid7
 from app.integrations.wms_transport import BinMove, HandoffPosition, RackBinSlot, TransportCaller
 from app.reliable import ScopeRef
+from app.transactions import retry_value
 
-from .feed_flow import face_scope, move_result_state, read_decision
+from .feed_flow import face_scope, move_result_state, read_decision, supply_stopped
 from .request.bin_return_batch_v1 import DECISION, OPERATION, ReturnBatchRequest
 from .request.workline_return_buffer_drain_rack_decide_v1 import DECISION as DRAIN_DECISION
 from .request.workline_return_buffer_drain_rack_decide_v1 import OPERATION as DRAIN_OPERATION
@@ -79,7 +80,10 @@ async def end_window(roller, session, face):
         window_kind=None,
         review_reason=None,
     )
-    if face["window_kind"] == "SEGMENT":
+    if supply_stopped(roller, face):
+        await repo.close(session, "face_work", face["id"], "WITHDRAWN")
+        await repo.update(session, "face_work", face["id"], **values)
+    elif face["window_kind"] == "SEGMENT":
         await repo.update(session, "face_work", face["id"], phase="WAIT_FEED_DECISION", **values)
     else:
         # Keep the last phase as evidence; closed_at is the only terminal marker.
@@ -100,6 +104,9 @@ async def advance_return(roller, session, face_id):
     source = job.origin.resources["positions"]["OUTLET"]
     table = repo.tables["bin_return"]
     if face["phase"] == "RETURN_WINDOW":
+        if supply_stopped(roller, face):
+            await end_window(roller, session, face)
+            return "CLOSED"
         candidates = await roller.get_return_candidates(session, work_line_id=repo.work_line_id)
         if not candidates:
             if face["window_kind"] == "SEGMENT" or await roller.return_channel_empty(
@@ -110,7 +117,11 @@ async def advance_return(roller, session, face_id):
             return "WAITING_FOR_FIFO_HEAD"
         if not await can_use_face(roller, session, face):
             return "WAITING_FOR_ORIGINAL_POSITION"
-        step_id, operation_id = str(uuid7()), str(uuid7())
+        step_id, operation_id = retry_value(
+            session,
+            ("return_batch", face_id, face["window_id"]),
+            lambda: (str(uuid7()), str(uuid7())),
+        )
         members = [
             dict(round_id=row["id"], bin_code=row["bin_code"], sequence_no=i)
             for i, row in enumerate(candidates, 1)
@@ -156,6 +167,9 @@ async def advance_return(roller, session, face_id):
     decision = await read_return_manifest(roller, session, face)
     if decision is None:
         return "WAITING_FOR_ALLOCATION"
+    if face["phase"] == "WAIT_RETURN_DECISION" and supply_stopped(roller, face):
+        await end_window(roller, session, face)
+        return "CLOSED"
     if decision["result"] == "NO_BATCH":
         await end_window(roller, session, face)
         return "NO_BATCH"
@@ -220,7 +234,9 @@ async def advance_return(roller, session, face_id):
             return "SUPERSEDED_ROUNDS"
         if not await can_use_face(roller, session, face):
             return "WAITING_FOR_ORIGINAL_POSITION"
-        client_id = str(uuid7())
+        client_id = retry_value(
+            session, ("return_move", face_id, face["step_id"]), lambda: str(uuid7())
+        )
         handle = await roller.capabilities.transport.move_bins(
             session,
             client_request_id=client_id,
@@ -426,7 +442,9 @@ async def advance_drain(roller, session, work_line_id):
         if not resources or await _has_receiving_rack(roller, session, repo, resources):
             return None
         state = await repo.line_state(session, start=True)
-        operation_id = str(uuid7())
+        operation_id = retry_value(
+            session, ("drain", work_line_id, state["line_run_id"]), lambda: str(uuid7())
+        )
         message = await roller.capabilities.wms.send(
             session,
             DrainRequest(
@@ -567,13 +585,23 @@ async def advance_drain(roller, session, work_line_id):
     return None
 
 
-async def close_scope(roller, session, scope: ScopeRef, *, reason, preserve_bin_passage_ids=()):
+async def close_scope(
+    roller,
+    session,
+    scope: ScopeRef,
+    *,
+    reason,
+    preserve_bin_passage_ids=(),
+    preserve_message_ids=(),
+):
     if scope.owner_domain != roller.context.domain:
         raise ValueError("scope owner mismatch")
     # The host holds WorkLine, devices, rack jobs and original task before this call.
     stops = {
         s.message_id: s
-        for s in await roller.capabilities.wms.outbox.stop_scope(session, scope, reason=reason)
+        for s in await roller.capabilities.wms.outbox.stop_scope(
+            session, scope, reason=reason, preserve_message_ids=preserve_message_ids
+        )
     }
     faces = roller.tables["face_work"]
     selected_faces = (

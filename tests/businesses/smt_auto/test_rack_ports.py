@@ -330,7 +330,8 @@ async def test_cancelled_task_releases_clear_inbound_source(rack_host):
     assert (demand.state, handoff.state) == ("NONE", "CLEAR")
 
 
-async def test_cancelled_outbound_rack_releases_even_with_open_target_demand(rack_host):
+@pytest.mark.parametrize("clear", [True, False])
+async def test_cancelled_target_drops_demand_but_preserves_inflight_handoff(rack_host, clear):
     db, _, dispatch, binding, _, _, member = rack_host
     task = await db.get(AutoTask, "task")
     task.business_type = "outbound"
@@ -342,7 +343,7 @@ async def test_cancelled_outbound_rack_releases_even_with_open_target_demand(rac
 
     class Outbound:
         async def target_clear(self, session, *, job_id):
-            return False
+            return clear
 
         async def target_demand(self, session, *, job, rows):
             return "CONTINUE"
@@ -361,7 +362,7 @@ async def test_cancelled_outbound_rack_releases_even_with_open_target_demand(rac
 
     demand, handoff = await ports.facts(db, job_id=job)
 
-    assert (demand.state, handoff.state) == ("NONE", "CLEAR")
+    assert (demand.state, handoff.state) == ("NONE", "CLEAR" if clear else "BLOCKED")
 
 
 @pytest.mark.parametrize(

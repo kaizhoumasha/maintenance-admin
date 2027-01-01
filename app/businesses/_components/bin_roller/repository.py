@@ -256,6 +256,11 @@ class RollerRepository:
             and result.outcome_revision == action.outcome_revision
         ):
             return False, None
+        if result.outcome["status"] == "SUCCEEDED":
+            return (
+                result.outcome["final_position"] == action.target
+                and action.actual_face == face["rack_face"]
+            ), None
         if result.outcome["status"] == "FAILED":
             return (
                 not_arrived

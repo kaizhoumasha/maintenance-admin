@@ -31,6 +31,7 @@ from app.integrations.wms_transport.results import get_retained_submission_rejec
 from app.integrations.wms_transport.types import validate_face, validate_text
 from app.models import WorkLine, WorkLinePosition
 from app.reliable import ScopeRef
+from app.transactions import retry_value
 
 from .contracts import (
     ActionProgress,
@@ -1094,9 +1095,18 @@ class RackDispatch:
             for job, action in await session.execute(query)
         )
 
-    async def admission_jobs(self, session, *, work_line_id, include_late_arrivals=False):
+    async def admission_jobs(
+        self, session, *, work_line_id, include_late_arrivals=False, task_id=None
+    ):
         """All owners' original jobs; callers acquire this set before host/action locks."""
         pending = await self._work_pending(session) if include_late_arrivals else RackJob.pending
+        if task_id is not None:
+            # Line-scoped physical jobs and other owners remain shared.
+            pending = pending & or_(
+                RackJob.owner_domain != self.owner_domain,
+                RackJob.task_id.is_(None),
+                RackJob.task_id == task_id,
+            )
         return tuple(
             await session.scalars(
                 select(RackJob)
@@ -1106,17 +1116,20 @@ class RackDispatch:
             )
         )
 
-    async def lock_admission_jobs(self, session, *, job_ids):
+    async def lock_admission_jobs(self, session, *, job_ids, nowait=False):
         await session.execute(
-            select(RackJob.id).where(RackJob.id.in_(job_ids)).order_by(RackJob.id).with_for_update()
+            select(RackJob.id)
+            .where(RackJob.id.in_(job_ids))
+            .order_by(RackJob.id)
+            .with_for_update(nowait=nowait)
         )
 
-    async def lock_admission_actions(self, session, *, job_ids):
+    async def lock_admission_actions(self, session, *, job_ids, nowait=False):
         await session.execute(
             select(RackAction.id)
             .where(RackAction.job_id.in_(job_ids))
             .order_by(RackAction.id)
-            .with_for_update()
+            .with_for_update(nowait=nowait)
         )
 
     async def authorize_queued_entry(self, session: AsyncSession, *, task) -> str | None:
@@ -1380,12 +1393,14 @@ class RackDispatch:
         source = (
             {"kind": "RACK", "location_code": job.rack_id} if kind == "ENTER" else _point(job.point)
         )
+        ordinal = 1 + max((a.ordinal for a in actions), default=0)
+        key = ("rack_move", job.id, ordinal, kind, source_ref, face, target.get("location_code"))
         action = RackAction(
-            id=_id(),
+            id=retry_value(session, (key, "action"), _id),
             job_id=job.id,
             owner_domain=job.owner_domain,
             work_line_id=job.work_line_id,
-            ordinal=1 + max((a.ordinal for a in actions), default=0),
+            ordinal=ordinal,
             kind=kind,
             source_ref=source_ref,
             completion_rule="ACCEPTED_DEPARTURE" if kind == "DEPART" else "APPLIED_RESULT",
@@ -1399,7 +1414,7 @@ class RackDispatch:
             target=target,
             target_face=face,
             template=template,
-            client_request_id=_id(),
+            client_request_id=retry_value(session, (key, "client"), _id),
         )
         await self._bind_move(session, job, action)
         job.current_action_id = action.id
@@ -2509,7 +2524,9 @@ class RackDispatch:
             current_location={"type": "RACK_POSITION", "location_code": job.point},
             current_face=None if job.source_kind in COARSE_SOURCES else job.actual_face,
         )
-        op_id = _id()
+        op_id = retry_value(
+            session, ("departure", job.id, last.ordinal if last else 0, job.actual_face), _id
+        )
         message = await self.capabilities.wms.send(
             session,
             payload,
@@ -2519,7 +2536,7 @@ class RackDispatch:
             else None,
         )
         row = RackAction(
-            id=_id(),
+            id=retry_value(session, ("departure_action", op_id), _id),
             job_id=job.id,
             owner_domain=job.owner_domain,
             work_line_id=job.work_line_id,
@@ -2736,23 +2753,6 @@ class RackDispatch:
 
 def _auto_rack():
     return (RackJob.owner_domain == "smt_auto") & RackJob.source_kind.in_(AUTO_SOURCES)
-
-
-def expired_inbound_departure(work_line_id, task_id):
-    """Archive cannot consume this handoff until the rack recheck clears its review."""
-    return (
-        select(RackJob.id)
-        .where(
-            RackJob.owner_domain == "smt_auto",
-            RackJob.source_kind == "AUTO_INBOUND_SOURCE",
-            RackJob.work_line_id == work_line_id,
-            RackJob.task_id == task_id,
-            RackJob.pending,
-            RackJob.state == "RELEASING",
-            RackJob.review_reason == DEPART_SUBMISSION_EXPIRED,
-        )
-        .exists()
-    )
 
 
 def pending_auto_message_ids():

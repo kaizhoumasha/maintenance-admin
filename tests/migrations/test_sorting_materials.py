@@ -9,8 +9,10 @@ from sqlalchemy.exc import IntegrityError
 
 from app.businesses.smt_auto.models import TABLES
 from app.database import SCHEMA, create_database_engine
+from app.models import WorkLine
+from scripts.clear_workline_execution_history import clear
 from tests.helpers import run_alembic
-from tests.migration_helpers import migration_database_ddl
+from tests.migration_helpers import isolated_schema_database, migration_database_ddl
 
 
 async def insert_task(connection, task_id, line):
@@ -147,6 +149,53 @@ async def test_postgres_requires_empty_cutover_and_builds_owner_constraints(pg_u
         async with engine.connect() as connection:
             await connection.run_sync(check_schema)
             await check_material_integrity(connection)
+        result = await run_alembic(url, "downgrade", "om_wait_reason_20261227")
+        assert result.returncode != 0 and "restore the previous database" in result.stderr
+        async with engine.connect() as connection:
+            await connection.run_sync(check_schema)
     finally:
         await engine.dispose()
         await migration_database_ddl(pg_url, database, create=False)
+
+
+async def test_workline_inspection_preserves_pending_and_unowned_history(pg_url):
+    async with isolated_schema_database(pg_url) as (url, engine):
+        async with engine.begin() as connection:
+            await connection.execute(
+                WorkLine.__table__.insert(), dict(id=1, line_code="LINE1", line_name="line")
+            )
+            await insert_task(connection, "pending", 1)
+            await insert_task(connection, "old-line", 2)
+            await insert_task(connection, "unrelated", 10)
+            await connection.exec_driver_sql(
+                "UPDATE sorting_task SET status='CANCELLED', pending=true"
+            )
+            await connection.exec_driver_sql(
+                "UPDATE sorting_task SET workline_code='LINE1' WHERE task_id='old-line'"
+            )
+            await connection.execute(
+                TABLES["bin_work"].insert(),
+                [
+                    dict(work_line_id=1, association="NO_TASK", arrival_id="unowned"),
+                    dict(work_line_id=10, association="EXCEPTION", arrival_id="other"),
+                ],
+            )
+
+        counts = await clear(url, "LINE1", dry_run=True)
+        assert counts["sorting_tasks"] == counts["pending_tasks"] == 1
+        assert counts["stale_tasks"] == 1
+        assert counts["unowned_bins"] == 1
+        assert counts["ecs_commands"] == counts["transport_tasks"] == 0
+        with pytest.raises(RuntimeError, match="read-only"):
+            await clear(url, "LINE1", dry_run=False)
+        async with engine.connect() as connection:
+            assert set(
+                (
+                    await connection.exec_driver_sql(
+                        "SELECT task_id FROM sorting_task WHERE pending"
+                    )
+                ).scalars()
+            ) == {"pending", "old-line", "unrelated"}
+            assert set(
+                (await connection.exec_driver_sql("SELECT arrival_id FROM sorting_bins")).scalars()
+            ) == {"unowned", "other"}

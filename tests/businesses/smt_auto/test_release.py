@@ -42,7 +42,7 @@ async def no_work(host, data=None):
 
 
 @pytest.mark.parametrize("direction", ["inbound", "outbound"])
-@pytest.mark.parametrize("status", ["SUCCESS", "FAILED"])
+@pytest.mark.parametrize("status", ["SUCCESS", "FAILED", "CONFLICT"])
 @pytest.mark.parametrize("line", [1, 2])
 async def test_original_no_work_releases_only_after_actual_public_success(
     s5_roller, direction, status, line
@@ -102,8 +102,10 @@ async def test_original_no_work_releases_only_after_actual_public_success(
         assert command and saved.release_consumed_at_ms is None
         assert await session.scalar(select(func.count()).select_from(EcsCommand)) == 1
         assert await flow.advance(session, task_id="t", now_ms=33) == "CONFIRMING"
-    response = await host.result(command, status=status)
+    response = await host.result(command, status="SUCCESS" if status == "CONFLICT" else status)
     assert response.status_code == 200
+    if status == "CONFLICT":
+        assert (await host.result(command, status="FAILED")).status_code == 409
     async with host.factory.begin() as session:
         assert await flow.release_bin(
             session, work_line_id=line, arrival_id=work.arrival_id, now_ms=100
@@ -124,7 +126,9 @@ async def test_original_no_work_releases_only_after_actual_public_success(
 
     await no_work(host, {"result": "COMPLETED"})
     async with host.factory.begin() as session:
-        assert await flow.advance(session, task_id="t", now_ms=110) == "COMPLETED"
+        assert await flow.advance(session, task_id="t", now_ms=110) == (
+            "COMPLETED" if status == "SUCCESS" else "CONFIRMING"
+        )
         assert bool(
             await flow.original_inprocess(session, work_line_id=line, bin_code=work.bin_code)
         ) == (status != "SUCCESS")
@@ -424,7 +428,7 @@ async def test_scan_wait_does_not_hide_result_on_later_page(s5_roller, monkeypat
     assert not await service.periodic_terminal()
 
 
-async def test_future_inbound_archive_retains_sweep_without_cleaning_early(s5_roller):
+async def test_offline_archive_does_not_keep_periodic_scans_alive(s5_roller):
     from app.businesses.smt_auto.service import SmtAutoService
     from app.core.clock import unix_ms
 
@@ -435,7 +439,7 @@ async def test_future_inbound_archive_retains_sweep_without_cleaning_early(s5_ro
         task = await session.get(AutoTask, "t")
         task.status, task.business_type, task.pending = "COMPLETED", "inbound", False
         task.closed_at_ms = unix_ms(host.requests.clock())
-    assert not await service.periodic_terminal()
+    assert await service.periodic_terminal()
     assert await service.scan_pending() == 0
 
 
@@ -501,7 +505,16 @@ async def test_cancel_stops_wait_retry_and_new_task_can_scan_same_code(s5_roller
                 unresolved=False,
             )
         )
-    new = await host.scan(timestamp=160)
+    import asyncio
+
+    async with host.factory.begin() as holder:
+        if holder.get_bind().dialect.name == "postgresql":
+            passage = host.roller.tables["bin_passage"]
+            assert await holder.scalar(
+                select(passage.c.id).where(passage.c.id == old.arrival_id).with_for_update()
+            )
+        async with asyncio.timeout(3):
+            new = await host.scan(timestamp=160)
     assert new.task_id == "new" and new.arrival_id != old.arrival_id
     async with host.factory.begin() as session:
         assert (await session.get(AutoBinWork, old.id)).task_id == "t"

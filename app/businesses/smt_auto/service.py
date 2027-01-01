@@ -6,7 +6,7 @@ import random
 from contextlib import asynccontextmanager, nullcontext
 from time import perf_counter, time_ns
 
-from sqlalchemy import or_, select, text
+from sqlalchemy import ARRAY, String, cast, func, literal, or_, select, text
 from sqlalchemy.exc import DBAPIError
 
 from app.businesses._components.bin_roller.ports import RollerWorkRef
@@ -16,7 +16,7 @@ from app.businesses._components.pending_snapshot import (
     capture_pages,
     capture_query,
 )
-from app.businesses._components.rack_dispatch.service import RackDispatch, expired_inbound_departure
+from app.businesses._components.rack_dispatch.service import RackDispatch
 from app.businesses._components.sorting_task.service import SortingTask
 from app.core.clock import unix_ms
 from app.diagnostics import log_exception
@@ -25,7 +25,6 @@ from app.models import WorkLine
 from app.reliable.lifecycle import database_failure_code
 
 from ._execution_facts import NeedsExceptionHandling, read_decision
-from .archive import RETENTION_MS, Archive
 from .inbound import PhysicalSettings
 from .locking import WorkLineBusy, lock_line, lock_workline
 from .models import (
@@ -96,6 +95,7 @@ class AutoTaskQueue:
 
 class SmtAutoService(AutoTaskService):
     scoped_pending = True
+    component_busy_hints = True
 
     def __init__(self, capabilities, *, worklines=()):
         from .inbound import Inbound
@@ -124,7 +124,6 @@ class SmtAutoService(AutoTaskService):
             outbound=self.outbound,
         )
         self.ports.task_flow = self.task_flow
-        self.archive = Archive(self.task_flow, self.racks)
         self.transactions = AutoS1Transactions(capabilities, service=self)
         self.components = {
             "sorting_task": SortingTask("smt_auto", self, task_table=AutoTask.__table__),
@@ -287,15 +286,6 @@ class SmtAutoService(AutoTaskService):
                 AutoOutboundPlate.report_consumed_at_ms.is_(None),
                 AutoOutboundPlate.direct_obligations_closed_at_ms.is_(None),
             ),
-            "ARCHIVE": select(AutoTask.task_id).where(
-                AutoTask.business_type == "inbound",
-                AutoTask.status.in_(("COMPLETED", "CANCELLED")),
-                ~AutoTask.details_cleaned,
-                AutoTask.closed_at_ms.is_not(None)
-                if include_future
-                else AutoTask.closed_at_ms <= now_ms - RETENTION_MS,
-                ~expired_inbound_departure(AutoTask.work_line_id, AutoTask.task_id),
-            ),
         }
 
     @asynccontextmanager
@@ -314,6 +304,7 @@ class SmtAutoService(AutoTaskService):
         operation_id=None,
         notified_at_ms=None,
         discovery_guard=None,
+        busy_hints=None,
     ):
         if type(limit) is not int or not 1 <= limit <= 1000:
             raise ValueError("invalid pending page size")
@@ -339,66 +330,105 @@ class SmtAutoService(AutoTaskService):
                     kind, operation_id, now_ms=now_ms, operation=operation, timing=timing
                 )
             except WorkLineBusy:
-                await self._defer_busy(kind, operation_id, now_ms, operation=operation)
+                await self._defer_busy(
+                    kind, operation_id, unix_ms(self.wms.clock()), operation=operation
+                )
                 return 0
             if outcome is not None:
                 return int(not isinstance(outcome, str))
         sweep_started = perf_counter()
         queries = self._pending(now_ms)
+        total = 0
+        preceding_ms = 0.0
+        async with self.capabilities.session_factory() as claims:
+            postgres = claims.get_bind().dialect.name == "postgresql"
+            async for kind, ids in self._sweep_pages(queries, limit, discovery_guard):
+                hints = busy_hints if kind not in queries else None
+                if hints is not None:
+                    ids = await hints.due(kind, ids)
+                    if not ids:
+                        continue
+                started = perf_counter()
+                groups = [ids]
+                if postgres:
+                    groups = await self._claimed_groups(claims, kind, queries.get(kind), ids)
+                for offset in range(0, len(groups), _MAX_PARALLEL_TASKS):
+                    async with asyncio.TaskGroup() as workers:
+                        for group in groups[offset : offset + _MAX_PARALLEL_TASKS]:
+                            workers.create_task(
+                                self._advance_group(
+                                    kind, group, now_ms, total, preceding_ms, sweep_started, hints
+                                )
+                            )
+                            total += len(group)
+                if postgres:
+                    await claims.execute(text("SELECT pg_advisory_unlock_all()"))
+                preceding_ms += (perf_counter() - started) * 1000
+        return total
+
+    async def _sweep_pages(self, queries, limit, discovery_guard):
         with PendingSnapshot() as pending:
             guard = discovery_guard() if discovery_guard else nullcontext(True)
             async with guard as acquired:
                 if not acquired:
-                    return 0
+                    return
                 async with self._pending_snapshot() as snapshot:
-                    postgres = snapshot.get_bind().dialect.name == "postgresql"
-                    await self._capture(snapshot, pending, queries)
+                    await self._capture(snapshot, pending, queries, limit=limit)
             pending.rewind()
             cursors = dict.fromkeys(pending.kinds())
-            total = 0
-            preceding_ms = 0.0
             while cursors:
                 for kind in tuple(cursors):
                     ids = pending.read_batch(kind, limit)
-                    if not ids:
+                    if ids:
+                        yield kind, ids
+                    else:
                         del cursors[kind]
-                        continue
-                    groups = [ids]
-                    if postgres and kind in queries:
-                        groups = await self._task_groups(queries[kind], ids)
-                    started = perf_counter()
-                    # Keep each task's order in a page. Physical locks still arbitrate
-                    # overlapping notifications and the two independent arm commands.
-                    for offset in range(0, len(groups), _MAX_PARALLEL_TASKS):
-                        async with asyncio.TaskGroup() as workers:
-                            for group in groups[offset : offset + _MAX_PARALLEL_TASKS]:
-                                workers.create_task(
-                                    self._advance_group(
-                                        kind, group, now_ms, total, preceding_ms, sweep_started
-                                    )
-                                )
-                                total += len(group)
-                    preceding_ms += (perf_counter() - started) * 1000
-            return total
 
-    async def _task_groups(self, query, ids):
-        # The fixed discovery snapshot is read-only. Recheck a bounded page in
-        # READ COMMITTED and release row locks before any physical advancement.
-        model = query.column_descriptions[0]["entity"]
-        identity = query.selected_columns[0]
-        page = (
-            query.add_columns(model.task_id)
-            .where(identity.in_(ids))
-            .order_by(identity)
-            .with_for_update(skip_locked=True, key_share=True, read=True)
+    async def _claimed_groups(self, session, kind, query, ids):
+        # The row locks end with the autocommit statement. Keep only nonblocking
+        # session claims while each item commits or retries in its own transaction.
+        if query is None:
+            # Component-owned IDs are already scoped by their public pending ports.
+            identity = func.unnest(cast(ids, ARRAY(String))).column_valued("id")
+            page = select(identity, literal(None))
+        else:
+            model = query.column_descriptions[0]["entity"]
+            identity = query.selected_columns[0]
+            candidates = (
+                query.add_columns(model.task_id)
+                .where(identity.in_(ids))
+                .order_by(identity)
+                .with_for_update(skip_locked=True)
+                .subquery()
+            )
+            identity = candidates.c[0]
+            page = select(candidates).order_by(identity)
+        owner = {
+            "BIN_RELEASE_RESULT": "BIN",
+            "INBOUND_REPORT": "INBOUND_PLATE",
+            "OUTBOUND_REPORT": "OUTBOUND_PLATE",
+            "SCAN2_RELEASE": "PASSAGE",
+        }.get(kind, kind)
+        claim = func.pg_try_advisory_lock(
+            func.hashtext("smt_auto." + owner), func.hashtext(cast(identity, String))
         )
         groups = {}
-        async with self.capabilities.session_factory() as session, session.begin():
-            for record_id, task_id in await session.execute(page):
-                groups.setdefault(task_id, []).append(record_id)
+        if not session.in_transaction():
+            connection = await session.connection(
+                execution_options={"isolation_level": "AUTOCOMMIT"}
+            )
+            # One disposable connection per active sweep. Return its pool slot
+            # immediately; closing the session drops all claims on any exit.
+            connection.sync_connection.detach()
+        for record_id, task_id, acquired in await session.execute(page.add_columns(claim)):
+            if acquired:
+                # Distinct materials can progress together within a task. Physical
+                # authorization remains inside the individual NOWAIT transaction.
+                key = (task_id, record_id) if kind in PLATE_MODELS else task_id
+                groups.setdefault(key, []).append(record_id)
         return list(groups.values())
 
-    async def _advance_group(self, kind, ids, now_ms, total, preceding_ms, sweep_started):
+    async def _advance_group(self, kind, ids, now_ms, total, preceding_ms, sweep_started, hints):
         for record_id in ids:
             started = perf_counter()
             try:
@@ -418,7 +448,10 @@ class SmtAutoService(AutoTaskService):
                 else:
                     await self.advance(kind, record_id, now_ms=now_ms)
             except WorkLineBusy:
-                await self._defer_busy(kind, record_id, now_ms)
+                if hints is not None:
+                    await hints.defer(kind, record_id, _busy_retry_delay_ms())
+                else:
+                    await self._defer_busy(kind, record_id, unix_ms(self.wms.clock()))
             except Exception as error:
                 log_exception(
                     logger,
@@ -470,6 +503,9 @@ class SmtAutoService(AutoTaskService):
             async with factory() as session, session.begin():
                 if not hasattr(session, "scalar"):
                     return
+                if kind in ("TASK", "BIN_RELEASE_RESULT"):
+                    # Eligibility can outlive the pending bit (e.g. cancellation recovery).
+                    match &= identity.in_(self._pending(now_ms, include_future=True)[kind])
                 row = await session.scalar(
                     select(model).where(match).with_for_update(skip_locked=True)
                 )
@@ -481,17 +517,24 @@ class SmtAutoService(AutoTaskService):
                 elif kind == "OUTBOUND_FACE":
                     if row.terminal_basis is not None:
                         return
-                elif not getattr(row, "pending", False):
+                elif kind not in ("TASK", "BIN_RELEASE_RESULT") and not row.pending:
                     return
                 next_check = now_ms + _busy_retry_delay_ms()
                 if row.next_check_at_ms is None or row.next_check_at_ms < next_check:
                     row.next_check_at_ms = next_check
-        except DBAPIError as error:
-            if database_failure_code(error) == "55P03":
+        except Exception as error:
+            if isinstance(error, DBAPIError) and database_failure_code(error) == "55P03":
                 return
-            raise
+            log_exception(
+                logger,
+                "SMT AUTO busy deferral failed",
+                error,
+                component="smt_auto",
+                phase="defer",
+                context={"request_id": str(record_id)},
+            )
 
-    async def _capture(self, snapshot, pending, queries):
+    async def _capture(self, snapshot, pending, queries, *, limit=1000):
         for kind, query in queries.items():
             column = query.selected_columns[0]
             await capture_query(snapshot, query, column, pending, kind)
@@ -501,7 +544,7 @@ class SmtAutoService(AutoTaskService):
             lambda after_id, batch_size: self.dispatch.runnable_auto_ids(
                 snapshot,
                 after_id=after_id,
-                limit=batch_size,
+                limit=min(limit, batch_size),
             ),
         )
         for kind in ROLLER_KINDS:
@@ -512,7 +555,7 @@ class SmtAutoService(AutoTaskService):
                     snapshot,
                     kind=kind,
                     after_id=after_id,
-                    limit=batch_size,
+                    limit=min(limit, batch_size),
                 ),
             )
 
@@ -614,10 +657,6 @@ class SmtAutoService(AutoTaskService):
             if work_line_id is not None:
                 await lock_workline(session, work_line_id, nowait=nowait)
             return await flow.advance_report(session, plate_id=record_id, now_ms=now_ms)
-        if kind == "ARCHIVE":
-            return await self.archive.clean(
-                session, task_id=record_id, now_ms=now_ms, nowait=nowait
-            )
         if kind == "BIN_RELEASE_RESULT":
             work = await session.get(AutoBinWork, record_id)
             if work is None:
@@ -668,7 +707,7 @@ class SmtAutoService(AutoTaskService):
                     session, work_line_id=line_id, arrival_id=record_id, now_ms=now_ms
                 )
                 await self.roller.original_record(
-                    session, "bin_passage", record_id, for_update=True
+                    session, "bin_passage", record_id, for_update=True, nowait=nowait
                 )
                 await self.roller.advance(session, RollerWorkRef(kind, record_id))
                 return state
@@ -678,7 +717,9 @@ class SmtAutoService(AutoTaskService):
                 self.dispatch,
                 line_id,
                 roller=self.roller,
-                task_id=original.get("scope_id") if original.get("scope_kind") == "TASK" else None,
+                task_id=original["scope_id"]
+                if original.get("scope_kind") == "TASK" or original.get("purpose") == "SUPPLY"
+                else None,
                 include_job_ids=(job_id,) if job_id else (),
                 nowait=nowait,
             )

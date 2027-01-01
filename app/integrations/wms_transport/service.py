@@ -13,6 +13,7 @@ from app.models.transport import TransportTask
 from app.reliable import MessageDraft, Outbox
 from app.reliable.config import parse_reliable_config, target_config_hint, targets_for_protocol
 from app.reliable.lifecycle import ensure_savepoint_transaction
+from app.transactions import retry_value
 
 from .acceptance import SubmissionAcceptance, get_submission_acceptance
 from .adapter import ADAPTERS
@@ -277,11 +278,13 @@ class TransportService:
         existing = await session.scalar(query)
         if existing is not None:
             return await self._existing_scoped(session, existing, digest, scope)
-        now = self.clock()
+        key = ("transport", self.owner_domain, client_request_id, digest, cycle_id)
+        now = retry_value(session, (key, "time"), self.clock)
         timestamp = timestamp_ms(now)
         new_id = self.uuid7 or (lambda: uuid7(now))
-        operation_id = str(new_id())
-        task_id = "transport-" + str(new_id())
+        operation_id, task_id = retry_value(
+            session, key, lambda: (str(new_id()), "transport-" + str(new_id()))
+        )
         raw = freeze_request(operation_id, task_id, timestamp, data)
         dialect = session.get_bind().dialect.name
         insert = pg_insert if dialect == "postgresql" else sqlite_insert

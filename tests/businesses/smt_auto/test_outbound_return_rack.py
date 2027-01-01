@@ -51,13 +51,14 @@ async def test_return_face_pick_requires_recorded_correction_of_invalid_ready(
         reel_thickness=20,
         size_inch=13,
         reel_diameter=330,
+        detailMessage="peer metadata",
     )
     # Retained original evidence and the operational projection are both populated
     # on an ordinary response. Switch readers after saving these original facts.
     original_reply = (
         ready
         if correction == "valid_old"
-        else {**ready, "reel_thickness": None, "reel_diameter": None}
+        else {**ready, "reel_thickness": None, "reel_diameter": None, "detailMessage": "original"}
     )
     racks, member_id, _ = await return_face(host, ready=original_reply, consume=False)
     from sqlalchemy.ext.asyncio import async_sessionmaker
@@ -358,8 +359,8 @@ async def test_return_face_original_pick_and_final_target(outbound_host, next_mo
         assert await host.outbound.face_closed(session, member) is (next_mode == "NO_WORK")
 
 
-@pytest.mark.parametrize("consumed", [False, True])
-async def test_cancelled_return_face_drains_original_plan_without_new_pick(outbound_host, consumed):
+@pytest.mark.parametrize("stage", ["pending", "ready", "picked"])
+async def test_cancelled_return_face_drains_original_plan_without_new_pick(outbound_host, stage):
     from types import SimpleNamespace
 
     from app.businesses._components.sorting_task.contracts import Cancel
@@ -367,8 +368,22 @@ async def test_cancelled_return_face_drains_original_plan_without_new_pick(outbo
     from app.businesses.smt_auto.task_service import AutoTaskService
 
     host = outbound_host
-    _, member_id, plate_id = await return_face(host, consume=consumed)
+    _, member_id, plate_id = await return_face(host, consume=stage != "pending")
     service = SmtAutoService(host.dispatch.capabilities)
+    if stage == "picked":
+        async with host.factory.begin() as session:
+            plate = await host.outbound.advance(
+                session, work_line_id=1, plate_id=plate_id, now_ms=41
+            )
+            pick = plate.pick_command_code
+        await host.arm_result(pick, scan=True)
+        async with host.factory.begin() as session:
+            plate = await host.outbound.advance(
+                session, work_line_id=1, plate_id=plate_id, now_ms=42
+            )
+            original_ready = plate.grant_snapshot
+        await host.settle("outbound.return_rack.work_plan@v1", original_ready)
+
     async with host.factory.begin() as session:
         ctx = SimpleNamespace(
             session=session,
@@ -386,16 +401,19 @@ async def test_cancelled_return_face_drains_original_plan_without_new_pick(outbo
             ),
         )
     async with host.factory.begin() as session:
-        if not consumed:
+        if stage != "ready":
             assert member_id in await session.scalars(service._pending(46)["OUTBOUND_FACE"])
-            await host.outbound.work_plans.consume_return_face(
+            plan = await host.outbound.work_plans.consume_return_face(
                 session, work_line_id=1, member_id=member_id, now_ms=46
             )
+            assert not plan.unresolved
         member = await session.get(AutoOutboundSourceMember, member_id)
         original = await session.get(AutoOutboundDecisionRound, member.first_work_plan_round_id)
         assert member.status == "CANCELLED" and not original.unresolved
         assert member_id not in await session.scalars(service._pending(50)["OUTBOUND_FACE"])
-        if consumed:
+        if stage == "picked":
+            assert await session.scalar(select(func.count()).select_from(AutoOutboundPlate)) == 1
+        elif stage == "ready":
             plate = await session.get(AutoOutboundPlate, plate_id)
             assert plate.business_status == "CANCELLED" and not plate.pick_command_code
         else:

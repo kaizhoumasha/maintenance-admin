@@ -89,6 +89,7 @@ async def outbound_locator_closed(
         model.source_member_id == source_member_id,
         or_(
             model.source_closed_basis.is_not(None),
+            model.source_disposition == "CLOSE",
             and_(
                 model.source_member_id.is_not(None),
                 model.pick_consumed_at_ms.is_not(None),
@@ -287,7 +288,15 @@ class WorkPlans:
         return round_
 
     async def consume_bin(
-        self, session, *, work_line_id, arrival_id, now_ms, task_id=None, locked_bindings=None
+        self,
+        session,
+        *,
+        work_line_id,
+        arrival_id,
+        now_ms,
+        task_id=None,
+        locked_bindings=None,
+        drain_only=False,
     ):
         if locked_bindings is None:
             await self._lock_line(session, work_line_id, task_id=task_id)
@@ -360,6 +369,8 @@ class WorkPlans:
             return round_
         data = result.response_data
         recheck = not inbound and _invalid_bin_ready(data)
+        if drain_only and recheck:
+            return round_
         if not recheck:
             try:
                 data = (
@@ -378,6 +389,8 @@ class WorkPlans:
                 return round_
         if (
             not inbound
+            and not drain_only
+            and subject.cancelled_at_ms is None
             and not recheck
             and data["result"] == "READY"
             and await outbound_locator_closed(
@@ -408,15 +421,18 @@ class WorkPlans:
                 preparation_action_id=proof["preparation_action_id"],
             ):
                 return round_
+        # Preserve peer metadata in the grant, never in executable source parameters.
         round_.response_snapshot = {
             "http_status": 200,
             "code": "DECIDED",
             "timestamp": result.response_timestamp,
-            "data": data,
+            "data": result.response_data if not inbound and data["result"] == "READY" else data,
         }
         round_.response_recorded_at_ms = now_ms
         round_.consumed_at_ms = now_ms
         round_.unresolved = False
+        if drain_only:
+            return round_
         if subject.cancelled_at_ms is not None:
             subject.pending = bool(
                 subject.release_command_code and subject.release_consumed_at_ms is None
@@ -495,7 +511,7 @@ class WorkPlans:
                     source_preparation_action_id=proof["preparation_action_id"] if proof else None,
                     grant_kind="WORK_PLAN",
                     grant_round_id=round_.id,
-                    grant_snapshot=data,
+                    grant_snapshot=round_.response_snapshot["data"],
                     source_locator=locator,
                     source_params={
                         key: value
@@ -1164,7 +1180,10 @@ class WorkPlans:
         result = await self._invalid_first_rack_ready(session, previous)
         return (
             result is not None
-            and result.response_data == {**data, "reel_thickness": None, "reel_diameter": None}
+            and all(
+                result.response_data.get(key) == data.get(key)
+                for key in RackReady.model_fields.keys() - {"reel_thickness", "reel_diameter"}
+            )
             and await self.requests.has_decision_correction(
                 session,
                 original=result,
@@ -1252,22 +1271,26 @@ class WorkPlans:
             member.rack_face,
         ):
             return round_
-        if data["result"] == "READY" and await outbound_locator_closed(
-            session,
-            task_id=member.task_id,
-            bin_work_id=None,
-            source_member_id=member.id,
-            locator={
-                "type": "RACK_SLOT",
-                **{key: data[key] for key in ("rack_id", "rack_face", "slot_id")},
-            },
+        if (
+            member.withdrawn_at_ms is None
+            and data["result"] == "READY"
+            and await outbound_locator_closed(
+                session,
+                task_id=member.task_id,
+                bin_work_id=None,
+                source_member_id=member.id,
+                locator={
+                    "type": "RACK_SLOT",
+                    **{key: data[key] for key in ("rack_id", "rack_face", "slot_id")},
+                },
+            )
         ):
             return round_
         round_.response_snapshot = {
             "http_status": 200,
             "code": "DECIDED",
             "timestamp": result.response_timestamp,
-            "data": data,
+            "data": result.response_data if data["result"] == "READY" else data,
         }
         round_.response_recorded_at_ms = round_.consumed_at_ms = now_ms
         round_.unresolved = False
@@ -1292,7 +1315,7 @@ class WorkPlans:
                     source_preparation_action_id=round_.source_preparation_action_id,
                     grant_kind="WORK_PLAN",
                     grant_round_id=round_.id,
-                    grant_snapshot=data,
+                    grant_snapshot=round_.response_snapshot["data"],
                     source_locator={
                         "type": "RACK_SLOT",
                         **{key: data[key] for key in ("rack_id", "rack_face", "slot_id")},

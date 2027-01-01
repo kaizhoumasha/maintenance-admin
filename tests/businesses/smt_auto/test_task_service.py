@@ -150,7 +150,7 @@ async def test_cancel_task_is_transactional_and_idempotent(session):
 
 
 @pytest.mark.asyncio
-async def test_force_close_marks_pending_bin_for_ng_release(session):
+async def test_force_close_is_idempotent_and_stops_late_bins_without_authorizing_ng(session):
     service = AutoTaskService()
     issued = Issued(
         task_id="t-cancel-bin",
@@ -193,8 +193,10 @@ async def test_force_close_marks_pending_bin_for_ng_release(session):
     work = await session.scalar(
         select(AutoBinWork).where(AutoBinWork.arrival_id == "arrival-cancel-bin")
     )
-    assert work.terminal_basis == {"kind": "TASK_CANCELLED", "bin_route": "NG"}
-    assert work.pending is True
+    assert work.status == "CANCELLED" and not work.pending
+    assert work.terminal_basis is None and work.release_command_code is None
+    original_basis = work.cancel_basis
+    assert original_basis["reason"] == "manual"
 
     work.terminal_basis = {"kind": "NO_WORK"}
     second = AutoBinWork(
@@ -222,7 +224,9 @@ async def test_force_close_marks_pending_bin_for_ng_release(session):
         ),
     )
     assert work.terminal_basis == {"kind": "NO_WORK"}
-    assert second.terminal_basis == {"kind": "TASK_CANCELLED", "bin_route": "NG"}
+    assert work.cancel_basis == original_basis
+    assert second.status == "CANCELLED" and not second.pending
+    assert second.terminal_basis is None and second.release_command_code is None
 
 
 @pytest.mark.asyncio

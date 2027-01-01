@@ -24,7 +24,7 @@ from ._execution_facts import accepted_prepare
 from .archive import archive_guard
 from .intent import intent_id
 from .material_cancel import stop_materials
-from .material_models import SortingDecisionRound, TargetRack
+from .material_models import SortingDecisionRound, SortingRack, TargetRack
 from .models import (
     AutoBinWork,
     AutoInboundSourceMember,
@@ -62,77 +62,60 @@ class AutoTaskService:
             raise ValueError("task not found")
         if task.status == "COMPLETED":
             raise ValueError("completed task cannot be force closed")
-        pending_arrivals = await self._mark_cancelled_bins(session, task.task_id)
-        if task.status == "CANCELLED":
-            if self.roller is not None:
-                await self.roller.close_scope(
-                    session,
-                    ScopeRef(self.roller.context.domain, "TASK", request.task_id),
-                    reason="TASK_CANCELLED",
-                    preserve_bin_passage_ids=pending_arrivals,
-                )
+        already_closed = task.status == "CANCELLED"
+        now_ms = unix_ms(datetime.now(UTC))
+        basis = {"kind": "FORCE_CLOSE", "source": request.source, "reason": request.reason}
+        for rack in await session.scalars(
+            select(SortingRack)
+            .where(
+                SortingRack.task_id == task.task_id, SortingRack.status.in_(("PLANNED", "ACTIVE"))
+            )
+            .order_by(SortingRack.id)
+            .with_for_update()
+        ):
+            rack.status, rack.cancelled_at_ms, rack.cancel_basis = "CANCELLED", now_ms, basis
+            rack.pending = False
+        await self._stop_bins(session, task, now_ms, basis)
+        await stop_materials(session, task.task_id, now_ms, basis)
+        if already_closed:
             return {"task_id": task.task_id, "status": task.status, "idempotent": True}
-        await self._force_close_confirmation(session, task)
         task.status = "CANCELLED"
         task.cancel_reason = request.reason
-        await stop_materials(
-            session,
-            task.task_id,
-            unix_ms(datetime.now(UTC)),
-            {"kind": "FORCE_CLOSE", "source": request.source, "reason": request.reason},
-        )
         task.pending = True
         if self.roller is not None:
+            # Control requests and registered releases still own their original results.
+            retained = set(
+                await session.scalars(
+                    select(AutoTaskRequest.message_id).where(
+                        AutoTaskRequest.task_id == task.task_id, AutoTaskRequest.unresolved
+                    )
+                )
+            )
+            # A previous member withdrawal may already have cancelled the BIN.
+            pending_arrivals = tuple(
+                await session.scalars(
+                    select(AutoBinWork.arrival_id).where(
+                        AutoBinWork.task_id == task.task_id,
+                        AutoBinWork.release_command_code.is_not(None),
+                        AutoBinWork.release_consumed_at_ms.is_(None),
+                        AutoBinWork.arrival_id.is_not(None),
+                    )
+                )
+            )
+            for arrival_id in pending_arrivals:
+                release = await self.roller.get_scan2_release_result(session, arrival_id=arrival_id)
+                if release and release.message_id is not None:
+                    retained.add(release.message_id)
             await self.roller.close_scope(
                 session,
                 ScopeRef(self.roller.context.domain, "TASK", request.task_id),
                 reason="TASK_CANCELLED",
                 preserve_bin_passage_ids=pending_arrivals,
+                preserve_message_ids=tuple(retained),
             )
+        await self._force_close_confirmation(session, task)
         await session.flush()
         return {"task_id": task.task_id, "status": task.status, "idempotent": False}
-
-    async def _mark_cancelled_bins(self, session, task_id):
-        now_ms = unix_ms(datetime.now(UTC))
-        arrival_ids = []
-        works = await session.scalars(
-            select(AutoBinWork)
-            .where(
-                AutoBinWork.task_id == task_id,
-                AutoBinWork.pending.is_(True),
-            )
-            .with_for_update()
-        )
-        for work in works:
-            basis = work.terminal_basis
-            if basis is not None and basis.get("kind") != "TASK_CANCELLED":
-                continue
-            if basis is None:
-                work.terminal_basis = {"kind": "TASK_CANCELLED", "bin_route": "NG"}
-                work.terminal_at_ms = now_ms
-            if work.release_command_code is None and work.release_consumed_at_ms is None:
-                arrival_ids.append(work.arrival_id)
-            if self.roller is not None:
-                try:
-                    passage = await self.roller.original_record(
-                        session, "bin_passage", work.arrival_id, for_update=True
-                    )
-                except ValueError:
-                    passage = None
-                if (
-                    passage
-                    and passage["closed_at"] is not None
-                    and passage["close_reason"] == "TASK_CANCELLED"
-                    and passage["release_command_code"] is None
-                ):
-                    await self.roller.repository(work.work_line_id).update(
-                        session,
-                        "bin_passage",
-                        passage["id"],
-                        closed_at=None,
-                        close_reason=None,
-                    )
-        return tuple(arrival_ids)
 
     async def _force_close_confirmation(self, session, task):
         if not self.wms:
@@ -565,7 +548,7 @@ class AutoTaskService:
             )
             ctx.session.add(self._input_row(ctx, task, payload))
             basis = {"kind": "TASK", "operation_id": ctx.operation_id}
-            await self._stop_bins(ctx, task, basis)
+            await self._stop_bins(ctx.session, task, ctx.timestamp, basis)
             await stop_materials(ctx.session, task.task_id, ctx.timestamp, basis)
             return Accepted()
         if payload.cancel_scope != "PLAN_MEMBERS":
@@ -604,24 +587,25 @@ class AutoTaskService:
                 member.status, member.cancel_basis, member.pending = "CANCELLED", basis, False
                 cancelled.append(member.id)
         if cancelled:
-            await self._stop_bins(ctx, task, basis, rack_ids=cancelled)
+            await self._stop_bins(ctx.session, task, ctx.timestamp, basis, rack_ids=cancelled)
             await stop_materials(
                 ctx.session, task.task_id, ctx.timestamp, basis, rack_ids=cancelled
             )
         await self._supply_change(ctx.session, task, row, withdrawn=tuple(withdrawn))
         return Accepted()
 
-    async def _stop_bins(self, ctx, task, basis, *, rack_ids=None):
+    async def _stop_bins(self, session, task, now_ms, basis, *, rack_ids=None):
         has_plan = (
             select(SortingDecisionRound.id)
             .where(
                 SortingDecisionRound.task_id == task.task_id,
                 SortingDecisionRound.sorting_bin_id == AutoBinWork.id,
+                SortingDecisionRound.purpose == "WORK_PLAN",
                 SortingDecisionRound.unresolved,
             )
             .exists()
         )
-        rows = await ctx.session.execute(
+        rows = await session.execute(
             select(AutoBinWork, has_plan)
             .where(
                 AutoBinWork.task_id == task.task_id,
@@ -634,7 +618,7 @@ class AutoTaskService:
         for work, unresolved in rows:
             work.status, work.cancelled_at_ms, work.cancel_basis = (
                 "CANCELLED",
-                ctx.timestamp,
+                now_ms,
                 basis,
             )
             work.pending = bool(

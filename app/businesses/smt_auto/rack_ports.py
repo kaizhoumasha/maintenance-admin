@@ -427,7 +427,7 @@ class AutoRackPorts:
                 "AUTO_OUTBOUND_RETURN",
                 "AUTO_OUTBOUND_TARGET",
             ):
-                demand, handoff = "NONE", "CLEAR"
+                demand = "NONE"
         return PointDemand(point, demand, coverage), DirectHandoff(point, handoff, coverage)
 
     @staticmethod
@@ -496,7 +496,9 @@ class AutoRackPorts:
             ):
                 return None
         else:
-            if row.source_arrival_snapshot.get("pending_platform_scan"):
+            if row.parent_cancelled_at_ms is not None or row.source_arrival_snapshot.get(
+                "pending_platform_scan"
+            ):
                 return None
             round_ = (
                 await session.get(

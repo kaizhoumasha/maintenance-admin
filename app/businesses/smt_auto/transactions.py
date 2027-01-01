@@ -72,7 +72,6 @@ class AutoS1Transactions:
                                     "OUTBOUND_REPORT",
                                     "SCAN2_RELEASE",
                                     "BIN_RELEASE_RESULT",
-                                    "ARCHIVE",
                                 }
                                 else "SERIALIZABLE"
                             }

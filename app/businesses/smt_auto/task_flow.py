@@ -132,7 +132,7 @@ def supply_member_closed(member, facts, inputs):
     ):
         return False
     return facts[0].feed_complete or (
-        facts[0].fed_bin_count == 0 and supply_member_cancelled(member, inputs)
+        facts[0].fed_bin_count is not None and supply_member_cancelled(member, inputs)
     )
 
 
@@ -160,6 +160,8 @@ class TaskFlow:
         result = []
         for row in rows:
             if arrival_id is not None and row.arrival_id != arrival_id:
+                continue
+            if row.cancelled_at_ms is not None and not row.release_command_code:
                 continue
             if not await self._bin_terminal(
                 session, row, for_release=True
@@ -194,6 +196,7 @@ class TaskFlow:
             or view.device_code != work.device_code
             or view.status != "SUCCEEDED"
             or view.hold_reason
+            or view.needs_reconciliation
             or view.result is None
         ):
             return None
@@ -231,11 +234,6 @@ class TaskFlow:
             or task.business_type != work.business_type
         ):
             return False
-        if (
-            task.status == "CANCELLED"
-            and (work.terminal_basis or {}).get("kind") == "TASK_CANCELLED"
-        ):
-            return True
         if work.cancelled_at_ms is not None:
             return bool(
                 work.status == "CANCELLED" and work.cancel_basis and work.release_command_code
@@ -744,13 +742,30 @@ class TaskFlow:
             facts = [p for p in progress if p.source == source]
             if not supply_member_closed(member, facts, inputs):
                 return None
-        bins = tuple(
-            await session.scalars(
-                select(AutoBinWork)
-                .where(AutoBinWork.task_id == task.task_id, AutoBinWork.arrival_id.is_not(None))
-                .order_by(AutoBinWork.id)
+        cancelled_faces = {m.id: m for m in supplies if supply_member_cancelled(m, inputs)}
+        fed = {p.source: set(p.fed_bin_codes) for p in progress}
+        bins = []
+        for work in await session.scalars(
+            select(AutoBinWork)
+            .where(
+                AutoBinWork.task_id == task.task_id,
+                AutoBinWork.arrival_id.is_not(None) | (AutoBinWork.status == "CANCELLED"),
             )
-        )
+            .order_by(AutoBinWork.id)
+        ):
+            if work.status == "CANCELLED" and not work.release_command_code:
+                member = cancelled_faces.get(work.sorting_rack_id)
+                if (
+                    member is not None
+                    and (work.cancel_basis or {}).get("input_id") == member.withdrawn_by_input_id
+                ):
+                    # Count only proven deliveries. A late SCAN2 must not change the confirmation.
+                    source = SourceFaceRef(member.plan_revision, member.rack_id, member.rack_face)
+                    if work.bin_code not in fed.get(source, ()):
+                        continue
+                elif work.arrival_id is None:
+                    continue
+            bins.append(work)
         bypasses = await supply_bypass_evidence(
             self.roller,
             session,
@@ -842,7 +857,7 @@ class TaskFlow:
             basis["supply_bypasses"] = bypasses
         # Keep already-saved Result-based confirmations recoverable across this change.
         legacy = {**basis, "bins": [[b.id, b.release_result_ref] for b in bins]}
-        if task.confirmation_basis == legacy:
+        if task.confirmation_basis == legacy and legacy != basis:
             for work in bins:
                 if not await self._released(session, work):
                     return None
@@ -853,7 +868,10 @@ class TaskFlow:
         bins = tuple(
             await session.scalars(
                 select(AutoBinWork).where(
-                    AutoBinWork.task_id == task.task_id, AutoBinWork.arrival_id.is_not(None)
+                    AutoBinWork.task_id == task.task_id,
+                    AutoBinWork.arrival_id.is_not(None),
+                    AutoBinWork.cancelled_at_ms.is_(None)
+                    | AutoBinWork.release_command_code.is_not(None),
                 )
             )
         )
@@ -1024,13 +1042,18 @@ class TaskFlow:
                 and task.status != "CANCELLED"
             ):
                 return "CONFIRMING"
+            snapshot = {
+                "http_status": result.http_status,
+                "code": result.response_code,
+                "timestamp": result.response_timestamp,
+                "data": result.response_data,
+            }
+            if original.response_snapshot is not None and original.response_snapshot != snapshot:
+                return "CONFLICT"
+            original.response_snapshot = snapshot
+            if original.response_recorded_at_ms is None:
+                original.response_recorded_at_ms = now_ms
             if task.status == "CANCELLED":
-                original.response_snapshot = {
-                    "http_status": result.http_status,
-                    "code": result.response_code,
-                    "timestamp": result.response_timestamp,
-                    "data": result.response_data,
-                }
                 original.completion_result = decision.model_dump(exclude_none=True)
                 original.consumed_at_ms = now_ms
                 original.unresolved = False
@@ -1041,20 +1064,13 @@ class TaskFlow:
                 )
                 await session.flush()
                 return task.status
-            original.response_snapshot = {
-                "http_status": result.http_status,
-                "code": result.response_code,
-                "timestamp": result.response_timestamp,
-                "data": result.response_data,
-            }
-            if original.response_recorded_at_ms is None:
-                original.response_recorded_at_ms = now_ms
             basis = await self._obligation_basis(session, task, now_ms)
             if decision.result == "COMPLETED":
                 if basis is None or basis != task.confirmation_basis:
                     return "CONFLICT"
-                # Member obligations and the original confirmation were both verified
-                # above. RackDispatch retains its independent departure obligation.
+                # Keep the same confirmation until the tail release has real success evidence.
+                if await self._released_bins(session, task) is None:
+                    return "CONFIRMING"
                 for rack in await session.scalars(
                     select(SortingRack)
                     .where(
@@ -1176,10 +1192,16 @@ class TaskFlow:
                 or work.association != "TASK"
             ):
                 continue
+            if work.cancelled_at_ms is not None:
+                continue
             work.production_hold_reason = None
             await session.flush()
             first = await self.work_plans.start_bin(
-                session, work_line_id=task.work_line_id, arrival_id=work.arrival_id, now_ms=now_ms
+                session,
+                task_id=task.task_id,
+                work_line_id=task.work_line_id,
+                arrival_id=work.arrival_id,
+                now_ms=now_ms,
             )
             if first is None:
                 work.production_hold_reason = "CONFIRMATION_PENDING"

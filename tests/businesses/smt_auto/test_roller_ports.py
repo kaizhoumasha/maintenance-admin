@@ -158,6 +158,7 @@ async def test_missing_successor_is_unknown_and_confirmation_hold_is_distinct(ho
         )
         work = await session.scalar(select(AutoBinWork))
         assert work.production_hold_reason == "CONFIRMATION_PENDING" and work.pending
+        assert work.plan_revision == (await session.get(AutoTask, "t1")).plan_revision
 
 
 @pytest.mark.asyncio

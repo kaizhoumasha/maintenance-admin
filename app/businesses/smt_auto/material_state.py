@@ -149,8 +149,10 @@ def finish_cancel(material, now_ms, *, unresolved=False):
         return
     if material.business_status != "OPEN":
         return
+    notify = (material.source_arrival_snapshot or {}).get("exception_notify")
     material.pending = bool(
         unresolved
+        or (notify and notify.get("consumed_at_ms") is None)
         or (material.pick_command_code and material.pick_consumed_at_ms is None)
         or (material.put_command_code and material.put_consumed_at_ms is None)
         or (material.report_message_id and material.report_consumed_at_ms is None)
