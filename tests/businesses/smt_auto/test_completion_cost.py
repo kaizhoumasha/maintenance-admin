@@ -36,7 +36,12 @@ async def test_completion_stops_at_first_definite_blocker(decided_outbound, bloc
         if blocker != "bin":
             work.release_decided_at_ms = 51
         if blocker != "round":
-            decision.unresolved = False
+            for original in await session.scalars(
+                select(AutoOutboundDecisionRound).where(
+                    AutoOutboundDecisionRound.task_id == "t", AutoOutboundDecisionRound.unresolved
+                )
+            ):
+                original.unresolved = False
         if blocker != "report":
             plate.report_consumed_at_ms = 52
         history = range(1000, 1499 if blocker == "bin" else 1001)
@@ -46,14 +51,14 @@ async def test_completion_stops_at_first_definite_blocker(decided_outbound, bloc
                 dict(
                     id=i,
                     task_id="t",
-                    bin_work_id=work.id,
+                    sorting_bin_id=work.id,
                     purpose="WORK_PLAN",
                     stage_key="history",
                     round_no=i,
                     operation="outbound.bin.work_plan@v1",
                     operation_id=f"history-{i}",
                     message_id=i,
-                    request_data={},
+                    request_snapshot={},
                     unresolved=False,
                 )
                 for i in history
@@ -64,11 +69,24 @@ async def test_completion_stops_at_first_definite_blocker(decided_outbound, bloc
             [
                 dict(
                     task_id="t",
-                    bin_work_id=work.id,
-                    grant_kind="READY",
+                    sorting_bin_id=work.id,
+                    grant_kind="WORK_PLAN",
+                    grant_operation_id=f"history-{i}",
+                    work_line_id=1,
+                    workline_code="AUTO",
+                    task_type="AUTO",
+                    plan_revision=1,
                     grant_round_id=i,
                     grant_snapshot={},
-                    source_locator={},
+                    source_locator_snapshot={
+                        "type": "BIN_CELL",
+                        "bin_code": work.bin_code,
+                        "cell_id": "B1",
+                    },
+                    flow_kind="OUTBOUND_BIN",
+                    source_kind="BIN_CELL",
+                    source_bin_code=work.bin_code,
+                    source_cell_id="B1",
                     source_params={},
                     source_arrival_snapshot={},
                     pick_call_key=f"history-{i}",

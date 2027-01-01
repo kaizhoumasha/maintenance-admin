@@ -343,7 +343,8 @@ async def test_return_face_original_pick_and_final_target(outbound_host, next_mo
         assert (successor is not None) is (next_mode == "valid")
         if successor is not None:
             await host.outbound.advance(session, work_line_id=1, plate_id=successor.id, now_ms=72)
-            assert successor.pick_command_code is None
+            assert successor.pick_command_code and successor.pick_command_code != put_code
+            assert successor.flow_kind == "OUTBOUND_RACKSLOT" and successor.sorting_bin_id is None
     assert (await host.arm_result(put_code)).status_code == 200
     async with host.factory.begin() as session:
         await host.outbound.advance(session, work_line_id=1, plate_id=plate_id, now_ms=80)
@@ -353,3 +354,48 @@ async def test_return_face_original_pick_and_final_target(outbound_host, next_mo
         member = await session.get(AutoOutboundSourceMember, member_id)
         assert await host.outbound.closed(session, plate)
         assert await host.outbound.face_closed(session, member) is (next_mode == "NO_WORK")
+
+
+@pytest.mark.parametrize("consumed", [False, True])
+async def test_cancelled_return_face_drains_original_plan_without_new_pick(outbound_host, consumed):
+    from types import SimpleNamespace
+
+    from app.businesses._components.sorting_task.contracts import Cancel
+    from app.businesses.smt_auto.service import SmtAutoService
+    from app.businesses.smt_auto.task_service import AutoTaskService
+
+    host = outbound_host
+    _, member_id, plate_id = await return_face(host, consume=consumed)
+    service = SmtAutoService(host.dispatch.capabilities)
+    async with host.factory.begin() as session:
+        ctx = SimpleNamespace(
+            session=session,
+            operation="sorting.task.cancel@v1",
+            operation_id="stop",
+            timestamp=45,
+            parsed={},
+        )
+        await AutoTaskService().accept_task_cancel(
+            ctx,
+            Cancel(
+                task_id="t",
+                cancel_scope="PLAN_MEMBERS",
+                direct_pick_sources=[dict(plan_revision=1, rack_id="return", rack_face="A")],
+            ),
+        )
+    async with host.factory.begin() as session:
+        if not consumed:
+            assert member_id in await session.scalars(service._pending(46)["OUTBOUND_FACE"])
+            await host.outbound.work_plans.consume_return_face(
+                session, work_line_id=1, member_id=member_id, now_ms=46
+            )
+        member = await session.get(AutoOutboundSourceMember, member_id)
+        original = await session.get(AutoOutboundDecisionRound, member.first_work_plan_round_id)
+        assert member.status == "CANCELLED" and not original.unresolved
+        assert member_id not in await session.scalars(service._pending(50)["OUTBOUND_FACE"])
+        if consumed:
+            plate = await session.get(AutoOutboundPlate, plate_id)
+            assert plate.business_status == "CANCELLED" and not plate.pick_command_code
+        else:
+            assert not await session.scalar(select(AutoOutboundPlate))
+        assert await host.outbound.source_clear(session, job_id=member.rack_job_id)

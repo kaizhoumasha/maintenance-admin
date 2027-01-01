@@ -401,3 +401,67 @@ async def test_new_current_task_never_steals_same_bin_original_responsibility(ho
         work = await session.scalar(select(AutoBinWork).where(AutoBinWork.arrival_id == "fresh"))
         assert work.task_id == "t1" and work.production_hold_reason == "ORIGINAL_INPROCESS"
         assert work.exception_basis["observed_current_task_id"] == "new"
+
+
+async def test_batch_is_idempotent_and_scan_binds_original_assignment(host):
+    from app.businesses._components.sorting_task.contracts import PlanDelta
+    from app.businesses.smt_auto.task_service import AutoTaskService
+    from app.integrations.wms_callback import CallbackContext
+
+    async with host.factory.begin() as session:
+        await prepare(session, 1)
+        delta = PlanDelta(
+            task_id="t1",
+            plan_revision=1,
+            added_bin_source_racks=[{"rack_id": "R1", "rack_face": ["A"]}],
+        )
+        ctx = CallbackContext(
+            session,
+            1,
+            "p",
+            100,
+            delta.model_dump(mode="json"),
+            operation="sorting.task.plan_delta@v1",
+        )
+        await AutoTaskService(roller=host.roller).accept_task_plan_delta(ctx, delta)
+        assert not list(await session.scalars(select(AutoBinWork)))
+        member = dict(
+            bin_code="A000000001",
+            source_locator=dict(type="RACK_BIN_SLOT", rack_id="R1", rack_face="A", slot_id="S1"),
+        )
+        for _ in range(2):
+            await host.ports.accept_inbound_batch(
+                session,
+                task_id="t1",
+                work_line_id=1,
+                source=SourceFaceRef(1, "R1", "A"),
+                operation_id="op",
+                members=[member],
+            )
+        (work,) = list(await session.scalars(select(AutoBinWork)))
+        assert work.status == "PENDING" and work.arrival_id is None and not work.pending
+        arrival = Scan2Arrival("arrival", 1, "SCAN2", "A000000001-C", "A000000001", 101)
+        await host.ports.accept_scan2(SimpleNamespace(session=session), arrival)
+        assert work.status == "AT_SCAN2" and work.arrival_id == "arrival"
+        assert work.inbound_batch_operation_id == "op" and work.plan_revision == 1
+        assert work.inbound_snapshot == member and work.pending
+        assert list(await session.scalars(select(AutoBinWork))) == [work]
+
+
+async def test_second_scan_at_same_direct_bin_revision_reuses_member_after_release(host):
+    async with host.factory.begin() as session:
+        await prepare(session, 1)
+        arrival = Scan2Arrival("first", 1, "SCAN2", "A000000001-C", "A000000001", 1)
+        ctx = SimpleNamespace(session=session)
+        await host.ports.accept_scan2(ctx, arrival)
+        original = await session.scalar(select(AutoBinWork))
+        original.release_consumed_at_ms = 2
+        original.release_command_code = "release1"
+        original.release_result_ref = "result1"
+        original.pending = False
+        original.status = "COMPLETED"
+        await session.flush()
+        repeated = replace(arrival, arrival_id="repeat", scanned_at=3)
+        assert await host.ports.accept_scan2(ctx, repeated) == "first"
+        assert list(await session.scalars(select(AutoBinWork))) == [original]
+        assert original.status == "COMPLETED" and original.scanned_at == 1

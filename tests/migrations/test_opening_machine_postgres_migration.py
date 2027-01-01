@@ -1,5 +1,7 @@
 from uuid import uuid4
 
+from alembic.config import Config
+from alembic.script import ScriptDirectory
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import create_async_engine
@@ -61,7 +63,7 @@ async def test_opening_machine_postgres_migrates_from_baseline_to_head(pg_url):
                     await connection.scalar(
                         text("SELECT version_num FROM enterprise_backend.alembic_version")
                     )
-                    == "om_wait_reason_20261227"
+                    == ScriptDirectory.from_config(Config("alembic.ini")).get_current_head()
                 )
                 task_columns = set(
                     (
@@ -131,7 +133,7 @@ async def test_opening_machine_sqlite_migration_matches_final_contract(tmp_path)
     try:
         async with engine.connect() as connection:
             assert await connection.scalar(text("SELECT version_num FROM alembic_version")) == (
-                "om_wait_reason_20261227"
+                ScriptDirectory.from_config(Config("alembic.ini")).get_current_head()
             )
             columns = set(
                 (

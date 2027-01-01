@@ -45,14 +45,44 @@ class NeedsExceptionHandling(Exception):
 
 
 async def observe_arm_result(ecs, session, plate, phase, *, owner):
+    if getattr(plate, f"{phase}_consumed_at_ms") is not None:
+        return
     view = await ecs.get_by_call(session, owner=owner, call_key=getattr(plate, f"{phase}_call_key"))
+    snapshot = (
+        plate.target_snapshot
+        if phase == "put" and plate.flow_kind == "PUTAWAY"
+        else plate.source_arrival_snapshot
+    )
+    command = (snapshot or {}).get(f"{phase}_command", {})
     if (
         view is None
         or view.command_code != getattr(plate, f"{phase}_command_code")
-        or view.result is None
+        or view.device_code != command.get("device_code")
+        or view.task_type != "PICK_AND_PUT"
     ):
         return
+    if view.result is None:
+        if view.status == "UNKNOWN" or view.hold_reason or view.needs_reconciliation:
+            setattr(plate, f"{phase}_state", "UNKNOWN")
+            plate.execution_state = "UNKNOWN"
+        elif view.ack_received:
+            setattr(plate, f"{phase}_state", "SENT")
+        return
     result = ResultEnvelope.model_validate(view.result).model_dump()
+    if (
+        result["command_code"] != view.command_code
+        or result["device_code"] != view.device_code
+        or view.hold_reason
+        or (view.status, result["result"]) not in (("SUCCEEDED", "SUCCESS"), ("FAILED", "FAILED"))
+    ):
+        return
+    if view.status == "FAILED":
+        setattr(plate, f"{phase}_state", "FAILED")
+        plate.execution_state = "FAILED"
+        plate.physical_failure_code = (result.get("error_detail") or {}).get("code") or result[
+            "data"
+        ].get("pick_and_put_result")
+        plate.physical_failure_basis = result
     setattr(plate, f"{phase}_result_snapshot", result)
     setattr(plate, f"{phase}_result_ref", canonical_digest(result))
 
@@ -131,3 +161,35 @@ async def arrival_is_open(roller, session, work):
         and original.get("scan2_event_id") is not None
         and original.get("release_command_code") is None
     )
+
+
+async def read_movement_report(requests, session, plate, operation, *, consuming=False):
+    report = await requests.get_result(
+        session,
+        message_id=plate.report_message_id,
+        operation=operation,
+        operation_id=plate.report_operation_id,
+    )
+    identity = (report.message_id, report.operation, report.operation_id)
+    if identity != (
+        plate.report_message_id,
+        operation,
+        plate.report_operation_id,
+    ) or report.availability in ("IDENTITY_MISMATCH", "INVALID"):
+        if consuming:
+            plate.report_state = "CONFLICT"
+            plate.review_reason = "REPORT_IDENTITY_CONFLICT"
+            plate.business_status = "REVIEW"
+            plate.pending = False
+        return None
+    if (
+        report.availability == "FOUND"
+        and report.response_state == "VALID"
+        and report.http_status == 200
+        and report.response_code in ("RECORDED", "DUPLICATE")
+        and report.response_data == {}
+    ):
+        return report
+    if consuming and (report.delivery_terminal or report.delivery_uncertain):
+        plate.report_state = "UNKNOWN"
+    return None

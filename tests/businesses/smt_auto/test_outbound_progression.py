@@ -187,7 +187,7 @@ async def test_arm01_picks_before_material_decide_supplies_target(decided_outbou
         assert plate.target_rack_job_id == job.id
 
 
-async def test_final_decision_put_and_work_plan_roll_back_together(decided_outbound):
+async def test_final_decision_rollback_preserves_already_requested_work_plan(decided_outbound):
     host = decided_outbound
     await host.settle(
         "outbound.bin.material.decide@v1",
@@ -220,7 +220,7 @@ async def test_final_decision_put_and_work_plan_roll_back_together(decided_outbo
         plate = await session.get(AutoOutboundPlate, host.plate_id)
         assert plate.put_command_code is None
         assert plate.final_decision_round_id is None
-        assert await session.scalar(rounds) == 1
+        assert await session.scalar(rounds) == 2
         assert await session.scalar(select(func.count()).select_from(EcsCommand)) == 1
         await host.outbound.advance(session, work_line_id=1, plate_id=host.plate_id, now_ms=70)
         assert plate.put_command_code

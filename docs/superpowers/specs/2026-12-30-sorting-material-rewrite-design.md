@@ -1,6 +1,6 @@
 # SMT-AUTO sorting material 全面重构 SPEC
 
-**状态**：设计冻结，暂不编码
+**状态**　SMT-AUTO 执行模型已进入实施，尚未切换联调环境
 **日期**：2026-12-30
 **适用范围**：SMT-AUTO 入库、出库 BIN、出库 RackSlot 以及货架面、BIN、物料执行链路
 **实施方式**：全新 schema 和全新业务实现，不兼容旧业务表和旧任务
@@ -183,7 +183,11 @@ JSON 只用于以下内容。
 
 ## 6. 目标数据模型
 
-以下为新 schema 的业务表。每张表另有 `created_at`、`updated_at` 和数据库生成的审计时间列。时间字段使用 UTC Unix milliseconds 或带时区的 UTC timestamp，项目实现时选定一种并保持全库一致。
+本节描述业务字段。PostgreSQL 首版物理结构以 [冻结的建表 SQL](../../../migrations/sorting_materials_v1.sql) 为准，事件时间使用 UTC Unix 毫秒。
+
+- 任务继续使用 AUTO 和 MANUAL 共享的 `sorting_task`。下文的 `sorting_tasks` 表示逻辑任务，AUTO 明细引用 `sorting_task.auto_task_id`。按 task 和 purpose 查找 prepare、completion 请求，不在共享表增加反向引用。
+- 本地输入与请求的物理主键名为 `id`。本地主键和相应外键使用整数，延续内部调度、归档和事件引用。WMS operation、ECS command 的外部身份、字段名和类型保持不变。
+- 六张新表替换旧 AUTO 明细。代码中入库、出库的类型化 ORM 类映射到同一张物料表和同一张决定轮次表。MANUAL 的独立明细和外部交互证据仍由原模块管理。
 
 ### 6.1 `sorting_tasks`
 
@@ -203,8 +207,8 @@ JSON 只用于以下内容。
 | `issued_operation_id` | varchar(200) | 否 | 原始 issued operation identity |
 | `issued_at_ms` | bigint | 否 | task issued 事实时间 |
 | `issued_snapshot` | jsonb | 否 | 原始任务准入快照 |
-| `prepare_request_id` | uuid FK | 是 | `sorting.task.prepare` 请求引用 |
-| `completion_request_id` | uuid FK | 是 | `sorting.task.completion_confirm` 请求引用 |
+| `prepare_request_id` | integer FK | 是 | `sorting.task.prepare` 请求引用 |
+| `completion_request_id` | integer FK | 是 | `sorting.task.completion_confirm` 请求引用 |
 | `not_before_ms` | bigint | 是 | WMS 允许开始执行的最早时间 |
 | `prepare_accepted_at_ms` | bigint | 是 | prepare 成功事实时间 |
 | `confirmation_next_check_at_ms` | bigint | 是 | completion confirm 下一次检查时间 |
@@ -234,7 +238,7 @@ JSON 只用于以下内容。
 
 | 字段 | 类型 | 空值 | 说明 |
 |---|---|---|---|
-| `input_id` | uuid PK | 否 | 本地输入身份 |
+| `input_id` | integer PK | 否 | 本地输入身份 |
 | `task_id` | varchar(100) FK | 否 | 所属 task |
 | `operation` | varchar(128) | 否 | `sorting.task.issued@v1`、`sorting.task.queue_changed@v1`、`sorting.task.plan_delta@v1` 或 `sorting.task.cancel@v1` |
 | `operation_id` | varchar(200) | 否 | 原始 callback identity |
@@ -250,7 +254,7 @@ JSON 只用于以下内容。
 | `selector_snapshot` | jsonb | 是 | 精确取消 selector |
 | `response_snapshot` | jsonb | 是 | WMS callback 业务响应 |
 | `response_recorded_at_ms` | bigint | 是 | 响应保存时间 |
-| `canonical_input_id` | uuid FK | 是 | 重复输入指向首次 canonical input |
+| `canonical_input_id` | integer FK | 是 | 重复输入指向首次 canonical input |
 | `applied_at_ms` | bigint | 是 | 实际应用时间 |
 
 约束如下。
@@ -266,7 +270,7 @@ JSON 只用于以下内容。
 
 | 字段 | 类型 | 空值 | 说明 |
 |---|---|---|---|
-| `request_id` | uuid PK | 否 | 本地请求身份 |
+| `request_id` | integer PK | 否 | 本地请求身份 |
 | `task_id` | varchar(100) FK | 否 | 所属 task |
 | `purpose` | enum | 否 | `PREPARE` 或 `COMPLETION_CONFIRM` |
 | `operation` | varchar(128) | 否 | 原始 WMS operation |
@@ -299,10 +303,10 @@ JSON 只用于以下内容。
 
 | 字段 | 类型 | 空值 | 说明 |
 |---|---|---|---|
-| `rack_assignment_id` | uuid PK | 否 | 本地货架成员分配身份 |
+| `rack_assignment_id` | integer PK | 否 | 本地货架成员分配身份 |
 | `task_id` | varchar(100) FK | 否 | 所属任务 |
 | `plan_revision` | bigint | 否 | 计划版本 |
-| `plan_input_id` | uuid FK | 否 | 应用该成员的 `sorting_task_inputs` |
+| `plan_input_id` | integer FK | 否 | 应用该成员的 `sorting_task_inputs` |
 | `work_line_id` | bigint | 否 | 工作线身份快照 |
 | `workline_code` | varchar(100) | 否 | 工作线编码快照 |
 | `task_type` | varchar(32) | 否 | 任务类型快照 |
@@ -328,7 +332,7 @@ JSON 只用于以下内容。
 | `status` | enum | 否 | `PLANNED`、`ACTIVE`、`COMPLETED`、`CANCELLED`、`REVIEW` |
 | `arrived_at_ms` | bigint | 是 | 到位事实时间 |
 | `cancelled_at_ms` | bigint | 是 | 取消事实时间 |
-| `cancelled_by_input_id` | uuid FK | 是 | 精确取消输入 |
+| `cancelled_by_input_id` | integer FK | 是 | 精确取消输入 |
 | `cancel_basis` | jsonb | 是 | 取消来源和证据引用 |
 | `closed_at_ms` | bigint | 是 | 货架面业务收口时间 |
 | `completion_basis` | jsonb | 是 | 面级收口依据 |
@@ -354,13 +358,13 @@ JSON 只用于以下内容。
 
 | 字段 | 类型 | 空值 | 说明 |
 |---|---|---|---|
-| `sorting_bin_id` | uuid PK | 否 | BIN work 本地身份 |
+| `sorting_bin_id` | integer PK | 否 | BIN work 本地身份 |
 | `task_id` | varchar(100) FK | 是 | 已关联 task 的 BIN work。NO_TASK arrival 可以为空 |
 | `plan_revision` | bigint | 是 | 已关联 task 时的计划版本 |
 | `work_line_id` | bigint | 否 | 物理 arrival 所属工作线 |
 | `workline_code` | varchar(100) | 是 | 关联 task 的工作线编码快照，NO_TASK 可为空 |
 | `task_type` | varchar(32) | 是 | 关联 task 的任务类型快照，NO_TASK 可为空 |
-| `sorting_rack_id` | uuid FK | 是 | 来源货架面 |
+| `sorting_rack_id` | integer FK | 是 | 来源货架面 |
 | `arrival_id` | varchar(200) | 否 | BinRoller 原始 arrival identity |
 | `device_code` | varchar(100) | 否 | SCAN2 设备快照 |
 | `raw_bin_code` | varchar(100) | 否 | 设备原始箱码 |
@@ -411,7 +415,7 @@ JSON 只用于以下内容。
 
 | 字段 | 类型 | 空值 | 说明 |
 |---|---|---|---|
-| `material_id` | uuid PK | 否 | 本地物料 work 身份 |
+| `material_id` | integer PK | 否 | 本地物料 work 身份 |
 | `task_id` | varchar(100) FK | 否 | 所属任务 |
 | `work_line_id` | bigint | 否 | 工作线身份快照 |
 | `workline_code` | varchar(100) | 否 | 工作线编码快照 |
@@ -419,14 +423,13 @@ JSON 只用于以下内容。
 | `plan_revision` | bigint | 否 | 授权所属计划版本 |
 | `flow_kind` | enum | 否 | `PUTAWAY`、`OUTBOUND_BIN`、`OUTBOUND_RACKSLOT` |
 | `grant_kind` | enum | 否 | `WORK_PLAN`、`NEXT_SOURCE_ACTION`、`EMPTY_RETRY` |
-| `grant_round_id` | uuid FK | 否 | 产生授权的决定轮次 |
+| `grant_round_id` | integer FK | 否 | 产生授权的决定轮次 |
 | `grant_operation_id` | varchar(200) | 否 | 原 WMS operation identity |
 | `grant_snapshot` | jsonb | 否 | 完整授权快照 |
-| `authorized_by_material_id` | uuid FK | 是 | `NEXT_SOURCE_ACTION` 的父 material |
-| `source_assignment_id` | uuid FK | 是 | 来源货架成员 |
+| `authorized_by_material_id` | integer FK | 是 | `NEXT_SOURCE_ACTION` 的父 material |
 | `source_kind` | enum | 否 | `RACK_BIN_CELL`、`BIN_CELL`、`RACK_SLOT` |
-| `sorting_rack_id` | uuid FK | 是 | 来源货架面 |
-| `sorting_bin_id` | uuid FK | 是 | 来源 BIN work |
+| `sorting_rack_id` | integer FK | 是 | 来源货架面 |
+| `sorting_bin_id` | integer FK | 是 | 来源 BIN work |
 | `source_rack_id` | varchar(100) | 是 | 实际来源货架 |
 | `source_rack_face` | varchar(10) | 是 | 实际来源面 |
 | `source_slot_id` | varchar(100) | 是 | RackSlot 来源储位 |
@@ -460,8 +463,8 @@ JSON 只用于以下内容。
 | `scan_basis` | jsonb | 是 | 扫码来源和关联依据 |
 | `source_arrival_snapshot` | jsonb | 是 | 原始 PICK、设备和 arrival 关联快照 |
 | `decision_state` | enum | 否 | `NOT_REQUESTED`、`PENDING`、`WAITING`、`ACCEPTED`、`REJECTED`、`BARCODE_RESCAN` |
-| `current_decision_round_id` | uuid FK | 是 | 当前决定轮次 |
-| `final_decision_round_id` | uuid FK | 是 | 最终决定轮次 |
+| `current_decision_round_id` | integer FK | 是 | 当前决定轮次 |
+| `final_decision_round_id` | integer FK | 是 | 最终决定轮次 |
 | `decision_operation_id` | varchar(200) | 是 | 当前最终或原始 operation identity |
 | `decision_message_id` | varchar(200) | 是 | 平台 WMS message identity |
 | `decision_attempt_count` | integer | 否 | 决定请求轮数 |
@@ -478,7 +481,7 @@ JSON 只用于以下内容。
 | `next_source_action` | jsonb | 是 | putaway ACCEPT 返回的完整后继授权 |
 | `next_source_action_digest` | varchar(128) | 是 | 规范化内容摘要，用于幂等核对 |
 | `next_source_action_consumed_at_ms` | bigint | 是 | 后继授权消费时间 |
-| `next_source_material_id` | uuid FK | 是 | 由该授权创建的后继 material |
+| `next_source_material_id` | integer FK | 是 | 由该授权创建的后继 material |
 
 `next_source_action` 不是“建议”，而是一次性业务授权。后继 material 创建时必须完成以下步骤。
 
@@ -493,7 +496,7 @@ JSON 只用于以下内容。
 
 | 字段 | 类型 | 空值 | 说明 |
 |---|---|---|---|
-| `target_kind` | enum | 否 | `BIN_CELL`、`RACK_SLOT`、`NG_ZONE` |
+| `target_kind` | enum | 是 | 最终决定前为空。 `BIN_CELL`、`RACK_SLOT`、`NG_ZONE` |
 | `target_bin_code` | varchar(100) | 是 | putaway 正常目标 BIN |
 | `target_cell_id` | varchar(100) | 是 | putaway 正常目标 Cell |
 | `target_rack_id` | varchar(100) | 是 | 正常目标货架 |
@@ -546,7 +549,7 @@ ACK、command 创建、transport 创建、设备 online、预计到位都不能�
 | `report_required` | boolean | 否 | 是否必须向 WMS 报告 |
 | `report_state` | enum | 否 | `NOT_REQUIRED`、`PENDING`、`RECORDED`、`DUPLICATE`、`UNKNOWN`、`CONFLICT` |
 | `report_operation_id` | varchar(200) | 是 | report operation identity |
-| `report_message_id` | varchar(200) | 是 | report message identity |
+| `report_message_id` | bigint | 是 | report message identity |
 | `report_response_ref` | varchar(200) | 是 | WMS report 响应证据引用 |
 | `report_sent_at_ms` | bigint | 是 | report 发送时间 |
 | `report_consumed_at_ms` | bigint | 是 | report 结果消费时间 |
@@ -577,15 +580,7 @@ ACK、command 创建、transport 创建、设备 online、预计到位都不能�
 - `(task_id, report_state, pending, next_check_at_ms)`
 - `(flow_kind, execution_state, pick_state, put_state)`
 
-推荐唯一约束如下。
-
-```text
-UNIQUE(grant_round_id)
-UNIQUE(task_id, plan_revision, flow_kind, sorting_bin_id, source_bin_code, source_cell_id, scan_revision)
-UNIQUE(task_id, plan_revision, flow_kind, source_rack_id, source_rack_face, source_slot_id, scan_revision)
-```
-
-其中两组来源索引按 `flow_kind` 建立部分唯一索引，`PUTAWAY` 使用来源货架、BIN 和 cell 的完整 identity。不要使用一组包含多个可空列、依赖数据库 NULL 行为的万能唯一键。`grant_round_id` 是授权轮次的幂等边界，保证同一 READY 或 EMPTY_RETRY 授权不会生成两个 material。
+同一授权轮次只能生成一个工作项。数据库对 `grant_round_id` 和 `authorized_by_material_id` 分别设置唯一约束，保证同一 READY、EMPTY_RETRY 或 next_source_action 只能创建一个后继。同一格可连续取多盘，每个新 PICK 的扫码版本都可从 1 开始，所以来源位置和扫码版本仅用于检索，不能替代授权身份。
 
 ### 6.7 `sorting_decision_rounds`
 
@@ -593,13 +588,13 @@ UNIQUE(task_id, plan_revision, flow_kind, source_rack_id, source_rack_face, sour
 
 | 字段 | 类型 | 空值 | 说明 |
 |---|---|---|---|
-| `decision_round_id` | uuid PK | 否 | 本地决定轮次身份 |
+| `decision_round_id` | integer PK | 否 | 本地决定轮次身份 |
 | `task_id` | varchar(100) FK | 否 | 所属 task |
 | `purpose` | enum | 否 | `WORK_PLAN`、`EMPTY_DECIDE`、`MATERIAL_DECIDE` |
 | `subject_kind` | enum | 否 | `RACK_MEMBER`、`BIN` 或 `MATERIAL` |
-| `sorting_rack_id` | uuid FK | 是 | rack subject |
-| `sorting_bin_id` | uuid FK | 是 | BIN subject |
-| `material_id` | uuid FK | 是 | material subject |
+| `sorting_rack_id` | integer FK | 是 | rack subject |
+| `sorting_bin_id` | integer FK | 是 | BIN subject |
+| `material_id` | integer FK | 是 | material subject |
 | `flow_kind` | enum | 是 | `PUTAWAY`、`OUTBOUND_BIN`、`OUTBOUND_RACKSLOT` |
 | `stage_key` | varchar(200) | 否 | 同一主体的稳定阶段键 |
 | `round_no` | integer | 否 | 阶段轮次，从 1 开始 |
@@ -607,7 +602,7 @@ UNIQUE(task_id, plan_revision, flow_kind, source_rack_id, source_rack_face, sour
 | `operation` | varchar(128) | 否 | WMS operation 名称 |
 | `operation_id` | varchar(200) | 否 | WMS 请求 identity |
 | `message_id` | bigint | 否 | 平台 message identity |
-| `previous_round_id` | uuid FK | 是 | WAIT 或续问前一轮 |
+| `previous_round_id` | integer FK | 是 | WAIT 或续问前一轮 |
 | `request_snapshot` | jsonb | 否 | 完整 WMS 请求 |
 | `source_rack_bindings` | jsonb | 是 | 来源架与公共调度 action 的冻结关联 |
 | `response_snapshot` | jsonb | 是 | 完整 WMS 响应 |
@@ -942,12 +937,12 @@ PICK 与 PUT 使用不同的 command identity、`call_key` 和 evidence 引用�
 
 ### 12.1 外键
 
-- 所有 `sorting_task_inputs.task_id`、`sorting_task_requests.task_id`、`sorting_racks.task_id`、`sorting_bins.task_id`、`sorting_materials.task_id`、`sorting_decision_rounds.task_id` 外键指向 `sorting_tasks.task_id`。
-- `sorting_tasks.prepare_request_id` 和 `sorting_tasks.completion_request_id` 外键指向 `sorting_task_requests.request_id`。
-- `sorting_racks.plan_input_id`、`sorting_racks.cancelled_by_input_id` 外键指向 `sorting_task_inputs.input_id`。
+- 所有 `sorting_task_inputs.task_id`、`sorting_task_requests.task_id`、`sorting_racks.task_id`、`sorting_bins.task_id`、`sorting_materials.task_id`、`sorting_decision_rounds.task_id` 外键指向共享表的 `sorting_task.auto_task_id`。
+- 同一 task 和 purpose 只允许一个未决任务请求。
+- `sorting_racks.plan_input_id`、`sorting_racks.cancelled_by_input_id` 外键与 task_id 一起指向 `sorting_task_inputs(id, task_id)`。
 - `sorting_task_inputs.canonical_input_id` 外键指向自身。
 - `sorting_bins.sorting_rack_id` 外键指向 `sorting_racks.rack_assignment_id`。
-- `sorting_materials.source_assignment_id`、`sorting_materials.sorting_rack_id`、`sorting_materials.sorting_bin_id` 外键分别指向对应业务主体。
+- `sorting_materials.sorting_rack_id`、`sorting_materials.sorting_bin_id` 外键分别指向对应业务主体。
 - material 的 `authorized_by_material_id` 和 `next_source_material_id` 是同表自引用。
 - decision round 的 `sorting_rack_id`、`sorting_bin_id`、`material_id`、`previous_round_id` 使用外键。
 - 外部 ECS/WMS identity 不能直接作为数据库外键，使用不可变引用列并由平台证据查询验证。
@@ -958,16 +953,16 @@ PICK 与 PUT 使用不同的 command identity、`call_key` 和 evidence 引用�
 
 ## 13. 全新 schema 和旧数据清理方案
 
-本次没有兼容迁移。迁移目标是一个干净的新运行时。
+迁移 `sorting_materials_20261231` 只允许在空库执行。切换前须在旧库单独核实全部任务和在途证据，旧库核验通过后仍须新建目标库。迁移对目标库的共享任务表及十张旧 AUTO 表以 NOWAIT 加锁，任一表非空即失败，包含已完成或已取消的任务。禁用原地降级，回退时将旧应用和旧库一起恢复。迁移不自动检查另一台服务器上的旧库，也不会替现场清理数据。
 
 ### 13.1 发布步骤
 
 1. 停止旧 API、worker、beat，禁止旧代码继续写入。
 2. 对联调数据库做完整备份，并核对备份可读性。
-3. 只读核对当前所有 `sorting_tasks` 都处于 `COMPLETED` 或 `CANCELLED`，且 `pending=false`、没有未解决 task request、ECS/WMS/Transport evidence、RackDispatch action 或 BinRoller arrival。只要存在一个非终态或未解决外部义务，停止切换，不创建新 schema。
+3. 只读核对旧库当前所有 `sorting_task` 都处于 `COMPLETED` 或 `CANCELLED`，且 `pending=false`、没有未解决 task request、ECS/WMS/Transport evidence、RackDispatch action 或 BinRoller arrival。只要存在一个非终态或未解决外部义务，停止切换，不创建新 schema。
 4. 确认 callback receipt、reliable outbox、ECS Result、WMS response、Transport/RackDispatch evidence 已进入停机窗口，且没有仍需被旧进程消费的外部消息。
-5. 优先使用全新数据库或与旧数据完全隔离的新 schema。新 schema 只创建本 SPEC 的表和明确需要的外部 evidence 引用。
-6. 如果联调环境必须复用原数据库，只能执行带 owner scope、allowlist 和 retention hold 检查的清理脚本。`sorting_task`、callback receipt、reliable message、ECS/WMS/Transport evidence 等共享表禁止直接 `TRUNCATE`，禁止删除仍被任何未解决 command、result、report、RackDispatch action 或 retention hold 引用的行。
+5. 使用全新的目标数据库，禁止把旧库作为迁移目标。
+6. 保留旧库用于回退。`sorting_task`、callback receipt、reliable message、ECS/WMS/Transport evidence 等共享表禁止直接 `TRUNCATE`，禁止删除仍被任何未解决 command、result、report、RackDispatch action 或 retention hold 引用的行。
 7. 执行全新 Alembic migration，目标为唯一 head。清理脚本和 migration 必须在事务中先做前置计数、删除后计数和引用完整性检查，任一步失败都回滚并禁止启动新服务。
 8. 启动新 API、worker、beat。
 9. 检查 Alembic head、API `/ready`、worker ping、periodic wakeup lease 和 pending 扫描器。

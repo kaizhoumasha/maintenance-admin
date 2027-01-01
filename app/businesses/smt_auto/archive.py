@@ -301,7 +301,12 @@ class Archive:
         await session.execute(
             update(AutoInboundPlate)
             .where(AutoInboundPlate.task_id == task_id)
-            .values(final_decision_round_id=None)
+            .values(
+                final_decision_round_id=None,
+                current_decision_round_id=None,
+                next_source_material_id=None,
+                next_source_action_consumed_at_ms=None,
+            )
         )
         await session.execute(
             update(AutoTaskInput)

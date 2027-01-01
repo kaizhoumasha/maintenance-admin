@@ -17,6 +17,7 @@ from app.reliable import ScopeRef
 
 from ._execution_facts import plans_contiguous
 from .locking import lock_line
+from .material_state import cancelled_and_drained
 from .models import (
     AutoBinWork,
     AutoInboundDecisionRound,
@@ -36,15 +37,36 @@ from .work_plans import recorded_bin_recheck
 
 
 async def withdrawn_outbound_source(session, *, dispatch, task, member, inputs, plates):
-    """Original selector plus never-started production and original rack handoff proof."""
+    """A withdrawal stops production but does not settle previously sent work."""
     from .rack_ports import AutoRackPorts
 
-    if (
-        not AutoRackPorts._withdrawn(member, inputs)
-        or member.first_work_plan_round_id is not None
-        or any(p.source_member_id == member.id for p in plates)
+    if not AutoRackPorts._withdrawn(member, inputs):
+        return False
+    if any(
+        p.source_member_id == member.id
+        and p.business_status != "COMPLETED"
+        and not cancelled_and_drained(p)
+        for p in plates
     ):
         return False
+    if member.first_work_plan_round_id is not None:
+        first = await session.get(AutoOutboundDecisionRound, member.first_work_plan_round_id)
+        if (
+            first is None
+            or first.task_id != task.task_id
+            or first.sorting_rack_id != member.id
+            or await session.scalar(
+                select(AutoOutboundDecisionRound.id)
+                .where(
+                    AutoOutboundDecisionRound.task_id == task.task_id,
+                    AutoOutboundDecisionRound.sorting_rack_id == member.id,
+                    AutoOutboundDecisionRound.unresolved,
+                )
+                .limit(1)
+            )
+            is not None
+        ):
+            return False
     if member.rack_job_id is None:
         return member.preparation_action_id is None
     if dispatch is None or member.preparation_action_id is None:
@@ -126,7 +148,11 @@ class TaskFlow:
         rows = tuple(
             await session.scalars(
                 select(AutoBinWork)
-                .where(AutoBinWork.work_line_id == work_line_id, AutoBinWork.bin_code == bin_code)
+                .where(
+                    AutoBinWork.work_line_id == work_line_id,
+                    AutoBinWork.bin_code == bin_code,
+                    AutoBinWork.arrival_id.is_not(None),
+                )
                 .order_by(AutoBinWork.id)
             )
         )
@@ -209,6 +235,10 @@ class TaskFlow:
             and (work.terminal_basis or {}).get("kind") == "TASK_CANCELLED"
         ):
             return True
+        if work.cancelled_at_ms is not None:
+            return bool(
+                work.status == "CANCELLED" and work.cancel_basis and work.release_command_code
+            )
         terminal = work.terminal_basis or {}
         if terminal.get("kind") == "PICK_EMPTY_NG":
             if terminal.get("bin_route") != "NG" or self.outbound is None:
@@ -393,6 +423,13 @@ class TaskFlow:
             work.release_result_ref = canonical_digest(result.model_dump())
             work.release_result_snapshot = result.model_dump()
             work.release_consumed_at_ms = now_ms
+            work.scan2_released_at_ms = result.finish_time
+            work.completion_basis = {
+                "command_code": work.release_command_code,
+                "result_ref": work.release_result_ref,
+            }
+            if work.cancelled_at_ms is None:
+                work.status = "COMPLETED"
             work.pending = False
         return "RELEASED"
 
@@ -458,18 +495,28 @@ class TaskFlow:
         # These are necessary completion conditions. Passing the cheap checks
         # never substitutes for validating the original evidence below.
         for model, blocker in (
-            (AutoBinWork, AutoBinWork.release_decided_at_ms.is_(None)),
+            (
+                AutoBinWork,
+                (
+                    AutoBinWork.arrival_id.is_not(None)
+                    & AutoBinWork.release_decided_at_ms.is_(None)
+                    & AutoBinWork.cancelled_at_ms.is_(None)
+                )
+                | (AutoBinWork.status == "REVIEW"),
+            ),
             (AutoInboundDecisionRound, AutoInboundDecisionRound.unresolved),
             (AutoOutboundDecisionRound, AutoOutboundDecisionRound.unresolved),
             (
                 AutoOutboundPlate,
-                AutoOutboundPlate.report_consumed_at_ms.is_(None)
+                (AutoOutboundPlate.business_status != "CANCELLED")
+                & AutoOutboundPlate.report_consumed_at_ms.is_(None)
                 & AutoOutboundPlate.empty_observation.is_(None)
                 & AutoOutboundPlate.physical_closure_basis.is_(None),
             ),
             (
                 AutoInboundPlate,
-                AutoInboundPlate.report_consumed_at_ms.is_(None)
+                (AutoInboundPlate.business_status != "CANCELLED")
+                & AutoInboundPlate.report_consumed_at_ms.is_(None)
                 & AutoInboundPlate.final_decision_round_id.is_(None),
             ),
         ):
@@ -499,7 +546,9 @@ class TaskFlow:
             for plate in plates:
                 if timing is not None:
                     timing["plate_check_count"] += 1
-                if not await reader.closed(session, plate):
+                if cancelled_and_drained(plate):
+                    continue
+                if plate.business_status == "REVIEW" or not await reader.closed(session, plate):
                     return None
         if task.business_type == "inbound":
             members = list(
@@ -616,6 +665,8 @@ class TaskFlow:
                         inputs=inputs,
                         plates=outbound_plates,
                     ):
+                        if member.preparation_action_id is not None:
+                            closed_faces.add(member.preparation_action_id)
                         continue
                     return None
                 if (
@@ -686,7 +737,7 @@ class TaskFlow:
         bins = tuple(
             await session.scalars(
                 select(AutoBinWork)
-                .where(AutoBinWork.task_id == task.task_id)
+                .where(AutoBinWork.task_id == task.task_id, AutoBinWork.arrival_id.is_not(None))
                 .order_by(AutoBinWork.id)
             )
         )
@@ -721,6 +772,14 @@ class TaskFlow:
         ):
             return None
         for work in bins:
+            if (
+                work.cancelled_at_ms is not None
+                and work.status == "CANCELLED"
+                and work.cancel_basis
+            ):
+                if work.release_command_code and work.release_consumed_at_ms is None:
+                    return None
+                continue
             if (
                 work.work_line_id != task.work_line_id
                 or not await self._bin_terminal(session, work)
@@ -782,7 +841,11 @@ class TaskFlow:
 
     async def _released_bins(self, session, task):
         bins = tuple(
-            await session.scalars(select(AutoBinWork).where(AutoBinWork.task_id == task.task_id))
+            await session.scalars(
+                select(AutoBinWork).where(
+                    AutoBinWork.task_id == task.task_id, AutoBinWork.arrival_id.is_not(None)
+                )
+            )
         )
         for work in bins:
             if not await self._released(session, work):

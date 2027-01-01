@@ -23,6 +23,8 @@ from app.reliable import ScopeRef
 
 from ._execution_facts import accepted_prepare
 from .archive import archive_guard
+from .material_cancel import stop_materials
+from .material_models import SortingDecisionRound, TargetRack
 from .models import (
     AutoBinWork,
     AutoInboundSourceMember,
@@ -73,6 +75,12 @@ class AutoTaskService:
         await self._force_close_confirmation(session, task)
         task.status = "CANCELLED"
         task.cancel_reason = request.reason
+        await stop_materials(
+            session,
+            task.task_id,
+            unix_ms(datetime.now(UTC)),
+            {"kind": "FORCE_CLOSE", "source": request.source, "reason": request.reason},
+        )
         task.pending = True
         if self.roller is not None:
             await self.roller.close_scope(
@@ -464,10 +472,31 @@ class AutoTaskService:
         row.block_reason, row.business_outcome = None, None
         ctx.session.add(row)
         await ctx.session.flush()
+        assignment = dict(
+            work_line_id=task.work_line_id,
+            workline_code=task.workline_code,
+            task_type=task.task_type,
+            plan_operation_id=ctx.operation_id,
+            plan_snapshot=row.effective_request,
+        )
+        if payload.target_rack is not None:
+            ctx.session.add(
+                TargetRack(
+                    **assignment,
+                    task_id=task.task_id,
+                    plan_input_id=row.id,
+                    plan_revision=payload.plan_revision,
+                    rack_id=payload.target_rack.rack_id,
+                    rack_face=payload.target_rack.rack_face,
+                    rack_array_index=0,
+                    rack_role="TARGET",
+                )
+            )
         for rack_index, rack in enumerate(payload.added_bin_source_racks or []):
             for face_index, face in enumerate(rack.rack_face):
                 ctx.session.add(
                     AutoSupplyMember(
+                        **assignment,
                         task_id=task.task_id,
                         plan_input_id=row.id,
                         plan_revision=payload.plan_revision,
@@ -481,6 +510,7 @@ class AutoTaskService:
         for rack_index, rack in enumerate(payload.added_source_racks or []):
             ctx.session.add(
                 AutoInboundSourceMember(
+                    **assignment,
                     task_id=task.task_id,
                     plan_input_id=row.id,
                     plan_revision=payload.plan_revision,
@@ -492,6 +522,8 @@ class AutoTaskService:
             for face in rack.rack_faces:
                 ctx.session.add(
                     AutoOutboundSourceMember(
+                        **assignment,
+                        rack_role="RETURN",
                         task_id=task.task_id,
                         plan_input_id=row.id,
                         plan_revision=payload.plan_revision,
@@ -532,6 +564,12 @@ class AutoTaskService:
                 task, closed_at_ms=unix_ms(datetime.now(UTC))
             )
             ctx.session.add(self._input_row(ctx, task, payload))
+            await stop_materials(
+                ctx.session,
+                task.task_id,
+                ctx.timestamp,
+                {"kind": "TASK", "operation_id": ctx.operation_id},
+            )
             # An admitted SCAN2 can still own work and release while the plan is at revision 0.
             return Accepted()
         if payload.cancel_scope != "PLAN_MEMBERS":
@@ -557,12 +595,9 @@ class AutoTaskService:
         ctx.session.add(row)
         await ctx.session.flush()
         withdrawn = []
+        cancelled = []
+        basis = {"kind": "PLAN_MEMBERS", "operation_id": ctx.operation_id, "input_id": row.id}
         for member in members:
-            if (
-                isinstance(member, AutoOutboundSourceMember)
-                and member.first_work_plan_round_id is not None
-            ):
-                continue
             if member.withdrawn_by_input_id is None:
                 if isinstance(member, AutoSupplyMember):
                     withdrawn.append(
@@ -570,6 +605,38 @@ class AutoTaskService:
                     )
                 member.withdrawn_by_input_id = row.id
                 member.withdrawn_at_ms = ctx.timestamp
+                member.status, member.cancel_basis, member.pending = "CANCELLED", basis, False
+                cancelled.append(member.id)
+        if cancelled:
+            has_plan = (
+                select(SortingDecisionRound.id)
+                .where(
+                    SortingDecisionRound.task_id == task.task_id,
+                    SortingDecisionRound.sorting_bin_id == AutoBinWork.id,
+                    SortingDecisionRound.unresolved,
+                )
+                .exists()
+            )
+            rows = await ctx.session.execute(
+                select(AutoBinWork, has_plan)
+                .where(
+                    AutoBinWork.task_id == task.task_id,
+                    AutoBinWork.sorting_rack_id.in_(cancelled),
+                    AutoBinWork.status.in_(("PENDING", "AT_SCAN2")),
+                )
+                .order_by(AutoBinWork.id)
+                .with_for_update()
+            )
+            for work, unresolved in rows:
+                work.status, work.cancelled_at_ms, work.cancel_basis = (
+                    "CANCELLED",
+                    ctx.timestamp,
+                    basis,
+                )
+                work.pending = bool(work.release_command_code or unresolved)
+            await stop_materials(
+                ctx.session, task.task_id, ctx.timestamp, basis, rack_ids=cancelled
+            )
         await self._supply_change(ctx.session, task, row, withdrawn=tuple(withdrawn))
         return Accepted()
 

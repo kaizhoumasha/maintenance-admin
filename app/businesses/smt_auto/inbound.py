@@ -11,19 +11,23 @@ from app.integrations.ecs_command import CommandOwner
 from app.integrations.ecs_command.contracts import ResultEnvelope
 from app.models import WorkLine
 
+from . import material_state
 from ._execution_facts import (
     arrival_is_open,
     ensure_exception_cleared,
     observe_arm_result,
     read_decision,
+    read_movement_report,
 )
 from .ecs_command import ArmResult, PickAndPut
 from .inbound_contracts import Reject, Retry, Scan, SourceAbsent, Target
 from .locking import lock_line
+from .material_cancel import drain_material
 from .models import (
     AutoBinWork,
     AutoInboundDecisionRound,
     AutoInboundPlate,
+    AutoInboundSourceMember,
     AutoTask,
     AutoTaskInput,
 )
@@ -107,6 +111,8 @@ class Inbound:
         if len(plates) != 1:
             return False
         plate = plates[0]
+        if plate.parent_cancelled_at_ms is not None:
+            return True
         command = (plate.source_arrival_snapshot or {}).get("pick_command") or {}
         if command.get("params", {}).get("target") != SCAN:
             ctx.note("PLATFORM_SCAN_PICK_MISMATCH")
@@ -132,63 +138,29 @@ class Inbound:
         if payload.scan_revision > revision and plate.put_command_code is not None:
             ctx.note("PLATFORM_SCAN_AFTER_PUT_MISMATCH")
             return True
-        if payload.scan_revision == revision and plate.scanned_at_ms is not None:
-            rescan_created = False
-            latest = (
-                await ctx.session.get(AutoInboundDecisionRound, plate.final_decision_round_id)
-                if plate.final_decision_round_id is not None
-                else None
-            )
-            latest_data = (latest.response_snapshot or {}).get("data", {}) if latest else {}
-            if plate.pick_consumed_at_ms is not None and plate.put_command_code is None:
-                if latest_data.get("business_exception_code") == "BARCODE_INVALID":
-                    if latest is not None and isinstance(latest.request_data, dict):
-                        request_data = {
-                            **latest.request_data,
-                            "barcode": payload.barcode,
-                            "scanned_at": ctx.timestamp,
-                            "thickness_mm": payload.thickness_mm,
-                        }
-                        operation_id = str(uuid7())
-                        ref = await self.requests.send(
-                            ctx.session,
-                            MaterialDecide(**request_data),
-                            operation_id=operation_id,
-                        )
-                        ctx.session.add(
-                            AutoInboundDecisionRound(
-                                task_id=latest.task_id,
-                                plate_id=plate.id,
-                                purpose="MATERIAL_DECIDE",
-                                **{"stage_key": latest.stage_key},
-                                round_no=latest.round_no + 1,
-                                previous_round_id=latest.id,
-                                operation=DECIDE,
-                                operation_id=operation_id,
-                                message_id=ref.message_id,
-                                request_data=request_data,
-                                source_rack_bindings=latest.source_rack_bindings,
-                                unresolved=True,
-                            )
-                        )
-                        rescan_created = True
-                    plate.final_decision_round_id = None
-                plate.source_arrival_snapshot = {
-                    **(plate.source_arrival_snapshot or {}),
-                    "pending_barcode_rescan": not rescan_created,
-                }
-            else:
-                if (payload.barcode, ctx.timestamp, payload.thickness_mm) != (
-                    plate.barcode,
-                    plate.scanned_at_ms,
-                    command.get("platform_scan_thickness_mm"),
+        if plate.scanned_at_ms is not None:
+            if (payload.barcode, ctx.timestamp) == (plate.barcode, plate.scanned_at_ms):
+                if payload.thickness_mm != command.get(
+                    "platform_scan_thickness_mm", plate.thickness_mm
                 ):
                     ctx.note("PLATFORM_SCAN_CONFLICT")
+                return True
+            if plate.pick_consumed_at_ms is not None:
+                if (
+                    plate.decision_state != "BARCODE_RESCAN"
+                    or ctx.timestamp < plate.scanned_at_ms
+                    or plate.source_arrival_snapshot.get("pending_barcode_rescan")
+                ):
+                    ctx.note("PLATFORM_SCAN_CONFLICT")
+                    return True
+            elif payload.scan_revision == revision:
+                ctx.note("PLATFORM_SCAN_CONFLICT")
                 return True
         plate.barcode = payload.barcode
         plate.scanned_at_ms = ctx.timestamp
         plate.source_arrival_snapshot = {
             **(plate.source_arrival_snapshot or {}),
+            "pending_barcode_rescan": plate.decision_state == "BARCODE_RESCAN",
             "pick_command": {
                 **command,
                 "platform_scan_revision": payload.scan_revision,
@@ -302,9 +274,14 @@ class Inbound:
             if phase == "pick":
                 scan_data = result.data
                 if plate.barcode is not None and plate.scanned_at_ms is not None:
-                    if scan_data.get("barcode") not in (None, plate.barcode) or scan_data.get(
-                        "scanned_at"
-                    ) not in (None, plate.scanned_at_ms):
+                    if (
+                        plate.scan_revision <= 1
+                        and not plate.source_arrival_snapshot.get("pending_barcode_rescan")
+                        and (
+                            scan_data.get("barcode") not in (None, plate.barcode)
+                            or scan_data.get("scanned_at") not in (None, plate.scanned_at_ms)
+                        )
+                    ):
                         return None
                     scan_data = {
                         **scan_data,
@@ -372,33 +349,7 @@ class Inbound:
                 return False
             round_ = previous
 
-    async def advance(self, session, *, work_line_id, plate_id, now_ms, task_id=None):
-        bindings = await lock_line(session, self.dispatch, work_line_id, task_id=task_id)
-        plate = await session.get(AutoInboundPlate, plate_id)
-        if plate is None:
-            return None
-        task = await session.get(AutoTask, plate.task_id)
-        work = await session.get(AutoBinWork, plate.bin_work_id)
-        if (
-            task is None
-            or work is None
-            or task.work_line_id != work_line_id
-            or work.work_line_id != work_line_id
-            or work.task_id != task.task_id
-            or task.business_type != "inbound"
-            or work.business_type != "inbound"
-        ):
-            return plate
-        line = await session.get(WorkLine, work_line_id)
-        settings = self.settings.get(work_line_id)
-        enabled = (
-            settings is not None
-            and line is not None
-            and line.is_enabled
-            and line.business_code == "smt_auto"
-            and line.line_code == task.workline_code
-            and settings.work_line_version == line.version
-        )
+    async def _start_pick(self, session, task, work, plate, bindings, line, settings, enabled):
         if plate.pick_command_code is None:
             if (
                 not enabled
@@ -428,13 +379,30 @@ class Inbound:
                 else None
             )
             if grant is None or (
-                plate.grant_kind == "READY"
+                plate.grant_kind == "WORK_PLAN"
                 and not await self._ready_to_pick(session, work, plate, grant)
             ):
                 return plate
             response = await read_decision(self.requests, session, grant)
             expected = response.response_data.get("source") if response else None
-            if plate.grant_kind == "RETRY":
+            if plate.grant_kind == "NEXT_SOURCE_ACTION":
+                parent = await session.get(AutoInboundPlate, plate.authorized_by_material_id)
+                expected = response.response_data.get("next_source_action") if response else None
+                if (
+                    parent is None
+                    or parent.task_id != plate.task_id
+                    or parent.bin_work_id != work.id
+                    or parent.next_source_material_id != plate.id
+                    or parent.next_source_action != expected
+                    or parent.final_decision_round_id != grant.id
+                    or grant.plate_id != parent.id
+                    or grant.operation != DECIDE
+                    or not expected
+                    or canonical_digest(expected) != parent.next_source_action_digest
+                    or parent.parent_cancelled_at_ms is not None
+                ):
+                    return plate
+            if plate.grant_kind == "EMPTY_RETRY":
                 parent = await session.get(AutoInboundPlate, grant.plate_id)
                 if (
                     parent is None
@@ -489,7 +457,7 @@ class Inbound:
                 timeout_ms=0,
                 command=command,
             )
-            plate.pick_command_code = view.command_code
+            material_state.command_created(plate, "pick", view.command_code)
             plate.source_arrival_snapshot = {
                 **plate.source_arrival_snapshot,
                 "pick_command": dict(
@@ -503,6 +471,124 @@ class Inbound:
                 plate.source_arrival_snapshot["pick_command"]["platform_scanner_id"] = (
                     scanner.device_id
                 )
+
+    async def _successor(self, session, task, work, plate, grant, now_ms):
+        # The parent is locked by admission. Flush the child before publishing its FK.
+        data = grant.response_snapshot["data"]
+        if "next_source_action" not in data:
+            work.terminal_basis = {
+                "kind": "ACCEPT_END",
+                "round_id": grant.id,
+                "operation_id": grant.operation_id,
+            }
+            work.terminal_at_ms = now_ms
+            return None
+        if plate.next_source_material_id is not None:
+            return None
+        raw = data["next_source_action"]
+        plate.next_source_action = raw
+        plate.next_source_action_digest = canonical_digest(raw)
+        try:
+            source = InboundSource.model_validate(raw).model_dump()
+        except (ValueError, TypeError):
+            plate.review_reason = "INVALID_NEXT_SOURCE"
+            return None
+        rack = source["rack_id"]
+        proof = (grant.source_rack_bindings or {}).get(rack)
+        if (
+            not proof
+            or proof.get("location_code") != source["location_code"]
+            or {"rack_id": rack, "location_code": source["location_code"]}
+            not in grant.request_data["source_racks"]
+            or (data.get("source_rack_exhausted") and rack == plate.source_rack_id)
+            or await self.work_plans.inbound_source_exhausted(
+                session,
+                task_id=task.task_id,
+                job_id=proof["rack_job_id"],
+                preparation_action_id=proof["preparation_action_id"],
+            )
+        ):
+            plate.review_reason = "NEXT_SOURCE_NOT_AVAILABLE"
+            return None
+        locator = {
+            key: source[key]
+            for key in ("rack_id", "location_code", "bin_code", "bin_location", "cell_id")
+        }
+        child = AutoInboundPlate(
+            task_id=task.task_id,
+            bin_work_id=work.id,
+            sorting_rack_id=proof["rack_assignment_id"],
+            **material_state.grant_fields(task, grant, plate.plan_revision),
+            authorized_by_material_id=plate.id,
+            grant_kind="NEXT_SOURCE_ACTION",
+            grant_round_id=grant.id,
+            grant_snapshot=raw,
+            source_rack_job_id=proof["rack_job_id"],
+            source_preparation_action_id=proof["preparation_action_id"],
+            source_locator=locator,
+            source_params={k: v for k, v in source.items() if k not in locator},
+            source_arrival_snapshot={
+                "arrival_id": work.arrival_id,
+                "work_line_id": task.work_line_id,
+                "scanned_at": work.scanned_at,
+                "source": proof,
+            },
+            pick_call_key=f"auto:{task.task_id}:next:{grant.id}",
+        )
+        session.add(child)
+        await session.flush()
+        plate.next_source_material_id = child.id
+        plate.next_source_action_consumed_at_ms = now_ms
+        return child
+
+    async def advance(
+        self, session, *, work_line_id, plate_id, now_ms, task_id=None, bindings=None
+    ):
+        if task_id is None:
+            task_id = await session.scalar(
+                select(AutoInboundPlate.task_id).where(AutoInboundPlate.id == plate_id)
+            )
+            if task_id is None:
+                return None
+        if bindings is None:
+            bindings = await lock_line(
+                session, self.dispatch, work_line_id, task_id=task_id, material_id=plate_id
+            )
+        plate = await session.get(AutoInboundPlate, plate_id)
+        if plate is None:
+            return None
+        task = await session.get(AutoTask, plate.task_id)
+        work = await session.get(AutoBinWork, plate.bin_work_id)
+        if (
+            task is None
+            or work is None
+            or task.task_id != task_id
+            or task.work_line_id != work_line_id
+            or work.work_line_id != work_line_id
+            or work.task_id != task.task_id
+            or task.business_type != "inbound"
+            or work.business_type != "inbound"
+        ):
+            return plate
+        if task.status == "CANCELLED" and plate.parent_cancelled_at_ms is None:
+            plate.parent_cancelled_at_ms = task.closed_at_ms or now_ms
+            plate.parent_cancel_basis = {"kind": "TASK", "reason": task.cancel_reason}
+        if plate.parent_cancelled_at_ms is not None:
+            return await drain_material(session, self, plate, OWNER, now_ms)
+        line = await session.get(WorkLine, work_line_id)
+        settings = self.settings.get(work_line_id)
+        enabled = (
+            settings is not None
+            and line is not None
+            and line.is_enabled
+            and line.business_code == "smt_auto"
+            and line.line_code == task.workline_code
+            and settings.work_line_version == line.version
+        )
+        if plate.pick_command_code is None:
+            await self._start_pick(session, task, work, plate, bindings, line, settings, enabled)
+            if plate.pick_command_code is None:
+                return plate
         await observe_arm_result(self.ecs, session, plate, "pick", owner=OWNER)
         empty = await self._empty_result(session, plate)
         if empty is not None:
@@ -537,19 +623,14 @@ class Inbound:
             .order_by(AutoInboundDecisionRound.round_no.desc())
             .limit(1)
         )
-        rescan = bool(
-            (plate.source_arrival_snapshot or {}).get("pending_barcode_rescan")
-            or (
-                round_ is not None
-                and isinstance(round_.response_snapshot, dict)
-                and isinstance(round_.response_snapshot.get("data"), dict)
-                and round_.response_snapshot["data"].get("result") == "REJECT"
-                and isinstance(round_.request_data, dict)
-                and round_.request_data.get("barcode") != context["barcode"]
-            )
-        )
-        if rescan:
-            plate.final_decision_round_id = None
+        rescan = plate.decision_state == "BARCODE_RESCAN"
+        if rescan and (
+            not plate.source_arrival_snapshot.get("pending_barcode_rescan")
+            or round_ is None
+            or round_.unresolved
+            or round_.id != plate.current_decision_round_id
+        ):
+            return plate
         if plate.final_decision_round_id is not None and (
             round_ is None or round_.id != plate.final_decision_round_id
         ):
@@ -569,18 +650,6 @@ class Inbound:
                 retry = True
             if not retry:
                 due = await self._material_continuation_due(session, plate, round_)
-                if due is None and round_.purpose == "MATERIAL_DECIDE":
-                    previous = (
-                        await session.get(AutoInboundDecisionRound, round_.previous_round_id)
-                        if round_.previous_round_id is not None
-                        else None
-                    )
-                    if (
-                        previous is not None
-                        and isinstance(previous.response_snapshot, dict)
-                        and previous.response_snapshot.get("data", {}).get("result") == "REJECT"
-                    ):
-                        due = 0
                 if due is None or now_ms < due:
                     return plate
                 response = await read_decision(self.requests, session, round_)
@@ -609,6 +678,7 @@ class Inbound:
                         round_.retry_after_ms = wait.retry_after_ms
                         round_.next_eligible_at_ms = now_ms + wait.retry_after_ms
                         round_.unresolved = False
+                        material_state.decision_received(plate, round_)
                         await self.work_plans._invalidate(session, work_line_id)
                         return plate
                     if (
@@ -638,22 +708,24 @@ class Inbound:
             ref = await self.requests.send(
                 session, MaterialDecide(**data), operation_id=operation_id
             )
-            session.add(
-                AutoInboundDecisionRound(
-                    task_id=task.task_id,
-                    plate_id=plate.id,
-                    purpose="MATERIAL_DECIDE",
-                    stage_key=stage,
-                    round_no=round_.round_no + 1 if round_ else 1,
-                    previous_round_id=round_.id if round_ else None,
-                    operation=DECIDE,
-                    operation_id=operation_id,
-                    message_id=ref.message_id,
-                    request_data=data,
-                    source_rack_bindings=proofs,
-                    unresolved=True,
-                )
+            decision = AutoInboundDecisionRound(
+                flow_kind=plate.flow_kind,
+                task_id=task.task_id,
+                plate_id=plate.id,
+                purpose="MATERIAL_DECIDE",
+                stage_key=stage,
+                round_no=round_.round_no + 1 if round_ else 1,
+                previous_round_id=round_.id if round_ else None,
+                operation=DECIDE,
+                operation_id=operation_id,
+                message_id=ref.message_id,
+                request_data=data,
+                source_rack_bindings=proofs,
+                unresolved=True,
             )
+            session.add(decision)
+            await session.flush()
+            material_state.decision_requested(plate, decision)
             plate.source_arrival_snapshot = {
                 **(plate.source_arrival_snapshot or {}),
                 "pending_barcode_rescan": False,
@@ -666,11 +738,6 @@ class Inbound:
                 Reject.model_validate(data)
             except ValidationError:
                 return plate
-            if data.get("business_exception_code") == "BARCODE_INVALID":
-                plate.source_arrival_snapshot = {
-                    **(plate.source_arrival_snapshot or {}),
-                    "pending_barcode_rescan": True,
-                }
             await self._ng(session, plate, work, round_, snapshot, bindings, enabled, now_ms)
             return plate
         if (
@@ -692,8 +759,14 @@ class Inbound:
             round_.response_recorded_at_ms = round_.consumed_at_ms = now_ms
             round_.unresolved = False
             plate.final_decision_round_id = round_.id
+            material_state.decision_received(plate, round_)
             plate.target_snapshot = {"target": target}
             plate.put_call_key = f"auto:{task.task_id}:plate:{plate.id}:put"
+            child = await self._successor(session, task, work, plate, round_, now_ms)
+            if child is not None:
+                await self._start_pick(
+                    session, task, work, child, bindings, line, settings, enabled
+                )
         if plate.put_command_code is None:
             role = next((b for b in bindings.values() if b and b.device_role == "BIN_ARM"), None)
             if not enabled or role is None or not await arrival_is_open(self.roller, session, work):
@@ -721,7 +794,7 @@ class Inbound:
                 timeout_ms=0,
                 command=command,
             )
-            plate.put_command_code = view.command_code
+            material_state.command_created(plate, "put", view.command_code)
             plate.target_snapshot = {
                 "target": target,
                 "put_command": dict(
@@ -735,9 +808,7 @@ class Inbound:
         if put is None:
             return plate
         if plate.put_consumed_at_ms is None:
-            plate.put_result_snapshot = put.model_dump()
-            plate.put_result_ref = canonical_digest(put.model_dump())
-            plate.put_consumed_at_ms = now_ms
+            material_state.put_succeeded(plate, put, now_ms)
         if plate.report_message_id is None:
             report = dict(
                 task_id=task.task_id,
@@ -750,6 +821,7 @@ class Inbound:
             ref = await self.requests.send(
                 session, MovementReport(**report), operation_id=plate.report_operation_id
             )
+            plate.report_sent_at_ms = now_ms
             plate.report_message_id, plate.report_data = ref.message_id, report
         await session.flush()
         return plate
@@ -761,24 +833,16 @@ class Inbound:
         )
         if plate is None or plate.report_consumed_at_ms is not None:
             return plate
-        report = await self._normal_report(session, plate)
+        report = await self._normal_report(session, plate, consuming=True)
         if report is None:
             return plate
-        plate.report_consumed_at_ms = now_ms
         plate.physical_closure_basis = dict(
             kind="NORMAL_REPORTED",
             command_code=plate.put_command_code,
             operation_id=plate.report_operation_id,
         )
-        plate.report_response = dict(
-            http_status=report.http_status,
-            code=report.response_code,
-            timestamp=report.response_timestamp,
-            data=report.response_data,
-        )
-        work = await session.get(AutoBinWork, plate.bin_work_id)
-        if work is not None and await self._continue(session, plate, work, now_ms):
-            plate.pending = False
+        material_state.record_report(plate, report, now_ms)
+        plate.pending = False
         await session.flush()
         return plate
 
@@ -820,6 +884,9 @@ class Inbound:
             observed_at=result.finish_time,
         )
         plate.empty_observation = context
+        plate.execution_state = "FAILED"
+        plate.pick_state = "FAILED"
+        plate.physical_failure_code = "PICK_EMPTY"
         plate.pick_consumed_at_ms = plate.pick_consumed_at_ms or now_ms
         round_ = await session.scalar(
             select(AutoInboundDecisionRound)
@@ -876,6 +943,7 @@ class Inbound:
                 plate.physical_closure_basis = dict(
                     kind="EMPTY", command_code=plate.pick_command_code, round_id=round_.id
                 )
+                material_state.complete(plate, now_ms)
                 if decision.result == "RETRY":
                     plate.pending = False
                     existing = await session.scalar(
@@ -886,9 +954,11 @@ class Inbound:
                             AutoInboundPlate(
                                 task_id=plate.task_id,
                                 bin_work_id=work.id,
+                                sorting_rack_id=plate.sorting_rack_id,
                                 source_rack_job_id=plate.source_rack_job_id,
                                 source_preparation_action_id=plate.source_preparation_action_id,
-                                grant_kind="RETRY",
+                                **material_state.grant_fields(task, round_, plate.plan_revision),
+                                grant_kind="EMPTY_RETRY",
                                 grant_round_id=round_.id,
                                 grant_snapshot=data,
                                 source_locator=plate.source_locator,
@@ -934,11 +1004,7 @@ class Inbound:
                 round_.response_snapshot = snapshot
                 round_.response_recorded_at_ms = round_.consumed_at_ms = now_ms
                 round_.unresolved = False
-                plate.final_decision_round_id = round_.id
-            plate.source_arrival_snapshot = {
-                **(plate.source_arrival_snapshot or {}),
-                "pending_barcode_rescan": True,
-            }
+                material_state.decision_received(plate, round_)
             await session.flush()
             return
         if round_.unresolved:
@@ -946,6 +1012,7 @@ class Inbound:
             round_.response_recorded_at_ms = round_.consumed_at_ms = now_ms
             round_.unresolved = False
             plate.final_decision_round_id = round_.id
+            material_state.decision_received(plate, round_)
             plate.target_snapshot = {"ng": snapshot["data"]["ng_locator"]}
             plate.put_call_key = f"auto:{plate.task_id}:plate:{plate.id}:ng"
         if plate.final_decision_round_id != round_.id:
@@ -967,7 +1034,7 @@ class Inbound:
                 timeout_ms=0,
                 command=command,
             )
-            plate.put_command_code = view.command_code
+            material_state.command_created(plate, "put", view.command_code)
             plate.target_snapshot = {
                 **plate.target_snapshot,
                 "put_command": dict(
@@ -980,7 +1047,7 @@ class Inbound:
         result = await self._result(session, plate, "put")
         if result is None:
             return
-        plate.put_consumed_at_ms = plate.put_consumed_at_ms or now_ms
+        material_state.put_succeeded(plate, result, now_ms)
         plate.physical_closure_basis = dict(
             kind="NG", command_code=plate.put_command_code, round_id=round_.id
         )
@@ -1034,14 +1101,9 @@ class Inbound:
                 or round_.unresolved != (round_.consumed_at_ms is None)
                 or (round_.consumed_at_ms is not None and round_.consumed_at_ms < due)
                 or not isinstance(round_.request_data, dict)
-                or round_.request_data
-                != (
-                    current.request_data
-                    if current.purpose == "EMPTY_DECIDE"
-                    else {
-                        **current.request_data,
-                        "source_racks": round_.request_data.get("source_racks"),
-                    }
+                or (
+                    current.purpose == "EMPTY_DECIDE"
+                    and round_.request_data != current.request_data
                 )
             ):
                 return None
@@ -1057,15 +1119,29 @@ class Inbound:
                 "timestamp": response.response_timestamp,
             }:
                 return None
-            if (
-                current.purpose == "MATERIAL_DECIDE"
-                and isinstance(response.response_data, dict)
-                and response.response_data.get("result") == "REJECT"
-                and isinstance(round_.request_data, dict)
-                and round_.request_data.get("barcode") != current.request_data.get("barcode")
-            ):
-                previous_id = round_.id
-                continue
+            if current.purpose == "MATERIAL_DECIDE":
+                following = rounds[index].request_data
+                if not isinstance(following, dict):
+                    return None
+                data = response.response_data
+                if (
+                    isinstance(data, dict)
+                    and data.get("result") == "REJECT"
+                    and data.get("business_exception_code") == "BARCODE_INVALID"
+                ):
+                    fields = ("barcode", "scanned_at", "thickness_mm")
+                    if round_.request_data == following or following != {
+                        **round_.request_data,
+                        **{key: following.get(key) for key in fields},
+                    }:
+                        return None
+                    previous_id = round_.id
+                    continue
+                if following != {
+                    **round_.request_data,
+                    "source_racks": following.get("source_racks"),
+                }:
+                    return None
             try:
                 wait = Wait.model_validate(response.response_data)
             except ValidationError:
@@ -1082,6 +1158,8 @@ class Inbound:
         return None
 
     async def closed(self, session, plate):
+        if plate.review_reason:
+            return False
         round_ = (
             await session.get(AutoInboundDecisionRound, plate.final_decision_round_id)
             if plate.final_decision_round_id
@@ -1125,7 +1203,7 @@ class Inbound:
             plate.report_consumed_at_ms is not None and await self._normal_report(session, plate)
         )
 
-    async def _normal_report(self, session, plate):
+    async def _normal_report(self, session, plate, *, consuming=False):
         pick, put = (
             await self._result(session, plate, "pick"),
             await self._result(session, plate, "put"),
@@ -1154,22 +1232,9 @@ class Inbound:
         )
         if plate.report_data != expected:
             return None
-        report = await self.requests.get_result(
-            session,
-            message_id=plate.report_message_id,
-            operation=REPORT,
-            operation_id=plate.report_operation_id,
+        return await read_movement_report(
+            self.requests, session, plate, REPORT, consuming=consuming
         )
-        valid = (
-            (report.message_id, report.operation, report.operation_id)
-            == (plate.report_message_id, REPORT, plate.report_operation_id)
-            and report.availability == "FOUND"
-            and report.response_state == "VALID"
-            and report.http_status == 200
-            and report.response_code in ("RECORDED", "DUPLICATE")
-            and report.response_data == {}
-        )
-        return report if valid else None
 
     async def source_clear(self, session, *, job_id):
         """Only original source dependencies gate handoff; a picked plate's report does not."""
@@ -1179,6 +1244,8 @@ class Inbound:
             )
         )
         for plate in plates:
+            if material_state.cancelled_and_drained(plate):
+                continue
             empty = await self._empty_result(session, plate)
             if empty is not None:
                 final = (
@@ -1196,9 +1263,18 @@ class Inbound:
                         return False
             elif await self._result(session, plate, "pick") is None:
                 return False
-        rounds = list(await session.scalars(select(AutoInboundDecisionRound)))
+        rounds = await session.scalars(
+            select(AutoInboundDecisionRound).where(
+                AutoInboundDecisionRound.unresolved,
+                AutoInboundDecisionRound.task_id.in_(
+                    select(AutoInboundSourceMember.task_id).where(
+                        AutoInboundSourceMember.rack_job_id == job_id
+                    )
+                ),
+            )
+        )
         for round_ in rounds:
-            if round_.unresolved and any(
+            if any(
                 proof.get("rack_job_id") == job_id
                 for proof in (round_.source_rack_bindings or {}).values()
             ):
@@ -1220,10 +1296,19 @@ class Inbound:
             round_ = await session.get(AutoInboundDecisionRound, plate.final_decision_round_id)
             data = (round_.response_snapshot or {}).get("data", {})
             if data.get("result") == "ACCEPT":
-                endings.append(plate.id)
+                if "next_source_action" in data:
+                    if not any(
+                        child.id == plate.next_source_material_id
+                        and child.authorized_by_material_id == plate.id
+                        and child.grant_round_id == round_.id
+                        for child in plates
+                    ):
+                        return False
+                else:
+                    endings.append(plate.id)
             elif data.get("result") == "RETRY":
                 if not any(
-                    p.grant_kind == "RETRY" and p.grant_round_id == round_.id for p in plates
+                    p.grant_kind == "EMPTY_RETRY" and p.grant_round_id == round_.id for p in plates
                 ):
                     return False
             else:
@@ -1299,7 +1384,7 @@ class Inbound:
                     ) not in ("ACCEPT", "REJECT", "SOURCE_ABSENT"):
                         return False
             if data.get("result") == "READY" and not any(
-                p.grant_kind == "READY" and p.grant_round_id == round_.id for p in plates
+                p.grant_kind == "WORK_PLAN" and p.grant_round_id == round_.id for p in plates
             ):
                 return False
             previous = round_

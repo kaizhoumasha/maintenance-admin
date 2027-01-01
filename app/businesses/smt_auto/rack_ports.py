@@ -578,7 +578,7 @@ class AutoRackPorts:
                     else None
                 )
                 if (
-                    row.grant_kind != "READY"
+                    row.grant_kind != "WORK_PLAN"
                     or grant is None
                     or grant.task_id != row.task_id
                     or grant.purpose != "WORK_PLAN"

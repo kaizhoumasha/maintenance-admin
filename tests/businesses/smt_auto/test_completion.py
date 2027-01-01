@@ -161,6 +161,16 @@ async def completed_supply(host, *, count):
         }
     )
     await complete_result(host, decision)
+    if count:
+        async with host.factory.begin() as session:
+            assert await host.roller.production.accept_inbound_batch(
+                session,
+                task_id="t",
+                work_line_id=1,
+                source=SourceFaceRef(1, "R", "90"),
+                operation_id=feed_operation_id,
+                members=decision["bins"],
+            )
 
 
 async def terminal_bin(host, flow, *, index=0, now=110):
@@ -481,7 +491,15 @@ async def test_completion_accounts_for_original_cancelled_bin_at_scan3(
     await host.scan(point="SCAN3", timestamp=scan3_at, bin_code=scan3_code)
     async with host.factory.begin() as session:
         assert await flow.advance(session, task_id="t", now_ms=240) == expected
-        assert await session.scalar(select(func.count()).select_from(AutoBinWork)) == 1
+        assert await session.scalar(select(func.count()).select_from(AutoBinWork)) == 2
+        assert (
+            await session.scalar(
+                select(func.count())
+                .select_from(AutoBinWork)
+                .where(AutoBinWork.arrival_id.is_not(None))
+            )
+            == 1
+        )
     if expected == "CONFIRMING":
         await complete_result(host, {"result": "COMPLETED"})
         async with host.factory.begin() as session:

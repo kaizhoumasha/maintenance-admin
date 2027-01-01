@@ -111,6 +111,10 @@ async def test_original_no_work_releases_only_after_actual_public_success(
         assert await session.scalar(select(func.count()).select_from(EcsCommand)) == 1
         saved = await session.get(AutoBinWork, work.id)
         assert (saved.release_consumed_at_ms is not None) == (status == "SUCCESS")
+        assert (saved.status == "COMPLETED") == (status == "SUCCESS")
+        if status == "SUCCESS":
+            assert saved.completion_basis["command_code"] == command
+            assert saved.scan2_released_at_ms == saved.release_result_snapshot["finish_time"]
         assert (
             await flow.release_bin(session, work_line_id=3, arrival_id=work.arrival_id, now_ms=100)
             == "WAITING"

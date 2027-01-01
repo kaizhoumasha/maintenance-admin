@@ -244,6 +244,17 @@ class SmtAutoService(AutoTaskService):
             "OUTBOUND_FACE": select(AutoOutboundSourceMember.id).where(
                 AutoOutboundSourceMember.arrived_at_ms.is_not(None),
                 AutoOutboundSourceMember.terminal_basis.is_(None),
+                or_(
+                    AutoOutboundSourceMember.withdrawn_at_ms.is_(None),
+                    select(AutoOutboundDecisionRound.id)
+                    .where(
+                        AutoOutboundDecisionRound.task_id == AutoOutboundSourceMember.task_id,
+                        AutoOutboundDecisionRound.sorting_rack_id == AutoOutboundSourceMember.id,
+                        AutoOutboundDecisionRound.purpose == "WORK_PLAN",
+                        AutoOutboundDecisionRound.unresolved,
+                    )
+                    .exists(),
+                ),
             ),
             "INBOUND_PLATE": select(AutoInboundPlate.id).where(
                 AutoInboundPlate.pending, inbound_plate_due
@@ -252,10 +263,14 @@ class SmtAutoService(AutoTaskService):
                 AutoOutboundPlate.pending, outbound_plate_due
             ),
             "INBOUND_REPORT": select(AutoInboundPlate.id).where(
+                inbound_plate_due,
+                AutoInboundPlate.business_status != "REVIEW",
                 AutoInboundPlate.report_message_id.is_not(None),
                 AutoInboundPlate.report_consumed_at_ms.is_(None),
             ),
             "OUTBOUND_REPORT": select(AutoOutboundPlate.id).where(
+                outbound_plate_due,
+                AutoOutboundPlate.business_status != "REVIEW",
                 AutoOutboundPlate.report_message_id.is_not(None),
                 AutoOutboundPlate.report_consumed_at_ms.is_(None),
                 AutoOutboundPlate.direct_obligations_closed_at_ms.is_(None),
@@ -364,13 +379,15 @@ class SmtAutoService(AutoTaskService):
         model = {
             "TASK": AutoTask,
             "BIN": AutoBinWork,
-            "INBOUND_PLATE": AutoInboundPlate,
-            "OUTBOUND_PLATE": AutoOutboundPlate,
+            "BIN_RELEASE_RESULT": AutoBinWork,
+            **PLATE_MODELS,
         }.get(kind)
         factory = getattr(getattr(self, "capabilities", None), "session_factory", None)
         if model is None or factory is None:
             return
         identity = AutoTask.task_id if model is AutoTask else model.id
+        if kind.endswith("_REPORT") and isinstance(record_id, str):
+            identity = model.report_operation_id
         try:
             async with factory() as session, session.begin():
                 if not hasattr(session, "scalar"):
@@ -378,7 +395,12 @@ class SmtAutoService(AutoTaskService):
                 row = await session.scalar(
                     select(model).where(identity == record_id).with_for_update(nowait=True)
                 )
-                if row is None or not getattr(row, "pending", False):
+                if row is None:
+                    return
+                if kind.endswith("_REPORT"):
+                    if row.report_message_id is None or row.report_consumed_at_ms is not None:
+                        return
+                elif not getattr(row, "pending", False):
                     return
                 next_check = now_ms + _busy_retry_delay_ms()
                 if row.next_check_at_ms is None or row.next_check_at_ms < next_check:
@@ -474,7 +496,7 @@ class SmtAutoService(AutoTaskService):
             ):
                 return None  # Preserve the normal wakeup for other decision outcomes.
             kind, record_id = "OUTBOUND_PLATE", decision.plate_id
-        if kind == "INBOUND_REPORT":
+        if kind == "INBOUND_REPORT" and isinstance(record_id, str):
             plate_id = await session.scalar(
                 select(AutoInboundPlate.id).where(AutoInboundPlate.report_operation_id == record_id)
             )
@@ -506,10 +528,9 @@ class SmtAutoService(AutoTaskService):
             kind, record_id = "INBOUND_PLATE", decision.plate_id
         if kind in ("INBOUND_REPORT", "OUTBOUND_REPORT"):
             flow = self.inbound if kind == "INBOUND_REPORT" else self.outbound
+            model = AutoInboundPlate if kind == "INBOUND_REPORT" else AutoOutboundPlate
             work_line_id = await session.scalar(
-                select(AutoTask.work_line_id)
-                .join(AutoOutboundPlate, AutoOutboundPlate.task_id == AutoTask.task_id)
-                .where(AutoOutboundPlate.id == record_id)
+                select(model.work_line_id).where(model.id == record_id)
             )
             if work_line_id is not None:
                 await lock_workline(session, work_line_id, nowait=nowait)
@@ -615,6 +636,7 @@ class SmtAutoService(AutoTaskService):
             roller=self.roller,
             timing=timing,
             task_id=task.task_id if task is not None else None,
+            material_id=record_id if kind in PLATE_MODELS else None,
             nowait=nowait,
         )
         await session.refresh(subject)
@@ -677,11 +699,19 @@ class SmtAutoService(AutoTaskService):
             )
         if kind == "OUTBOUND_FACE":
             await self.work_plans.consume_return_face(
-                session, work_line_id=line_id, member_id=record_id, now_ms=now_ms
+                session,
+                work_line_id=line_id,
+                member_id=record_id,
+                now_ms=now_ms,
+                locked_bindings=bindings,
             )
             if configured:
                 return await self.work_plans.start_return_face(
-                    session, work_line_id=line_id, member_id=record_id, now_ms=now_ms
+                    session,
+                    work_line_id=line_id,
+                    member_id=record_id,
+                    now_ms=now_ms,
+                    locked_bindings=bindings,
                 )
             return "WAITING"
         if kind == "INBOUND_PLATE":
@@ -691,6 +721,7 @@ class SmtAutoService(AutoTaskService):
                 plate_id=record_id,
                 now_ms=now_ms,
                 task_id=task.task_id,
+                bindings=bindings,
             )
         if timing is not None:
             original_put = subject.put_command_code

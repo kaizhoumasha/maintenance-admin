@@ -10,15 +10,9 @@ from app.models import Device, WorkLine
 from app.reliable.lifecycle import database_failure_code
 from app.services.device_bindings import resolve_binding
 
+from .material_models import SortingDecisionRound, SortingMaterial, SortingRack
 from .models import (
     AutoBinWork,
-    AutoInboundDecisionRound,
-    AutoInboundPlate,
-    AutoInboundSourceMember,
-    AutoOutboundDecisionRound,
-    AutoOutboundPlate,
-    AutoOutboundSourceMember,
-    AutoSupplyMember,
     AutoTask,
     AutoTaskInput,
     AutoTaskRequest,
@@ -61,6 +55,7 @@ async def lock_line(
     roller=None,
     timing=None,
     task_id=None,
+    material_id=None,
     nowait=False,
 ):
     # Only the caller-owned SERIALIZABLE TASK attempt can reuse a full admission.
@@ -121,17 +116,15 @@ async def lock_line(
     task_scope = select(AutoTask.task_id).where(AutoTask.work_line_id == work_line_id)
     if task_id is not None:
         task_scope = task_scope.where(AutoTask.task_id == task_id)
-    tasks = tuple(await session.scalars(task_scope.order_by(AutoTask.task_id).with_for_update()))
+    if material_id is None:
+        task_scope = task_scope.with_for_update()
+    tasks = tuple(await session.scalars(task_scope.order_by(AutoTask.task_id)))
     for model in (
         AutoTaskInput,
-        AutoSupplyMember,
-        AutoInboundSourceMember,
-        AutoOutboundSourceMember,
+        SortingRack,
         AutoBinWork,
-        AutoInboundPlate,
-        AutoOutboundPlate,
-        AutoInboundDecisionRound,
-        AutoOutboundDecisionRound,
+        SortingMaterial,
+        SortingDecisionRound,
         AutoTaskRequest,
     ):
         condition = model.task_id.in_(tasks)
@@ -139,6 +132,20 @@ async def lock_line(
             condition = model.work_line_id == work_line_id
             if task_id is not None:
                 condition &= model.task_id.in_(tasks)
+        if material_id is not None:
+            if model is SortingMaterial:
+                condition &= model.id == material_id
+            elif model is SortingDecisionRound:
+                condition &= model.material_id == material_id
+            elif model is AutoBinWork:
+                condition &= (
+                    model.id
+                    == select(SortingMaterial.sorting_bin_id)
+                    .where(SortingMaterial.id == material_id, SortingMaterial.task_id.in_(tasks))
+                    .scalar_subquery()
+                )
+            elif model in (AutoTaskRequest, AutoTaskInput):
+                continue
         await session.execute(
             select(model.id).where(condition).order_by(model.id).with_for_update()
         )

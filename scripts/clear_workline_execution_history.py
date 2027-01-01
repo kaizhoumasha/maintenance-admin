@@ -10,16 +10,12 @@ import os
 import asyncpg
 
 TABLES = (
-    "smt_auto_task_request",
-    "smt_auto_task_input",
-    "smt_auto_supply_member",
-    "smt_auto_inbound_source_member",
-    "smt_auto_outbound_source_member",
-    "smt_auto_bin_work",
-    "smt_auto_inbound_plate",
-    "smt_auto_inbound_decision_round",
-    "smt_auto_outbound_plate",
-    "smt_auto_outbound_decision_round",
+    "sorting_materials",
+    "sorting_decision_rounds",
+    "sorting_bins",
+    "sorting_racks",
+    "sorting_task_requests",
+    "sorting_task_inputs",
 )
 
 
@@ -86,44 +82,26 @@ async def clear(database_url: str, workline_code: str, *, dry_run: bool) -> None
             await conn.execute(
                 """
                 INSERT INTO _workline_ecs_codes(command_code)
-                SELECT pick_command_code
-                FROM enterprise_backend.smt_auto_inbound_plate
+                SELECT command_code FROM (
+                SELECT unnest(ARRAY[pick_command_code, put_command_code]) AS command_code
+                FROM enterprise_backend.sorting_materials
                 WHERE task_id IN (
-                    SELECT auto_task_id FROM enterprise_backend.sorting_task
-                    WHERE workline_code = $1
-                ) AND pick_command_code IS NOT NULL
+                    SELECT auto_task_id FROM enterprise_backend.sorting_task WHERE workline_code=$1
+                )
+                ) AS codes WHERE command_code IS NOT NULL
                 UNION
-                SELECT put_command_code
-                FROM enterprise_backend.smt_auto_inbound_plate
+                SELECT scan2_release_command_code
+                FROM enterprise_backend.sorting_bins
                 WHERE task_id IN (
                     SELECT auto_task_id FROM enterprise_backend.sorting_task
                     WHERE workline_code = $1
-                ) AND put_command_code IS NOT NULL
-                UNION
-                SELECT pick_command_code
-                FROM enterprise_backend.smt_auto_outbound_plate
-                WHERE task_id IN (
-                    SELECT auto_task_id FROM enterprise_backend.sorting_task
-                    WHERE workline_code = $1
-                ) AND pick_command_code IS NOT NULL
-                UNION
-                SELECT put_command_code
-                FROM enterprise_backend.smt_auto_outbound_plate
-                WHERE task_id IN (
-                    SELECT auto_task_id FROM enterprise_backend.sorting_task
-                    WHERE workline_code = $1
-                ) AND put_command_code IS NOT NULL
-                UNION
-                SELECT release_command_code
-                FROM enterprise_backend.smt_auto_bin_work
-                WHERE task_id IN (
-                    SELECT auto_task_id FROM enterprise_backend.sorting_task
-                    WHERE workline_code = $1
-                ) AND release_command_code IS NOT NULL
+                ) AND scan2_release_command_code IS NOT NULL
                 ON CONFLICT DO NOTHING
                 """,
                 workline_code,
             )
+            # The granted rounds and material subjects refer to one another.
+            await conn.execute("SET CONSTRAINTS ALL DEFERRED")
             for table in TABLES:
                 await conn.execute(
                     f"DELETE FROM enterprise_backend.{table} "

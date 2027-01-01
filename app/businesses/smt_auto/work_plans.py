@@ -11,6 +11,7 @@ from app.integrations.ecs_callback.binding import DeviceBinding
 from app.integrations.wms_request import WmsRequests
 from app.models import WorkLine
 
+from . import material_state
 from ._execution_facts import arrival_is_open, read_decision
 from .inbound_contracts import SourceAbsent, Target
 from .locking import lock_line
@@ -143,6 +144,7 @@ class WorkPlans:
             subject is None
             or subject.association != "TASK"
             or subject.bin_code is None
+            or subject.cancelled_at_ms is not None
             or subject.production_hold_reason is not None
             or subject.terminal_basis is not None
         ):
@@ -255,6 +257,7 @@ class WorkPlans:
         operation_id = str(uuid7())
         reference = await self.requests.send(session, WorkPlan(**data), operation_id=operation_id)
         round_ = model(
+            flow_kind="PUTAWAY" if task.business_type == "inbound" else "OUTBOUND_BIN",
             task_id=task.task_id,
             purpose="WORK_PLAN",
             bin_work_id=subject.id,
@@ -273,6 +276,8 @@ class WorkPlans:
         )
         if normal:
             round_.normal_continuation = True
+            if original and original.next_eligible_at_ms is not None:
+                round_.trigger_plate_id = original.trigger_plate_id
             subject.normal_plan_due = False
         session.add(round_)
         await self._invalidate(session, work_line_id)
@@ -403,6 +408,11 @@ class WorkPlans:
         round_.response_recorded_at_ms = now_ms
         round_.consumed_at_ms = now_ms
         round_.unresolved = False
+        if subject.cancelled_at_ms is not None:
+            subject.pending = bool(
+                subject.release_command_code and subject.release_consumed_at_ms is None
+            )
+            return round_
         if recheck or data["result"] == "WAIT":
             delay = await _bin_recheck_delay(session, round_) if recheck else data["retry_after_ms"]
             if delay is None:
@@ -449,14 +459,33 @@ class WorkPlans:
             proof = (
                 (round_.source_rack_bindings or {}).get(source.get("rack_id")) if inbound else None
             )
+            task = await session.get(AutoTask, subject.task_id)
+            if task.status == "CANCELLED" or subject.cancelled_at_ms is not None:
+                return round_
+            if proof:
+                member = await session.get(AutoInboundSourceMember, proof["rack_assignment_id"])
+                if (
+                    member is None
+                    or member.task_id != task.task_id
+                    or member.withdrawn_at_ms is not None
+                ):
+                    return round_
             plate = AutoInboundPlate if inbound else AutoOutboundPlate
             session.add(
                 plate(
                     task_id=subject.task_id,
+                    **material_state.grant_fields(
+                        task,
+                        round_,
+                        subject.plan_revision
+                        if subject.plan_revision is not None
+                        else task.plan_revision,
+                    ),
+                    sorting_rack_id=proof["rack_assignment_id"] if proof else None,
                     bin_work_id=subject.id,
                     source_rack_job_id=proof["rack_job_id"] if proof else None,
                     source_preparation_action_id=proof["preparation_action_id"] if proof else None,
-                    grant_kind="READY",
+                    grant_kind="WORK_PLAN",
                     grant_round_id=round_.id,
                     grant_snapshot=data,
                     source_locator=locator,
@@ -614,6 +643,7 @@ class WorkPlans:
         ):
             return None
         return {
+            "rack_assignment_id": member.id,
             "rack_id": member.rack_id,
             "location_code": view.origin.point,
             "rack_job_id": view.id,
@@ -800,7 +830,7 @@ class WorkPlans:
         for member in members:
             withdrawn_at = member.withdrawn_at_ms is not None
             withdrawn_by = member.withdrawn_by_input_id is not None
-            if withdrawn_at != withdrawn_by or (original is None and withdrawn_at):
+            if withdrawn_at or withdrawn_by:
                 continue
             plan = await session.get(AutoTaskInput, member.plan_input_id)
             if (
@@ -887,9 +917,13 @@ class WorkPlans:
     ):
         current_bindings = locked_bindings
         if current_bindings is None:
-            current_bindings = await self._lock_line(session, work_line_id)
+            current_bindings = await self._lock_return_face(session, work_line_id, member_id)
         member = await session.get(AutoOutboundSourceMember, member_id, with_for_update=True)
-        if member is None or member.terminal_basis is not None:
+        if (
+            member is None
+            or member.withdrawn_at_ms is not None
+            or member.terminal_basis is not None
+        ):
             return None
         if type(member.arrived_at_ms) is not int or not 0 <= member.arrived_at_ms <= 2**63 - 1:
             return None
@@ -1036,10 +1070,14 @@ class WorkPlans:
             original.unresolved = False
             await session.flush()
         round_ = AutoOutboundDecisionRound(
+            sorting_rack_id=member.id,
+            flow_kind="OUTBOUND_RACKSLOT",
             task_id=task.task_id,
             purpose="WORK_PLAN",
             source_preparation_action_id=member.preparation_action_id,
-            trigger_plate_id=trigger_plate_id,
+            trigger_plate_id=original.trigger_plate_id
+            if normal and original and original.next_eligible_at_ms is not None
+            else trigger_plate_id,
             normal_continuation=normal,
             stage_key=stage,
             round_no=original.round_no + 1 if original else 1,
@@ -1123,8 +1161,19 @@ class WorkPlans:
             )
         )
 
-    async def consume_return_face(self, session, *, work_line_id, member_id, now_ms):
-        await self._lock_line(session, work_line_id)
+    async def _lock_return_face(self, session, work_line_id, member_id):
+        task_id = await session.scalar(
+            select(AutoOutboundSourceMember.task_id).where(AutoOutboundSourceMember.id == member_id)
+        )
+        if task_id is None:
+            return {}
+        return await self._lock_line(session, work_line_id, task_id=task_id)
+
+    async def consume_return_face(
+        self, session, *, work_line_id, member_id, now_ms, locked_bindings=None
+    ):
+        if locked_bindings is None:
+            await self._lock_return_face(session, work_line_id, member_id)
         member = await session.get(AutoOutboundSourceMember, member_id, with_for_update=True)
         if member is None or member.first_work_plan_round_id is None:
             return None
@@ -1221,14 +1270,15 @@ class WorkPlans:
                 "operation_id": round_.operation_id,
             }
             member.terminal_at_ms = now_ms
-        else:
+        elif member.withdrawn_at_ms is None and task.status == "EXECUTING":
             session.add(
                 AutoOutboundPlate(
                     task_id=member.task_id,
+                    **material_state.grant_fields(task, round_, member.plan_revision),
                     source_member_id=member.id,
                     source_rack_job_id=round_.source_rack_bindings["rack_job_id"],
                     source_preparation_action_id=round_.source_preparation_action_id,
-                    grant_kind="READY",
+                    grant_kind="WORK_PLAN",
                     grant_round_id=round_.id,
                     grant_snapshot=data,
                     source_locator={

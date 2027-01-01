@@ -4,6 +4,7 @@ from app.core.identifiers import uuid7
 from app.integrations.wms_transport import BinMove, HandoffPosition, RackBinSlot
 from app.reliable import ScopeRef
 
+from .ports import SourceFaceRef
 from .request.bin_inbound_batch_v1 import DECISION, OPERATION, InboundBatch
 
 
@@ -111,6 +112,18 @@ async def advance_face(roller, session, face_id):
             window_kind="FACE_END",
         )
         return "RETURN_WINDOW"
+    accept_batch = getattr(roller.production, "accept_inbound_batch", None)
+    if accept_batch is not None and face["feed_cursor"] == 0:
+        accepted = await accept_batch(
+            session,
+            task_id=face["scope_id"],
+            work_line_id=face["work_line_id"],
+            source=SourceFaceRef(face["plan_revision"], face["rack_id"], face["rack_face"]),
+            operation_id=face["feed_operation_id"],
+            members=manifest["bins"],
+        )
+        if not accepted:
+            return "WAITING_FOR_ALLOCATION"
     members = manifest["bins"][face["feed_cursor"] : face["feed_cursor"] + 4]
     if not members:
         return "INVALID_FEED_CURSOR"

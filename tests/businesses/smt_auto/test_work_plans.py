@@ -304,7 +304,8 @@ async def test_started_face_cancellation_preserves_original_member(direction_hos
                 direct_pick_sources=[{"plan_revision": 1, "rack_id": "rack", "rack_face": "90"}],
             ),
         )
-        assert member.withdrawn_by_input_id is None
+        assert member.withdrawn_by_input_id is not None
+        assert member.status == "CANCELLED" and member.first_work_plan_round_id is not None
 
 
 @pytest.mark.parametrize("status,code", [(503, "UNAVAILABLE"), (200, "UNRECOGNIZED")])
@@ -484,7 +485,7 @@ async def test_public_source_advance_locks_line_jobs_subjects_before_actions(dir
             "devices",
             "rack_dispatch_job",
             AutoTask.__tablename__,
-            "smt_auto_outbound_source_member",
+            "sorting_racks",
             "rack_dispatch_action",
         ]
         # Assert actual lock-bearing SQL, including empty subject sets, not helper call counts.
@@ -493,8 +494,5 @@ async def test_public_source_advance_locks_line_jobs_subjects_before_actions(dir
             locks.index(name) for name in expected
         )
         assert "work_lines" not in locks[locks.index("rack_dispatch_action") + 1 :]
-        assert (
-            "smt_auto_outbound_source_member"
-            not in locks[locks.index("rack_dispatch_action") + 1 :]
-        )
+        assert "sorting_racks" not in locks[locks.index("rack_dispatch_action") + 1 :]
         assert member.arrived_at_ms == 10

@@ -392,6 +392,8 @@ async def test_one_normal_plate_original_public_physical_report_chain(inbound_ho
                 session, work_line_id=1, plate_id=plate_id, now_ms=70
             )
             assert plate.report_message_id is None
+            assert plate.put_state == plate.execution_state == "FAILED"
+            assert plate.physical_failure_basis["command_code"] == put_code
             assert plate.pending
             assert not await host.inbound.closed(session, plate)
         return
@@ -404,28 +406,17 @@ async def test_one_normal_plate_original_public_physical_report_chain(inbound_ho
         plate = await host.inbound.advance_report(session, plate_id=plate_id, now_ms=80)
         assert await host.inbound.closed(session, plate)
         work = await session.get(AutoBinWork, host.work_id)
-        assert not await host.inbound.bin_closed(session, work)
+        assert plate.business_status == "COMPLETED" and plate.report_state == "RECORDED"
+        assert await host.inbound.bin_closed(session, work)
         for now in (81, 90):
             await host.inbound.advance(session, work_line_id=1, plate_id=plate_id, now_ms=now)
         assert await session.scalar(select(func.count()).select_from(EcsCommand)) == 2
-        assert await session.scalar(select(func.count()).select_from(ReliableMessage)) == 8
+        assert await session.scalar(select(func.count()).select_from(ReliableMessage)) == 7
         from app.businesses.smt_auto.task_flow import TaskFlow
 
         flow = TaskFlow(
             host.requests, roller=host.roller, dispatch=host.dispatch, inbound=host.inbound
         )
-        assert (
-            await flow.release_bin(session, work_line_id=1, arrival_id=work.arrival_id, now_ms=100)
-            == "WAITING"
-        )
-        assert work.release_command_code is None
-    await host.settle("putaway.work_plan@v1", {"result": "NO_WORK"})
-    async with host.factory.begin() as session:
-        work = await session.get(AutoBinWork, host.work_id)
-        await host.work_plans.consume_bin(
-            session, work_line_id=1, arrival_id=work.arrival_id, now_ms=110
-        )
-        assert await host.inbound.bin_closed(session, work)
         assert (
             await flow.release_bin(session, work_line_id=1, arrival_id=work.arrival_id, now_ms=120)
             == "RELEASING"
@@ -789,7 +780,15 @@ async def test_ng_reject_waits_for_rescan_before_putaway(ready_inbound):
         assert plate.put_command_code is None
         assert plate.pending
         pick_code = plate.pick_command_code
-    assert await host.platform_scan(pick_code, barcode="重扫条码,Q2000,MCL21X106KOQNNNE")
+    async with host.factory.begin() as session:
+        plate = await host.inbound.advance(
+            session, work_line_id=1, plate_id=host.plate_id, now_ms=61
+        )
+        assert plate.decision_state == "BARCODE_RESCAN"
+        assert plate.decision_attempt_count == 1 and plate.final_decision_round_id is None
+        assert not plate.put_command_code
+    for _ in range(2):
+        assert await host.platform_scan(pick_code, barcode="重扫条码,Q2000,MCL21X106KOQNNNE")
     async with host.factory.begin() as session:
         plate = await host.inbound.advance(
             session, work_line_id=1, plate_id=host.plate_id, now_ms=70
@@ -805,6 +804,9 @@ async def test_ng_reject_waits_for_rescan_before_putaway(ready_inbound):
             )
         )
         assert len(rounds) == 2
+        assert plate.scan_revision == plate.decision_attempt_count == 2
+        assert plate.decision_state == "PENDING" and plate.pick_command_code == pick_code
+        assert rounds[-1].request_data["barcode"] == "重扫条码,Q2000,MCL21X106KOQNNNE"
 
 
 @pytest.mark.parametrize("exhausted", [False, True])
@@ -1256,3 +1258,171 @@ async def test_nonempty_outcome_does_not_authorize_empty_decision(ready_inbound,
                 AutoInboundDecisionRound.purpose == "EMPTY_DECIDE"
             )
         )
+
+
+async def test_next_source_grants_one_pick_before_current_put_result(ready_inbound):
+    from app.businesses.smt_auto.material_models import SortingDecisionRound, SortingMaterial
+
+    host = ready_inbound
+    async with host.factory.begin() as session:
+        first = await host.inbound.advance(
+            session, work_line_id=1, plate_id=host.plate_id, now_ms=40
+        )
+        source = {**first.source_locator, **first.source_params}
+    await host.arm_result(first.pick_command_code, scan=True)
+    async with host.factory.begin() as session:
+        await host.inbound.advance(session, work_line_id=1, plate_id=host.plate_id, now_ms=50)
+    target = dict(
+        bin_code="A000000001",
+        cell_id="DEST",
+        bin_type=9,
+        cell_index=2,
+        reel_layer=0,
+        reel_thickness=20,
+        size_inch=13,
+        reel_diameter=330.2,
+        reel_totalthickness=0,
+    )
+    data = dict(result="ACCEPT", target=target, next_source_action=source, detailMessage="OK")
+    await host.settle("putaway.material.decide@v1", data)
+    async with host.factory() as session:
+        await host.inbound.advance(session, work_line_id=1, plate_id=host.plate_id, now_ms=59)
+        assert await session.scalar(select(func.count()).select_from(EcsCommand)) == 3
+        await session.rollback()
+    async with host.factory.begin() as session:
+        original = await session.get(SortingMaterial, host.plate_id)
+        assert original.next_source_material_id is None and original.put_command_code is None
+        assert await session.scalar(select(func.count()).select_from(EcsCommand)) == 1
+    for now in (60, 61):
+        async with host.factory.begin() as session:
+            await host.inbound.advance(session, work_line_id=1, plate_id=host.plate_id, now_ms=now)
+    async with host.factory.begin() as session:
+        first, second = list(
+            await session.scalars(select(SortingMaterial).order_by(SortingMaterial.material_id))
+        )
+        assert first.flow_kind == "PUTAWAY" and first.execution_state == "PUTTING"
+        assert first.decision_state == "ACCEPTED" and first.put_consumed_at_ms is None
+        assert first.next_source_action == source and first.next_source_action_consumed_at_ms == 60
+        assert first.next_source_material_id == second.material_id
+        assert second.authorized_by_material_id == first.material_id
+        assert second.grant_kind == "NEXT_SOURCE_ACTION"
+        assert second.grant_round_id == first.final_decision_round_id
+        assert second.pick_command_code and second.pick_command_code != first.put_command_code
+        assert second.execution_state == "PICKING" and second.target_kind is None
+        assert await session.scalar(select(func.count()).select_from(EcsCommand)) == 3
+        decision = await session.get(SortingDecisionRound, first.final_decision_round_id)
+        assert decision.response_snapshot["data"] == data
+        assert decision.round_state == "ACCEPTED"
+
+
+async def cancel_source(session):
+    from app.businesses._components.sorting_task.contracts import Cancel
+    from app.businesses.smt_auto.task_service import AutoTaskService
+
+    ctx = SimpleNamespace(
+        session=session,
+        operation="sorting.task.cancel@v1",
+        operation_id="stop",
+        timestamp=41,
+        parsed={},
+    )
+    await AutoTaskService().accept_task_cancel(
+        ctx,
+        Cancel(
+            task_id="t",
+            cancel_scope="PLAN_MEMBERS",
+            source_racks=[dict(rack_id="rack", plan_revision=1)],
+        ),
+    )
+
+
+@pytest.mark.parametrize("sent", [False, True])
+async def test_member_cancel_preserves_pick_evidence_without_new_action(ready_inbound, sent):
+    host = ready_inbound
+    async with host.factory.begin() as session:
+        if sent:
+            await host.inbound.advance(session, work_line_id=1, plate_id=host.plate_id, now_ms=40)
+        plate = await session.get(AutoInboundPlate, host.plate_id)
+        await cancel_source(session)
+        assert plate.parent_cancel_operation_id == "stop"
+        assert plate.pending is sent
+    if sent:
+        await host.arm_result(plate.pick_command_code, scan=True)
+    async with host.factory.begin() as session:
+        plate = await host.inbound.advance(
+            session, work_line_id=1, plate_id=host.plate_id, now_ms=50
+        )
+        assert plate.business_status == "CANCELLED" and not plate.pending
+        assert plate.pick_state == ("SUCCEEDED" if sent else "NOT_REQUESTED")
+        assert plate.decision_operation_id is None and plate.put_command_code is None
+        assert await session.scalar(select(func.count()).select_from(EcsCommand)) == int(sent)
+
+        assert await host.inbound.source_clear(session, job_id=plate.source_rack_job_id)
+
+
+@pytest.mark.parametrize("phase", ["decide", "put", "report", "completed", "invalid_successor"])
+async def test_inbound_late_evidence_never_launches_cancelled_successor(ready_inbound, phase):
+    host = ready_inbound
+
+    async def advance(now_ms):
+        async with host.factory.begin() as session:
+            return await host.inbound.advance(
+                session, work_line_id=1, plate_id=host.plate_id, now_ms=now_ms
+            )
+
+    first = await advance(40)
+    await host.arm_result(first.pick_command_code, scan=True)
+    await advance(50)
+    target = dict(
+        bin_code="A000000001",
+        cell_id="DEST",
+        bin_type=9,
+        cell_index=2,
+        reel_layer=0,
+        reel_thickness=20,
+        size_inch=13,
+        reel_diameter=330.2,
+        reel_totalthickness=0,
+    )
+    data = dict(result="ACCEPT", target=target, detailMessage="OK")
+    if phase in ("decide", "invalid_successor"):
+        source = {**first.source_locator, **first.source_params}
+        if phase == "invalid_successor":
+            source["rack_id"] = "unassigned"
+        data["next_source_action"] = source
+    if phase == "decide":
+        async with host.factory.begin() as session:
+            await cancel_source(session)
+    await host.settle("putaway.material.decide@v1", data)
+    first = await advance(60)
+    if phase == "decide":
+        assert first.business_status == "CANCELLED" and first.decision_state == "ACCEPTED"
+        assert first.put_command_code is None and first.next_source_material_id is None
+        assert first.next_source_action_consumed_at_ms is None
+        return
+    assert first.put_command_code
+    if phase == "put":
+        async with host.factory.begin() as session:
+            await cancel_source(session)
+    await host.arm_result(first.put_command_code)
+    first = await advance(70)
+    assert first.execution_state == "PUT_SUCCEEDED"
+    if phase == "put":
+        assert first.business_status == "CANCELLED" and first.report_message_id is None
+        return
+    assert first.report_message_id
+    if phase == "report":
+        async with host.factory.begin() as session:
+            await cancel_source(session)
+    await host.settle("putaway.material.movement_report@v1", {}, "RECORDED")
+    async with host.factory.begin() as session:
+        first = await host.inbound.advance_report(session, plate_id=first.id, now_ms=80)
+        assert first.report_state == "RECORDED" and first.report_response_ref
+        if phase == "completed":
+            await cancel_source(session)
+            assert first.parent_cancel_operation_id == "stop"
+            assert first.business_status == "COMPLETED" and first.completed_at_ms == 80
+            return
+        assert first.business_status == ("REVIEW" if phase == "invalid_successor" else "CANCELLED")
+        assert not first.pending and not first.completed_at_ms
+        assert await session.scalar(select(func.count()).select_from(EcsCommand)) == 2

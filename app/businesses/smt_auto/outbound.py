@@ -11,16 +11,19 @@ from app.integrations.ecs_command import CommandOwner
 from app.integrations.ecs_command.contracts import ResultEnvelope
 from app.models import WorkLine
 
+from . import material_state
 from ._execution_facts import (
     arrival_is_open,
     ensure_exception_cleared,
     observe_arm_result,
     read_decision,
+    read_movement_report,
 )
 from .ecs_command import ArmResult, PickAndPut
 from .inbound import PhysicalSettings
 from .inbound_contracts import Scan
 from .locking import lock_line
+from .material_cancel import drain_decisions, drain_material
 from .models import (
     AutoBinWork,
     AutoOutboundDecisionRound,
@@ -179,6 +182,8 @@ class Outbound:
             ctx.note("PLATFORM_SCAN_PICK_NOT_FOUND")
             return
         plate = plates[0]
+        if plate.parent_cancelled_at_ms is not None:
+            return True
         snapshot = plate.source_arrival_snapshot
         command = snapshot.get("pick_command", {})
         params = command.get("params", {})
@@ -336,20 +341,22 @@ class Outbound:
         }
         plate.source_arrival_snapshot = snapshot
         plate.barcode, plate.scanned_at_ms = pending["barcode"], pending["timestamp"]
-        session.add(
-            AutoOutboundDecisionRound(
-                task_id=plate.task_id,
-                plate_id=plate.id,
-                purpose="MATERIAL_DECIDE",
-                stage_key=self._material_stage(plate),
-                round_no=1,
-                operation=operation,
-                operation_id=identity,
-                message_id=ref.message_id,
-                request_data=data,
-                unresolved=True,
-            )
+        decision = AutoOutboundDecisionRound(
+            flow_kind=plate.flow_kind,
+            task_id=plate.task_id,
+            plate_id=plate.id,
+            purpose="MATERIAL_DECIDE",
+            stage_key=self._material_stage(plate),
+            round_no=1,
+            operation=operation,
+            operation_id=identity,
+            message_id=ref.message_id,
+            request_data=data,
+            unresolved=True,
         )
+        session.add(decision)
+        await session.flush()
+        material_state.decision_requested(plate, decision)
         await session.flush()
 
     async def _pick_scan(self, session, plate, *, correcting=False):
@@ -378,7 +385,7 @@ class Outbound:
             return None
 
     async def _grant(self, session, plate, *, new_pick=False):
-        if plate.grant_kind == "RETRY":
+        if plate.grant_kind == "EMPTY_RETRY":
             grant = await session.get(AutoOutboundDecisionRound, plate.grant_round_id)
             parent = (
                 await session.get(AutoOutboundPlate, grant.plate_id)
@@ -401,7 +408,7 @@ class Outbound:
                 and await self._grant(session, parent, new_pick=new_pick)
                 and await self._empty_closed(session, parent) == "RETRY"
             )
-        if plate.grant_kind != "READY":
+        if plate.grant_kind != "WORK_PLAN":
             return False
         grant = await session.get(AutoOutboundDecisionRound, plate.grant_round_id)
         if (
@@ -470,7 +477,9 @@ class Outbound:
 
     async def _work_plan_pick_ready(self, session, plate, round_):
         # WAIT keeps the same exception trigger, even though each evaluation has a new ID.
-        while round_.trigger_plate_id is None and round_.previous_round_id is not None:
+        while (
+            round_.normal_continuation or round_.trigger_plate_id is None
+        ) and round_.previous_round_id is not None:
             previous = await session.get(AutoOutboundDecisionRound, round_.previous_round_id)
             if (
                 previous is None
@@ -612,7 +621,7 @@ class Outbound:
 
     async def _pick_role(self, session, task, plate, bindings, scanner):
         is_bin = plate.bin_work_id is not None
-        if task.status != "EXECUTING" and not (task.status == "CANCELLED" and is_bin):
+        if task.status != "EXECUTING" or plate.parent_cancelled_at_ms is not None:
             return None
         if is_bin and (scanner is None or scanner.device_role != "PLATFORM_SCANNER"):
             return None
@@ -627,7 +636,7 @@ class Outbound:
         return None
 
     async def _bin_normal_ready(self, session, plate):
-        if plate.bin_work_id is None or plate.grant_kind != "READY":
+        if plate.grant_kind != "WORK_PLAN":
             return False
         round_ = await session.get(AutoOutboundDecisionRound, plate.grant_round_id)
         return bool(round_ and round_.normal_continuation)
@@ -636,7 +645,7 @@ class Outbound:
     def _pick_priority(plate, normal):
         if plate.bin_work_id is None:
             return (1, plate.id)
-        return (0 if normal or plate.grant_kind == "RETRY" else 2, plate.id)
+        return (0 if normal or plate.grant_kind == "EMPTY_RETRY" else 2, plate.id)
 
     async def _rack_put_accepted(self, session, plate, rack_arm_code):
         put = (plate.source_arrival_snapshot or {}).get("put_command", {})
@@ -668,6 +677,8 @@ class Outbound:
             .join(AutoTask, AutoTask.task_id == AutoOutboundPlate.task_id)
             .where(
                 AutoTask.work_line_id == work_line_id,
+                AutoOutboundPlate.task_id == plate.task_id,
+                AutoOutboundPlate.parent_cancelled_at_ms.is_(None),
                 AutoOutboundPlate.pick_command_code.is_not(None),
                 AutoOutboundPlate.put_consumed_at_ms.is_(None),
                 AutoOutboundPlate.empty_observation.is_(None),
@@ -677,6 +688,19 @@ class Outbound:
         for original in outstanding:
             if original.task_id != plate.task_id:
                 continue
+            pipelined = False
+            if (
+                normal
+                and original.execution_state
+                in ("AT_SCAN", "TARGET_PREPARING", "PUT_PENDING", "PUTTING")
+                and original.pick_consumed_at_ms is not None
+                and original.bin_work_id == plate.bin_work_id
+                and original.source_member_id == plate.source_member_id
+            ):
+                grant = await session.get(AutoOutboundDecisionRound, plate.grant_round_id)
+                pipelined = grant.trigger_plate_id == original.id
+                if pipelined and original.put_command_code is None:
+                    continue
             put = (original.source_arrival_snapshot or {}).get("put_command", {})
             if put.get("params", {}).get("source") == SCAN and await self._result(
                 session, original, "put"
@@ -689,7 +713,12 @@ class Outbound:
                 or not normal
                 or plate.bin_work_id != original.bin_work_id
                 or plate.task_id != original.task_id
-                or not await self._rack_put_accepted(session, original, rack_arm_code)
+                or not (
+                    pipelined
+                    and put.get("device_code") == rack_arm_code
+                    and put.get("params", {}).get("source") == SCAN
+                    or await self._rack_put_accepted(session, original, rack_arm_code)
+                )
             ):
                 return False, None
             handoff = dict(
@@ -700,7 +729,19 @@ class Outbound:
         return True, handoff
 
     async def advance(self, session, *, work_line_id, plate_id, now_ms, timing=None):
-        bindings = await lock_line(session, self.dispatch, work_line_id, timing=timing)
+        task_id = await session.scalar(
+            select(AutoOutboundPlate.task_id).where(AutoOutboundPlate.id == plate_id)
+        )
+        if task_id is None:
+            return None
+        bindings = await lock_line(
+            session,
+            self.dispatch,
+            work_line_id,
+            timing=timing,
+            task_id=task_id,
+            material_id=plate_id,
+        )
         return await self.advance_locked(
             session,
             work_line_id=work_line_id,
@@ -717,6 +758,19 @@ class Outbound:
         task = await session.get(AutoTask, plate.task_id) if plate else None
         if task is None or task.work_line_id != work_line_id or task.business_type != "outbound":
             return plate
+        if task.status == "CANCELLED" and plate.parent_cancelled_at_ms is None:
+            plate.parent_cancelled_at_ms = task.closed_at_ms or now_ms
+            plate.parent_cancel_basis = {"kind": "TASK", "reason": task.cancel_reason}
+        if plate.parent_cancelled_at_ms is not None:
+            return await drain_material(session, self, plate, OWNER, now_ms)
+        prior_pending = False
+        if (plate.platform_scan_revision or 1) > 1 and plate.current_decision_round_id:
+            prior_pending = await drain_decisions(
+                session, self, plate, now_ms, superseded_only=True
+            )
+            if plate.business_status == "COMPLETED" and plate.target_kind == "RACK_SLOT":
+                plate.pending = prior_pending
+                return plate
         line = await session.get(WorkLine, work_line_id)
         settings = self.settings.get(work_line_id)
         enabled = bool(
@@ -792,7 +846,7 @@ class Outbound:
                 timeout_ms=timeout,
                 command=command,
             )
-            plate.pick_command_code = view.command_code
+            material_state.command_created(plate, "pick", view.command_code)
             original = dict(
                 device_code=role.device_code, timeout_ms=timeout, params=command.model_dump()
             )
@@ -938,6 +992,7 @@ class Outbound:
                     current.retry_after_ms = data["retry_after_ms"]
                     current.next_eligible_at_ms = now_ms + current.retry_after_ms
                     current.unresolved = False
+                    material_state.decision_received(plate, current)
                     return plate
                 if (
                     current.next_eligible_at_ms != current.consumed_at_ms + data["retry_after_ms"]
@@ -952,21 +1007,27 @@ class Outbound:
             identity = str(uuid7())
             model = BinDecide if plate.bin_work_id else RackDecide
             ref = await self.requests.send(session, model(**context), operation_id=identity)
-            session.add(
-                AutoOutboundDecisionRound(
-                    task_id=task.task_id,
-                    plate_id=plate.id,
-                    purpose="MATERIAL_DECIDE",
-                    stage_key=self._material_stage(plate),
-                    round_no=current.round_no + 1 if current else 1,
-                    previous_round_id=current.id if current else None,
-                    operation=operation,
-                    operation_id=identity,
-                    message_id=ref.message_id,
-                    request_data=context,
-                    unresolved=True,
-                )
+            decision = AutoOutboundDecisionRound(
+                flow_kind=plate.flow_kind,
+                task_id=task.task_id,
+                plate_id=plate.id,
+                purpose="MATERIAL_DECIDE",
+                stage_key=self._material_stage(plate),
+                round_no=current.round_no + 1 if current else 1,
+                previous_round_id=current.id if current else None,
+                operation=operation,
+                operation_id=identity,
+                message_id=ref.message_id,
+                request_data=context,
+                unresolved=True,
             )
+            session.add(decision)
+            await session.flush()
+            material_state.decision_requested(plate, decision)
+            if plate.decision_attempt_count == 1:
+                await self._continue_normal(
+                    session, task, plate, now_ms, enabled=enabled, bindings=bindings
+                )
             await session.flush()
             return plate
         if plate.final_decision_round_id not in (None, current.id):
@@ -978,11 +1039,9 @@ class Outbound:
             current.response_recorded_at_ms = current.consumed_at_ms = now_ms
             current.unresolved = False
             plate.final_decision_round_id = current.id
+            material_state.decision_received(plate, current)
             plate.target_snapshot = target
-            if not is_ng:
-                await self._continue_normal(
-                    session, task, plate, now_ms, enabled=enabled, bindings=bindings
-                )
+
         if plate.target_snapshot != target:
             return plate
         if plate.put_command_code is None:
@@ -1022,7 +1081,7 @@ class Outbound:
                 timeout_ms=timeout_ms,
                 command=command,
             )
-            plate.put_command_code = view.command_code
+            material_state.command_created(plate, "put", view.command_code)
             # Keep the exact target locator available to the public rack authority reader.
             plate.source_arrival_snapshot = {
                 **plate.source_arrival_snapshot,
@@ -1036,7 +1095,7 @@ class Outbound:
         put = await self._result(session, plate, "put")
         if put is None:
             return plate
-        plate.put_consumed_at_ms = plate.put_consumed_at_ms or now_ms
+        material_state.put_succeeded(plate, put, now_ms)
         if plate.report_message_id is None:
             report = dict(
                 task_id=task.task_id,
@@ -1051,13 +1110,14 @@ class Outbound:
             ref = await self.requests.send(
                 session, MovementReport(**report), operation_id=plate.report_operation_id
             )
+            plate.report_sent_at_ms = now_ms
             plate.report_message_id, plate.report_data = ref.message_id, report
         if is_ng and enabled:
             round_ = await self._continue_exception(
                 session, task, plate, now_ms, source_done=False, bindings=bindings
             )
             if round_ is not None:
-                plate.pending = False
+                plate.pending = prior_pending
         await session.flush()
         return plate
 
@@ -1192,6 +1252,9 @@ class Outbound:
         if rounds is None:
             return
         plate.empty_observation = context
+        plate.execution_state = "FAILED"
+        plate.pick_state = "FAILED"
+        plate.physical_failure_code = "PICK_EMPTY"
         plate.pick_consumed_at_ms = plate.pick_consumed_at_ms or now_ms
         round_ = rounds[-1] if rounds else None
         pick_empty_ng = (
@@ -1297,6 +1360,7 @@ class Outbound:
                 else:
                     plate.final_decision_round_id = round_.id
                     plate.physical_closure_basis = self._empty_basis(plate, round_)
+                    material_state.complete(plate, now_ms)
                     if decision.result == "RETRY":
                         session.add(
                             AutoOutboundPlate(
@@ -1305,7 +1369,8 @@ class Outbound:
                                 source_member_id=plate.source_member_id,
                                 source_rack_job_id=plate.source_rack_job_id,
                                 source_preparation_action_id=plate.source_preparation_action_id,
-                                grant_kind="RETRY",
+                                **material_state.grant_fields(task, round_, plate.plan_revision),
+                                grant_kind="EMPTY_RETRY",
                                 grant_round_id=round_.id,
                                 grant_snapshot=data,
                                 source_locator=plate.source_locator,
@@ -1400,18 +1465,25 @@ class Outbound:
 
     async def _continue_normal(self, session, task, plate, now_ms, *, enabled, bindings):
         common = dict(work_line_id=task.work_line_id, now_ms=now_ms, locked_bindings=bindings)
+        plan = None
         if plate.bin_work_id is not None:
             work = await session.get(AutoBinWork, plate.bin_work_id)
-            if work is not None and task.status in ("EXECUTING", "CANCELLED"):
+            if work is not None and task.status == "EXECUTING":
                 work.normal_plan_due = True
                 if enabled:
-                    await self.work_plans.start_bin(session, arrival_id=work.arrival_id, **common)
+                    plan = await self.work_plans.start_bin(
+                        session, arrival_id=work.arrival_id, **common
+                    )
         else:
             member = await session.get(AutoOutboundSourceMember, plate.source_member_id)
             if member is not None and task.status == "EXECUTING":
                 member.normal_plan_due = True
                 if enabled:
-                    await self.work_plans.start_return_face(session, member_id=member.id, **common)
+                    plan = await self.work_plans.start_return_face(
+                        session, member_id=member.id, **common
+                    )
+        if plan is not None and plan.normal_continuation and plan.trigger_plate_id is None:
+            plan.trigger_plate_id = plate.id
 
     async def _final_material(self, session, plate):
         if plate.put_command_code is None and plate.source_arrival_snapshot.get(
@@ -1587,24 +1659,12 @@ class Outbound:
             occurred_at=put.finish_time,
         )
 
-    async def _report_accepted(self, session, plate):
+    async def _normal_report(self, session, plate, *, consuming=False):
         expected = await self._expected_report(session, plate)
         if expected is None or plate.report_message_id is None or plate.report_data != expected:
-            return False
-        report = await self.requests.get_result(
-            session,
-            message_id=plate.report_message_id,
-            operation=REPORT,
-            operation_id=plate.report_operation_id,
-        )
-        return (
-            (report.message_id, report.operation, report.operation_id)
-            == (plate.report_message_id, REPORT, plate.report_operation_id)
-            and report.availability == "FOUND"
-            and report.response_state == "VALID"
-            and report.http_status == 200
-            and report.response_code in ("RECORDED", "DUPLICATE")
-            and report.response_data == {}
+            return None
+        return await read_movement_report(
+            self.requests, session, plate, REPORT, consuming=consuming
         )
 
     async def closed(self, session, plate):
@@ -1657,39 +1717,28 @@ class Outbound:
                 operation_id=plate.report_operation_id,
             )
             return report.availability == "FOUND" and report.delivery_status == "ABANDONED"
-        if (
-            plate.report_consumed_at_ms is None
-            or plate.report_response is None
-            or not await self._report_accepted(session, plate)
-        ):
+        if plate.report_consumed_at_ms is None or plate.report_response is None:
             return False
-        report = await self.requests.get_result(
-            session,
-            message_id=plate.report_message_id,
-            operation=REPORT,
-            operation_id=plate.report_operation_id,
-        )
-        return plate.report_response == dict(
+        report = await self._normal_report(session, plate)
+        return report is not None and plate.report_response == dict(
             http_status=200, code=report.response_code, timestamp=report.response_timestamp, data={}
         )
 
     async def advance_report(self, session, *, plate_id, now_ms):
         plate = await session.get(AutoOutboundPlate, plate_id, with_for_update=True)
-        if plate is None or not await self._report_accepted(session, plate):
+        if plate is None or plate.report_consumed_at_ms is not None:
             return plate
-        report = await self.requests.get_result(
-            session,
-            message_id=plate.report_message_id,
-            operation=REPORT,
-            operation_id=plate.report_operation_id,
-        )
-        plate.report_response = dict(
-            http_status=200, code=report.response_code, timestamp=report.response_timestamp, data={}
-        )
-        plate.report_consumed_at_ms = plate.report_consumed_at_ms or now_ms
-        plate.direct_obligations_closed_at_ms = plate.direct_obligations_closed_at_ms or now_ms
-        if plate.report_data["to_locator"]["type"] != "NG_ZONE":
-            plate.pending = False
+        report = await self._normal_report(session, plate, consuming=True)
+        if report is None:
+            return plate
+        material_state.record_report(plate, report, now_ms)
+        if (
+            plate.parent_cancelled_at_ms is not None
+            or plate.report_data["to_locator"]["type"] != "NG_ZONE"
+        ):
+            plate.pending = (plate.platform_scan_revision or 1) > 1 and await drain_decisions(
+                session, self, plate, now_ms, superseded_only=True
+            )
         else:
             final = await session.get(AutoOutboundDecisionRound, plate.final_decision_round_id)
             if final.response_snapshot["data"]["source_disposition"] == "CLOSE":
@@ -1919,6 +1968,8 @@ class Outbound:
             )
         )
         for plate in plates:
+            if material_state.cancelled_and_drained(plate):
+                continue
             if await self._pick_scan(session, plate) is None and not (
                 plate.empty_observation is not None and await self.closed(session, plate)
             ):
@@ -1935,6 +1986,8 @@ class Outbound:
             )
         )
         for plate in plates:
+            if material_state.cancelled_and_drained(plate):
+                continue
             if plate.target_rack_job_id == job_id and plate.put_call_key is not None:
                 if await self._result(session, plate, "put") is None:
                     return False
@@ -2112,7 +2165,8 @@ class Outbound:
             for p in plates
             if p.pick_command_code is None
             and (
-                p.grant_round_id in replacement_rounds or (replacements and p.grant_kind == "RETRY")
+                p.grant_round_id in replacement_rounds
+                or (replacements and p.grant_kind == "EMPTY_RETRY")
             )
             and await self._grant(session, p)
         }

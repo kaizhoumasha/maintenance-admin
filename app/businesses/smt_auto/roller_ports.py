@@ -14,6 +14,7 @@ from app.businesses._components.bin_roller.ports import (
 )
 from app.businesses._components.rack_dispatch.contracts import Coverage, FactRef, PointRef
 from app.core.clock import unix_ms
+from app.core.strict_json import canonical_digest
 from app.integrations.ecs_callback import EcsEventContext
 from app.models import WorkLine
 
@@ -199,6 +200,84 @@ class RollerPorts:
             task is None or task.plan_revision < decision["current_plan_revision"]
         )
 
+    async def accept_inbound_batch(
+        self, session, *, task_id, work_line_id, source, operation_id, members
+    ):
+        """Claim one validated BinRoller manifest under its exact supply assignment."""
+        task = await session.get(AutoTask, task_id)
+        if task is None or task.work_line_id != work_line_id or task.status != "EXECUTING":
+            return False
+        rack = await session.scalar(
+            select(AutoSupplyMember)
+            .where(
+                AutoSupplyMember.task_id == task_id,
+                AutoSupplyMember.plan_revision == source.plan_revision,
+                AutoSupplyMember.rack_id == source.rack_id,
+                AutoSupplyMember.rack_face == source.rack_face,
+            )
+            .with_for_update()
+        )
+        if not rack or rack.cancelled_at_ms is not None:
+            return False
+        if any(
+            (m["source_locator"]["rack_id"], m["source_locator"]["rack_face"])
+            != (source.rack_id, source.rack_face)
+            for m in members
+        ):
+            return False
+        existing = list(
+            await session.scalars(
+                select(AutoBinWork)
+                .where(
+                    AutoBinWork.task_id == task_id,
+                    AutoBinWork.inbound_batch_operation_id == operation_id,
+                )
+                .order_by(AutoBinWork.id)
+            )
+        )
+        if existing:
+            return (
+                all(row.sorting_rack_id == rack.id for row in existing)
+                and [row.inbound_snapshot for row in existing] == members
+            )
+        conflict = await session.scalar(
+            select(AutoBinWork.id)
+            .where(
+                AutoBinWork.task_id == task_id,
+                AutoBinWork.plan_revision == source.plan_revision,
+                AutoBinWork.bin_code.in_([m["bin_code"] for m in members]),
+                AutoBinWork.association == "TASK",
+                AutoBinWork.production_hold_reason.is_(None),
+            )
+            .limit(1)
+        )
+        if conflict is not None:
+            rack.status = "REVIEW"
+            return False
+        rack.status, rack.arrival_state = "ACTIVE", "ARRIVED"
+        for member in members:
+            session.add(
+                AutoBinWork(
+                    task_id=task_id,
+                    work_line_id=work_line_id,
+                    workline_code=task.workline_code,
+                    task_type=task.task_type,
+                    business_type=task.business_type,
+                    association="TASK",
+                    plan_revision=rack.plan_revision,
+                    sorting_rack_id=rack.id,
+                    origin_kind="RACK_BATCH",
+                    bin_code=member["bin_code"],
+                    bin_location=member["source_locator"]["slot_id"],
+                    inbound_batch_operation_id=operation_id,
+                    inbound_snapshot=member,
+                    bin_member_ref=canonical_digest([operation_id, member]),
+                    pending=False,
+                )
+            )
+        await session.flush()
+        return True
+
     async def accept_scan2(self, ctx: EcsEventContext, arrival: Scan2Arrival) -> str:
         session = ctx.session
         original = await session.scalar(
@@ -213,21 +292,63 @@ class RollerPorts:
         task = await session.get(AutoTask, current.task_id) if current.task_id else None
         reason = None
         exception_basis = None
-        if arrival.bin_code is not None:
-            originals = (
-                await self.task_flow.original_inprocess(
-                    session, work_line_id=arrival.work_line_id, bin_code=arrival.bin_code
-                )
-                if self.task_flow is not None
-                else tuple(
-                    await session.scalars(
-                        select(AutoBinWork)
-                        .where(
-                            AutoBinWork.work_line_id == arrival.work_line_id,
-                            AutoBinWork.bin_code == arrival.bin_code,
-                        )
-                        .order_by(AutoBinWork.id)
+        member = None
+        if task and current.is_valid and arrival.bin_code is not None:
+            candidates = list(
+                await session.scalars(
+                    select(AutoBinWork)
+                    .where(
+                        AutoBinWork.task_id == task.task_id,
+                        AutoBinWork.work_line_id == arrival.work_line_id,
+                        AutoBinWork.bin_code == arrival.bin_code,
+                        AutoBinWork.origin_kind == "RACK_BATCH",
+                        AutoBinWork.status == "PENDING",
+                        AutoBinWork.arrival_id.is_(None),
                     )
+                    .order_by(AutoBinWork.id)
+                    .limit(2)
+                    .with_for_update()
+                )
+            )
+            if len(candidates) == 1:
+                member = candidates[0]
+            elif not candidates and arrival.raw_bin_code == f"{arrival.bin_code}-C":
+                completed = await session.scalar(
+                    select(AutoBinWork.arrival_id).where(
+                        AutoBinWork.task_id == task.task_id,
+                        AutoBinWork.plan_revision == task.plan_revision,
+                        AutoBinWork.bin_code == arrival.bin_code,
+                        AutoBinWork.association == "TASK",
+                        AutoBinWork.status == "COMPLETED",
+                        AutoBinWork.release_consumed_at_ms.is_not(None),
+                    )
+                )
+                if completed is not None:
+                    return completed
+            if member is None and (
+                candidates
+                or await session.scalar(
+                    select(AutoSupplyMember.id)
+                    .where(AutoSupplyMember.task_id == task.task_id)
+                    .limit(1)
+                )
+                is not None
+            ):
+                reason = "UNRESOLVED_BATCH"
+        if arrival.bin_code is not None and member is None and reason is None:
+            scope = (AutoBinWork.task_id == task.task_id,) if task and current.is_valid else ()
+            originals = tuple(
+                await session.scalars(
+                    select(AutoBinWork)
+                    .where(
+                        *scope,
+                        AutoBinWork.work_line_id == arrival.work_line_id,
+                        AutoBinWork.bin_code == arrival.bin_code,
+                        AutoBinWork.arrival_id.is_not(None),
+                        AutoBinWork.release_consumed_at_ms.is_(None),
+                        AutoBinWork.cancelled_at_ms.is_(None),
+                    )
+                    .order_by(AutoBinWork.id)
                 )
             )
             if originals:
@@ -257,23 +378,31 @@ class RollerPorts:
             if await self.confirmation_pending(session, task_id=task.task_id):
                 reason = "CONFIRMATION_PENDING"
         association = "TASK" if task else "EXCEPTION" if reason else "NO_TASK"
-        session.add(
-            AutoBinWork(
-                **asdict(arrival),
+        if member is None or reason not in (None, "CONFIRMATION_PENDING"):
+            member = AutoBinWork(
                 task_id=task.task_id if task else None,
+                work_line_id=arrival.work_line_id,
+                workline_code=task.workline_code if task else None,
+                task_type=task.task_type if task else None,
+                plan_revision=task.plan_revision if task and not reason else None,
                 business_type=task.business_type if task else None,
                 association=association,
-                production_hold_reason=reason,
-                exception_basis=exception_basis,
-                pending=reason in (None, "CONFIRMATION_PENDING"),
             )
-        )
+            session.add(member)
+        member.arrival_id = arrival.arrival_id
+        member.raw_bin_code, member.bin_code = arrival.raw_bin_code, arrival.bin_code
+        member.device_code, member.scanned_at = arrival.device_code, arrival.scanned_at
+        member.arrival_snapshot = asdict(arrival)
+        member.production_hold_reason, member.exception_basis = reason, exception_basis
+        member.pending = reason in (None, "CONFIRMATION_PENDING")
+        member.status = "AT_SCAN2" if member.pending else "REVIEW"
         await session.flush()
         if self.work_plans is not None and association == "TASK" and reason is None:
             await self.work_plans.start_bin(
                 session,
                 work_line_id=arrival.work_line_id,
                 arrival_id=arrival.arrival_id,
+                task_id=task.task_id,
                 now_ms=unix_ms(datetime.now(UTC)),
             )
         return arrival.arrival_id

@@ -436,6 +436,25 @@ async def test_bin_scan_revision_ignores_previous_unresolved_round(outbound_host
         )
         assert current.final_decision_round_id == new.id
         assert current.put_command_code
+        original_put = current.put_command_code
+    await host.settle(
+        "outbound.bin.material.decide@v1",
+        dict(
+            result="REJECT",
+            business_exception_code="BARCODE_INVALID",
+            source_disposition="CLOSE",
+            ng_locator=dict(type="NG_ZONE", zone_code="NG"),
+        ),
+        operation_id=old.operation_id,
+    )
+    async with host.factory.begin() as session:
+        current = await host.outbound.advance(
+            session, work_line_id=1, plate_id=plate.id, now_ms=130
+        )
+        prior = await session.get(AutoOutboundDecisionRound, old.id)
+        assert not prior.unresolved and prior.result == "REJECT"
+        assert current.final_decision_round_id == new.id
+        assert current.put_command_code == original_put and current.target_kind == "RACK_SLOT"
 
 
 @pytest.mark.parametrize(
@@ -473,6 +492,10 @@ async def test_original_bin_pick_put_report_survives_wait_and_disable(
         plate_id = plate.id
         if cancel:
             (await session.get(AutoTask, "t")).status = "CANCELLED"
+            await host.outbound.advance(session, work_line_id=1, plate_id=plate_id, now_ms=35)
+            assert plate.business_status == "CANCELLED" and not plate.pending
+            assert plate.pick_command_code is None and plate.put_command_code is None
+            return
         if disabled:
             line = await session.get(WorkLine, 1)
             bindings = line.device_bindings
@@ -582,7 +605,7 @@ async def test_original_bin_pick_put_report_survives_wait_and_disable(
         assert plate.report_data["occurred_at"] == 99
         ports = AutoRackPorts(host.dispatch, outbound=host.outbound)
         demand, handoff = await ports.facts(session, job_id=plate.target_rack_job_id)
-        assert demand.state == ("NONE" if cancel else "CONTINUE")
+        assert demand.state == "CONTINUE"
         assert handoff.state == "CLEAR"
         assert plate.report_data["source_locator"] == dict(
             type="BIN_CELL", bin_code="A000000001", cell_id="C1"
@@ -657,6 +680,10 @@ async def test_rejected_ng_report_can_be_manually_overridden_to_resume(decided_o
             session, work_line_id=1, plate_id=host.plate_id, now_ms=70
         )
         assert plate.report_data["to_locator"]["type"] == "NG_ZONE"
+        assert plate.business_exception_code == "BARCODE_INVALID"
+        assert plate.decision_state == "REJECTED" and plate.target_kind == "NG_ZONE"
+        assert plate.execution_state == "PUT_SUCCEEDED"
+        assert plate.business_status == "OPEN" and plate.report_state == "PENDING"
         mid = plate.report_message_id
     with pytest.raises(ValueError):
         async with host.factory.begin() as session:
@@ -781,7 +808,8 @@ async def test_only_original_pick_wait_can_pause_the_bin_and_task(outbound_host)
     assert not await check()
 
 
-async def test_put_ack_keeps_successor_runnable_until_pick_handoff(decided_outbound):
+@pytest.mark.parametrize("acked", [False, True])
+async def test_successor_pick_does_not_wait_for_put_ack(decided_outbound, acked):
     host = decided_outbound
     check = periodic_service(host).periodic_terminal
     await host.settle("outbound.bin.material.decide@v1", accepted_target())
@@ -791,7 +819,8 @@ async def test_put_ack_keeps_successor_runnable_until_pick_handoff(decided_outbo
         )
         put = first.put_command_code
     await host.settle("outbound.bin.work_plan@v1", ready_bin())
-    await host.arm_ack(put)
+    if acked:
+        await host.arm_ack(put)
     assert not await check()
     async with host.factory.begin() as session:
         await consume_bin_plan(host, session, now_ms=70)
@@ -805,6 +834,8 @@ async def test_put_ack_keeps_successor_runnable_until_pick_handoff(decided_outbo
         assert second.source_arrival_snapshot["pick_command"]["platform_handoff"]["code"] == put
         assert second.pick_command_code != put
         assert (await session.get(AutoOutboundPlate, host.plate_id)).put_result_ref is None
+    if not acked:
+        await host.arm_ack(put)
     await host.arm_ack(second.pick_command_code)
     assert await check()
     async with host.factory.begin() as session:
@@ -1175,3 +1206,32 @@ async def test_bin_pick_empty_consumes_source_done_on_periodic_scan(outbound_hos
             )
         )
         assert len(rounds.all()) == 1
+
+
+async def test_next_pick_can_start_while_prior_decision_is_in_flight(decided_outbound):
+    host = decided_outbound
+    await host.settle("outbound.bin.work_plan@v1", ready_bin())
+    async with host.factory.begin() as session:
+        await consume_bin_plan(host, session, now_ms=51)
+        second = await session.scalar(
+            select(AutoOutboundPlate).where(AutoOutboundPlate.id != host.plate_id)
+        )
+        first = await session.get(AutoOutboundPlate, host.plate_id)
+        assert first.decision_state == "PENDING" and first.put_command_code is None
+        await host.outbound.advance(session, work_line_id=1, plate_id=second.id, now_ms=52)
+        assert second.pick_command_code and second.pick_state == "PENDING"
+    await host.settle("outbound.bin.material.decide@v1", accepted_target())
+    async with host.factory.begin() as session:
+        first = await host.outbound.advance(
+            session, work_line_id=1, plate_id=host.plate_id, now_ms=53
+        )
+        assert first.put_command_code and first.put_command_code != second.pick_command_code
+        assert first.target_kind == "RACK_SLOT" and first.execution_state == "PUTTING"
+        assert (
+            await session.scalar(
+                select(func.count())
+                .select_from(AutoOutboundDecisionRound)
+                .where(AutoOutboundDecisionRound.purpose == "WORK_PLAN")
+            )
+            == 2
+        )
