@@ -42,7 +42,10 @@ async def resolve_binding(session, device_code: str) -> DeviceBinding | None:
         return None
     roles = [role for role, code in line.device_bindings.items() if code == device_code]
     if len(roles) != 1:
-        return None
+        if set(roles) == {"WORK", "COMPLETION"}:
+            roles = ["WORK"]
+        else:
+            return None
     return DeviceBinding(
         device_id=device.id,
         device_code=device.device_code,

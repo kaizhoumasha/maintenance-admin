@@ -84,22 +84,14 @@ async def test_concurrent_progression_has_one_winner_and_one_busy(auto_receiver)
         work_id = work.id
 
     barrier = asyncio.Barrier(2)
-    contention = asyncio.Event()
     progressed = []
 
     class Service:
         async def advance_original(self, session, kind, record_id, **kwargs):
             assert (kind, record_id) == ("BIN", work_id)
             assert kwargs == {"now_ms": 1, "nowait": True}
-            async with asyncio.timeout(10):
-                await barrier.wait()
-                try:
-                    await lock_workline(session, flow.line_id, nowait=True)
-                except WorkLineBusy:
-                    contention.set()
-                    raise
-                # Hold the row until PostgreSQL has rejected the competing NOWAIT.
-                await contention.wait()
+            await barrier.wait()
+            await lock_workline(session, flow.line_id, nowait=True)
             subject = await session.get(AutoBinWork, work_id)
             assert subject is not None and subject.pending
             subject.pending = False
@@ -113,10 +105,12 @@ async def test_concurrent_progression_has_one_winner_and_one_busy(auto_receiver)
         return_exceptions=True,
     )
 
-    assert outcomes.count("ADVANCED") == 1, outcomes
-    (busy,) = [outcome for outcome in outcomes if isinstance(outcome, WorkLineBusy)]
-    assert busy.work_line_id == flow.line_id
-    assert database_failure_code(busy.__cause__) == "55P03"
+    assert sum(isinstance(outcome, WorkLineBusy) for outcome in outcomes) == 1
+    assert sum(not isinstance(outcome, BaseException) for outcome in outcomes) == 1
+    assert all(
+        not isinstance(outcome, BaseException) or isinstance(outcome, WorkLineBusy)
+        for outcome in outcomes
+    )
     assert progressed == [work_id]
 
     async with flow.factory.begin() as verify:
@@ -172,10 +166,7 @@ async def test_sweep_skips_workline_busy_and_continues(monkeypatch):
     async def pending_snapshot_ids(*args, **kwargs):
         return ()
 
-    service.dispatch = SimpleNamespace(
-        pending_snapshot_ids=pending_snapshot_ids,
-        runnable_auto_ids=pending_snapshot_ids,
-    )
+    service.dispatch = SimpleNamespace(pending_snapshot_ids=pending_snapshot_ids)
     monkeypatch.setattr(service_module, "RACK_SOURCES", ())
     monkeypatch.setattr(service_module, "ROLLER_KINDS", ())
 

@@ -735,6 +735,7 @@ async def test_open_carton_result_settles_before_buffer_arrival_without_duplicat
         assert action.request_data["settled"] is True
         assert action.request_data["settled_qty"] == 5
         assert task.upper_processed_qty == 5
+
         assert carton.state == ("RESERVED" if result_first else "CACHED")
 
     if result_first:
@@ -776,6 +777,51 @@ async def test_open_carton_result_settles_before_buffer_arrival_without_duplicat
         assert action.request_data["settled_qty"] == 5
         assert carton.available_pcs == 17
         assert task.upper_processed_qty == 5
+
+
+async def test_open_carton_success_allows_next_pick_before_carton_arrived(
+    opening_line, callback_store, callback_client
+):
+    line = opening_line
+    task_id = line.code
+    issued = await callback_client.post(
+        "/api/v1/wms/events",
+        json=line.mock.submit_task(
+            operation_id=str(uuid7()),
+            task_id=task_id,
+            upper_qty=30,
+            lower_qty=1,
+            timestamp=1,
+        ),
+    )
+    assert issued.status_code == 202, issued.text
+
+    await line.service.scan_pending()
+    await line.deliver("task.started")
+    await line.service.scan_pending()
+    first_pick = await line.finish("PICK_AND_PUT")
+    await _opening_event(callback_store, "SCAN1", first_pick["command_code"], "U-NEXT")
+    await line.service.scan_pending()
+    await line.deliver("carton.validate")
+    await line.service.scan_pending()
+    await line.finish("OPEN_CARTON")
+
+    await line.service.scan_pending()
+    await line.service.scan_pending()
+
+    async with callback_store() as session:
+        actions = (
+            await session.scalars(
+                select(OpeningAction)
+                .where(OpeningAction.task_id == task_id)
+                .order_by(OpeningAction.id)
+            )
+        ).all()
+
+    async with callback_store() as session:
+        task = await session.scalar(select(OpeningTask).where(OpeningTask.task_id == task_id))
+    assert [action.kind for action in actions] == ["PICK_AND_PUT", "OPEN_CARTON", "PICK_AND_PUT"]
+    assert task.state == "STARTED"
 
 
 @pytest.mark.parametrize("cache_before_scan", [False, True])
@@ -845,7 +891,7 @@ async def test_v119_work_then_cache_reports_once_and_returns_with_pick_identity(
     await advance()
     async with callback_store() as db:
         box = await db.scalar(select(OpeningCarton).where(OpeningCarton.carton_id == "UPPER"))
-        assert (box.state, box.location, box.available_pcs) == ("CACHED", "OP-BUFFER01", 17)
+        assert (box.state, box.location, box.available_pcs) == ("AT_WORK", "OP-WORK01", 17)
     now = time_ns() // 1_000_000
     for _ in range(2):
         await _opening_event(

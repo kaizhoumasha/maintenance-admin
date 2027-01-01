@@ -178,7 +178,11 @@ class XrayRacks:
         if location["location_code"] != point.config.location_code:
             return "RACK_POINT_MISMATCH", None
         latest = point.latest
-        if latest and latest.pending:
+        if (
+            latest
+            and latest.pending
+            and not (plan["result"] == "ACCEPT" and plan.get("target_preparation") is None)
+        ):
             if plan["result"] != "ACCEPT":
                 intent.rack_preparation_id = latest.id
             return "RACK_PREPARATION_PENDING", None
@@ -227,13 +231,18 @@ class XrayRacks:
         location = plan["target_locator"]
         rack, face = location["rack_id"], location["rack_face"]
         code = point.config.location_code
+        mode = plan.get("target_preparation")
+        # WMS ACCEPT without preparation is authoritative for this operation.
+        if mode is None:
+            if intent.rack_preparation_id is not None:
+                return "RACK_READINESS_REQUIRED", None
+            return self._put_target(point, plan, None)
         job = await self._ready(session, reel.work_line_id, code, now_ms)
         if job and (job.origin.rack_id, job.actual_face) == (rack, face):
             return self._put_target(point, plan, job)
         # A completed preparation cannot be repeated from the same allocation.
         if intent.rack_preparation_id is not None:
             return "RACK_READINESS_REQUIRED", None
-        mode = plan.get("target_preparation")
         if job:
             same_rack = job.origin.rack_id == rack
             if (same_rack and mode != "ROTATE") or (not same_rack and mode != "REPLACE"):
@@ -242,9 +251,6 @@ class XrayRacks:
                 return "RACK_PREPARATION_PENDING", None
         elif mode == "ROTATE":
             return "RACK_READINESS_REQUIRED", None
-        elif mode is None:
-            if not await self.dispatch.point_vacant_for_entry(session, point=code, rack_id=rack):
-                return "RACK_READINESS_REQUIRED", None
         else:
             jobs = await self.dispatch.jobs(
                 session,

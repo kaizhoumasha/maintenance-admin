@@ -69,7 +69,6 @@ async def test_committed_auto_receiver_wakes_worker_and_beat_recovers_original_p
 
 from app.tasks.celery_app import celery_app
 
-celery_app.conf.update(task_queues=None, task_routes=None)
 celery_app.conf.update(task_always_eager=False, task_default_queue=os.environ["AUTO_QUEUE"])
 key = "advance-business-smt_auto"
 celery_app.conf.beat_schedule = {key: celery_app.conf.beat_schedule[key]}
@@ -200,7 +199,8 @@ celery_app.conf.beat_schedule = {key: celery_app.conf.beat_schedule[key]}
                     await asyncio.sleep(poll_interval_s)
         except TimeoutError as error:
             raise AssertionError(
-                f"timed out waiting for SCAN_COMPLETED wakeup worker execution\n{path.read_text()}"
+                "timed out waiting for SCAN_COMPLETED wakeup worker execution\n"
+                f"{path.read_text()}"
             ) from error
 
     async def wait_for_periodic_success(worker, beat, excluded_task_id):
@@ -443,14 +443,12 @@ run_with_factory(os.environ["DATABASE_URL"], deliver)
             assert await real_redis.llen(queue) == 0
             await wait_for_worker_success(worker, scan_wakeup_task_id)
             worker_log = worker[1].read_text()
-            assert (
-                worker_log.count(f"Task business.advance_pending[{scan_wakeup_task_id}] received")
-                == 1
-            )
-            assert (
-                worker_log.count(f"Task business.advance_pending[{scan_wakeup_task_id}] succeeded")
-                == 1
-            )
+            assert worker_log.count(
+                f"Task business.advance_pending[{scan_wakeup_task_id}] received"
+            ) == 1
+            assert worker_log.count(
+                f"Task business.advance_pending[{scan_wakeup_task_id}] succeeded"
+            ) == 1
             await wait_for_periodic_success(worker, beat, scan_wakeup_task_id)
             decision = await poll_record(
                 AutoOutboundDecisionRound,

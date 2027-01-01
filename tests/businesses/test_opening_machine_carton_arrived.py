@@ -51,6 +51,7 @@ def _context(session, notes, role="WORK"):
         session=session,
         work_line_id=101,
         device_role=role,
+        timestamp=0,
         note=lambda reason_code, **detail: notes.append((reason_code, detail)),
     )
 
@@ -85,6 +86,43 @@ async def test_carton_arrived_at_work_updates_location_and_task_binding():
     assert carton.location == "OP-WORK01"
     assert carton.state == "AT_WORK"
     assert task.upper_carton_id == "C-001"
+    assert task.pending is True
+    assert notes == []
+
+
+@pytest.mark.asyncio
+async def test_carton_arrived_uses_contract_identity_when_event_time_precedes_command_record():
+    carton = SimpleNamespace(
+        source_command_code="pick-early-event",
+        carton_id="C-EARLY-EVENT",
+        barcode="BC-EARLY-EVENT",
+        cover_type="UPPER",
+        location="OP-BUFFER01",
+        state="RESERVED",
+        task_id="TASK-EARLY-EVENT",
+    )
+    action = _applied("TASK-EARLY-EVENT", "C-EARLY-EVENT", "OPEN_CARTON", "open-early-event")
+    action.request_data = {
+        "source_command_code": "pick-early-event",
+        "issued_at_ms": 200,
+    }
+    task = SimpleNamespace(upper_carton_id=None, lower_carton_id=None, pending=False)
+    notes = []
+    context = _context(_Session(carton, action, task), notes)
+    context.timestamp = 100
+
+    await carton_arrived(
+        context,
+        CartonArrivedData(
+            location="OP-WORK01",
+            carton_id="C-EARLY-EVENT",
+            cover_type="UPPER",
+            barcode="BC-EARLY-EVENT",
+            source_command_code="pick-early-event",
+        ),
+    )
+
+    assert action.request_data["work_arrived"] is True
     assert task.pending is True
     assert notes == []
 
@@ -129,6 +167,18 @@ def test_carton_arrived_accepts_each_contract_buffer_number(buffer_no):
     )
 
     assert payload.buffer_no == buffer_no
+
+
+def test_carton_arrived_accepts_barcode_without_carton_id():
+    payload = CartonArrivedData(
+        location="OP-WORK01",
+        cover_type="UPPER",
+        barcode="BC-BARCODE-ONLY",
+        source_command_code="pick-1",
+    )
+
+    assert payload.carton_id is None
+    assert payload.barcode == "BC-BARCODE-ONLY"
 
 
 @pytest.mark.parametrize("buffer_no", [0, 5])
