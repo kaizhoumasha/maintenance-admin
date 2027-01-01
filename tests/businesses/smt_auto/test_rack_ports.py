@@ -863,6 +863,7 @@ async def test_return_arrival_keeps_first_original_confirmation(rack_host, monke
     assert view.actions[-1].phase == "APPLIED"
     assert view.review_reason == ("UNRESOLVED_PREDECESSOR" if gate == "predecessor" else None)
     assert member.arrived_at_ms == 10
+    assert member.status == "ACTIVE" and member.arrival_state == "ARRIVED"
 
     line.is_enabled, line.version = True, binding.work_line_version
     monkeypatch.setattr(transport, "list_unclosed_predecessors", read_predecessors)
@@ -900,6 +901,7 @@ async def test_departure_waits_for_current_admission_and_consumes_original_decis
     db.add(cancellation)
     await db.flush()
     member.withdrawn_by_input_id, member.withdrawn_at_ms = cancellation.id, 2
+    member.status = "CANCELLED"
 
     async def source_clear(session, *, job_id):
         return True
@@ -907,6 +909,7 @@ async def test_departure_waits_for_current_admission_and_consumes_original_decis
     ports = AutoRackPorts(dispatch, inbound=SimpleNamespace(source_clear=source_clear))
     root = (await ports.advance(db, job_id=job, now_ms=3)).actions[-1]
     assert root.kind == "DEPARTURE_DECIDE"
+    assert member.departure_state == "WAITING" and member.departure_job_id == job
     await respond(
         db,
         root.decision_operation_id,
@@ -945,6 +948,9 @@ async def test_departure_waits_for_current_admission_and_consumes_original_decis
     depart = resumed.actions[-1]
     assert depart.kind == "DEPART"
     assert depart.previous_action_id == root.id
+    assert member.departure_action_id == depart.id and member.departure_state == "READY"
+    assert member.departure_submit_operation_id == depart.submit_operation_id
+    assert member.departure_submit_message_id == depart.submit_message_id
     assert await db.scalar(select(func.count()).select_from(ReliableMessage)) == intent_count + 1
 
     line.is_enabled = False
@@ -958,3 +964,6 @@ async def test_departure_waits_for_current_admission_and_consumes_original_decis
     completed = await ports.advance(db, job_id=job, now_ms=6)
     assert completed.state == "COMPLETED"
     assert completed.actions[-1].id == depart.id
+    assert member.departure_state == "CLOSED" and member.departure_result_ref
+    assert member.departure_basis == completed.actions[-1].acceptance_basis
+    assert member.status == "CANCELLED" and member.withdrawn_by_input_id == cancellation.id

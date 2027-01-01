@@ -1,4 +1,4 @@
-"""Best-effort notifications after committed work; durable work owns recovery."""
+"""Transaction-scoped identities and best-effort post-commit notifications."""
 
 import logging
 from collections.abc import Callable
@@ -10,6 +10,16 @@ from app.diagnostics import log_exception
 
 logger = logging.getLogger(__name__)
 _KEY = "committed_notifications"
+
+
+def retry_value(session, key, create):
+    """Share an immutable value only across attempts of one opted-in transaction."""
+    values = getattr(session, "info", {}).get("retry_values")
+    if values is None:
+        return create()
+    if key not in values:
+        values[key] = create()
+    return values[key]
 
 
 def _committed(session):

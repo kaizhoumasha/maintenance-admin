@@ -2,7 +2,7 @@
 
 import logging
 from collections.abc import Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass
 from functools import partial
 
@@ -113,17 +113,20 @@ async def advance_pending(
     evaluate_terminal: bool = False,
     yield_if_busy: Callable[[], bool] | None = None,
 ) -> int | PendingAdvanceResult:
-    async with _scan_guard(factory, business, yield_if_busy) as acquired:
+    runtime = _runtime(factory, business)
+    guard = partial(_scan_guard, factory, business, yield_if_busy)
+    service = getattr(runtime, "services", {}).get(business)
+    scoped = getattr(service, "scoped_pending", False) is True
+    async with nullcontext(True) if scoped else guard() as acquired:
         if not acquired:
             logger.info("Periodic scan yielded to active scan", extra={"business": business})
             return 0
-        runtime = _runtime(factory, business)
+        kwargs = {"discovery_guard": guard} if scoped else {}
         if operation is not None:
-            result = await runtime.progressions[business](
+            kwargs.update(
                 operation=operation, operation_id=operation_id, notified_at_ms=notified_at_ms
             )
-        else:
-            result = await runtime.progressions[business]()
+        result = await runtime.progressions[business](**kwargs)
         if not evaluate_terminal:
             return result
         checker = runtime.periodic_terminals.get(business)

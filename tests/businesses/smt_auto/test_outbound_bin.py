@@ -461,6 +461,7 @@ async def test_bin_scan_revision_ignores_previous_unresolved_round(outbound_host
     "wait,disabled,cancel",
     [(False, False, False), (True, False, False), (False, True, False), (False, False, True)],
 )
+@pytest.mark.parametrize("direction_host", ["sqlite", "postgres"], indirect=True)
 async def test_original_bin_pick_put_report_survives_wait_and_disable(
     outbound_host, wait, disabled, cancel
 ):
@@ -809,10 +810,22 @@ async def test_only_original_pick_wait_can_pause_the_bin_and_task(outbound_host)
 
 
 @pytest.mark.parametrize("acked", [False, True])
-async def test_successor_pick_does_not_wait_for_put_ack(decided_outbound, acked):
+@pytest.mark.parametrize("direction_host", ["sqlite", "postgres"], indirect=True)
+@pytest.mark.parametrize("ng", [False, True])
+async def test_successor_pick_does_not_wait_for_put_ack(decided_outbound, acked, ng):
     host = decided_outbound
     check = periodic_service(host).periodic_terminal
-    await host.settle("outbound.bin.material.decide@v1", accepted_target())
+    decision = (
+        dict(
+            result="REJECT",
+            source_disposition="CONTINUE",
+            business_exception_code="BARCODE_INVALID",
+            ng_locator=dict(type="NG_ZONE", zone_code="MATERIAL_NG_01"),
+        )
+        if ng
+        else accepted_target()
+    )
+    await host.settle("outbound.bin.material.decide@v1", decision)
     async with host.factory.begin() as session:
         first = await host.outbound.advance(
             session, work_line_id=1, plate_id=host.plate_id, now_ms=60
@@ -832,7 +845,11 @@ async def test_successor_pick_does_not_wait_for_put_ack(decided_outbound, acked)
     async with host.factory.begin() as session:
         second = await host.outbound.advance(session, work_line_id=1, plate_id=second.id, now_ms=80)
         assert second.source_arrival_snapshot["pick_command"]["platform_handoff"]["code"] == put
-        assert second.pick_command_code != put
+        assert second.pick_command_code and second.pick_command_code != put
+        assert (
+            second.source_arrival_snapshot["pick_command"]["platform_handoff"]["device_code"]
+            == first.source_arrival_snapshot["put_command"]["device_code"]
+        )
         assert (await session.get(AutoOutboundPlate, host.plate_id)).put_result_ref is None
     if not acked:
         await host.arm_ack(put)
@@ -1208,6 +1225,7 @@ async def test_bin_pick_empty_consumes_source_done_on_periodic_scan(outbound_hos
         assert len(rounds.all()) == 1
 
 
+@pytest.mark.parametrize("direction_host", ["sqlite", "postgres"], indirect=True)
 async def test_next_pick_can_start_while_prior_decision_is_in_flight(decided_outbound):
     host = decided_outbound
     await host.settle("outbound.bin.work_plan@v1", ready_bin())
@@ -1235,3 +1253,11 @@ async def test_next_pick_can_start_while_prior_decision_is_in_flight(decided_out
             )
             == 2
         )
+
+
+async def test_periodic_keeps_deferred_work_alive(outbound_host):
+    host = outbound_host
+    async with host.factory.begin() as session:
+        (await session.get(AutoTask, "t")).next_check_at_ms = 4_000_000_000_000
+        (await session.get(AutoBinWork, host.work_id)).next_check_at_ms = 4_000_000_000_000
+    assert not await periodic_service(host).periodic_terminal()

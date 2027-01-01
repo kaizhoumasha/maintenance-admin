@@ -576,6 +576,9 @@ async def test_successful_supply_waits_for_bins_to_enter_production(s5_roller, c
     await complete_result(host, {"result": "COMPLETED"})
     async with host.factory.begin() as session:
         assert await flow.advance(session, task_id="t", now_ms=400) == "COMPLETED"
+        member = await session.scalar(select(AutoSupplyMember))
+        assert member.status == "COMPLETED" and not member.pending
+        assert member.completion_basis["operation_id"] and member.closed_at_ms == 400
         task = await session.get(AutoTask, "t")
         assert await flow.retention_basis(session, task, now_ms=401) is None
         assert await flow.original_inprocess(session, work_line_id=1, bin_code=work.bin_code)

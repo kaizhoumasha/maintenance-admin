@@ -16,13 +16,13 @@ from app.businesses._components.sorting_task.request.sorting_task_completion_con
     CompletionConfirm,
 )
 from app.core.clock import unix_ms
-from app.core.identifiers import uuid7
 from app.integrations.wms_callback import Accepted, Conflict, Duplicate, Rejected, Unavailable
 from app.models import WorkLine
 from app.reliable import ScopeRef
 
 from ._execution_facts import accepted_prepare
 from .archive import archive_guard
+from .intent import intent_id
 from .material_cancel import stop_materials
 from .material_models import SortingDecisionRound, TargetRack
 from .models import (
@@ -148,7 +148,7 @@ class AutoTaskService:
         )
         if existing is not None:
             return
-        operation_id = str(uuid7())
+        operation_id = intent_id(session, "force_close", task.task_id, task.plan_revision)
         payload = CompletionConfirm(
             task_id=task.task_id, last_applied_plan_revision=task.plan_revision
         )
@@ -564,13 +564,9 @@ class AutoTaskService:
                 task, closed_at_ms=unix_ms(datetime.now(UTC))
             )
             ctx.session.add(self._input_row(ctx, task, payload))
-            await stop_materials(
-                ctx.session,
-                task.task_id,
-                ctx.timestamp,
-                {"kind": "TASK", "operation_id": ctx.operation_id},
-            )
-            # An admitted SCAN2 can still own work and release while the plan is at revision 0.
+            basis = {"kind": "TASK", "operation_id": ctx.operation_id}
+            await self._stop_bins(ctx, task, basis)
+            await stop_materials(ctx.session, task.task_id, ctx.timestamp, basis)
             return Accepted()
         if payload.cancel_scope != "PLAN_MEMBERS":
             raise Rejected("INVALID_DATA")
@@ -608,37 +604,42 @@ class AutoTaskService:
                 member.status, member.cancel_basis, member.pending = "CANCELLED", basis, False
                 cancelled.append(member.id)
         if cancelled:
-            has_plan = (
-                select(SortingDecisionRound.id)
-                .where(
-                    SortingDecisionRound.task_id == task.task_id,
-                    SortingDecisionRound.sorting_bin_id == AutoBinWork.id,
-                    SortingDecisionRound.unresolved,
-                )
-                .exists()
-            )
-            rows = await ctx.session.execute(
-                select(AutoBinWork, has_plan)
-                .where(
-                    AutoBinWork.task_id == task.task_id,
-                    AutoBinWork.sorting_rack_id.in_(cancelled),
-                    AutoBinWork.status.in_(("PENDING", "AT_SCAN2")),
-                )
-                .order_by(AutoBinWork.id)
-                .with_for_update()
-            )
-            for work, unresolved in rows:
-                work.status, work.cancelled_at_ms, work.cancel_basis = (
-                    "CANCELLED",
-                    ctx.timestamp,
-                    basis,
-                )
-                work.pending = bool(work.release_command_code or unresolved)
+            await self._stop_bins(ctx, task, basis, rack_ids=cancelled)
             await stop_materials(
                 ctx.session, task.task_id, ctx.timestamp, basis, rack_ids=cancelled
             )
         await self._supply_change(ctx.session, task, row, withdrawn=tuple(withdrawn))
         return Accepted()
+
+    async def _stop_bins(self, ctx, task, basis, *, rack_ids=None):
+        has_plan = (
+            select(SortingDecisionRound.id)
+            .where(
+                SortingDecisionRound.task_id == task.task_id,
+                SortingDecisionRound.sorting_bin_id == AutoBinWork.id,
+                SortingDecisionRound.unresolved,
+            )
+            .exists()
+        )
+        rows = await ctx.session.execute(
+            select(AutoBinWork, has_plan)
+            .where(
+                AutoBinWork.task_id == task.task_id,
+                AutoBinWork.sorting_rack_id.in_(rack_ids) if rack_ids is not None else True,
+                AutoBinWork.status.in_(("PENDING", "AT_SCAN2")),
+            )
+            .order_by(AutoBinWork.id)
+            .with_for_update()
+        )
+        for work, unresolved in rows:
+            work.status, work.cancelled_at_ms, work.cancel_basis = (
+                "CANCELLED",
+                ctx.timestamp,
+                basis,
+            )
+            work.pending = bool(
+                (work.release_command_code and work.release_consumed_at_ms is None) or unresolved
+            )
 
     async def _supply_change(self, session, task, row, *, added=(), withdrawn=()):
         if not added and not withdrawn:

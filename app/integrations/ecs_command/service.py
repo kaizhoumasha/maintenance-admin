@@ -15,6 +15,7 @@ from app.models import CallbackReceipt, EcsCommand, EcsResultEvidence
 from app.reliable import MessageDraft
 from app.reliable.lifecycle import ensure_savepoint_transaction
 from app.reliable.types import RETRY_ACK_TIMEOUT, DeliverySnapshot
+from app.transactions import retry_value
 
 from .contracts import (
     PROTOCOL_RETRY_WINDOW,
@@ -268,8 +269,22 @@ class EcsCommands:
             or route.retry_window != PROTOCOL_RETRY_WINDOW
         ):
             raise retry_window_error()
-        now = self.clock()
-        code = str(uuid7())
+        now, code, exchange_id = retry_value(
+            session,
+            (
+                "ecs",
+                owner.domain,
+                call_key,
+                raw_input,
+                source_event_receipt_id,
+                trigger_command_code,
+                trigger_result_id,
+                route.origin,
+                route.annex_id,
+                route.annex_version,
+            ),
+            lambda: (self.clock(), str(uuid7()), uuid7()),
+        )
         if task_type == NG_DECISION:
             raw = json.dumps(params, separators=(",", ":")).encode()
         else:
@@ -330,7 +345,7 @@ class EcsCommands:
             trigger_result_id=trigger_result_id,
         )
         values = {key: value for key, value in values.items() if key in model.__table__.c}
-        values.update(id=uuid7(), request_wire=raw)
+        values.update(id=exchange_id, request_wire=raw)
         insert = pg_insert if session.get_bind().dialect.name == "postgresql" else sqlite_insert
         # Savepoint isolates a failed enqueue without rolling back the caller's work.
         await ensure_savepoint_transaction(session)

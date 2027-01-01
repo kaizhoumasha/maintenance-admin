@@ -265,6 +265,7 @@ async def inbound_host(s5_roller, request, monkeypatch):
                 session=session,
                 work_line_id=1,
                 timestamp=timestamp,
+                receipt_id=revision,
                 note=lambda reason: None,
             )
             payload = SimpleNamespace(
@@ -286,6 +287,7 @@ async def inbound_host(s5_roller, request, monkeypatch):
 
 
 @pytest.mark.parametrize("put_failed", [False, True])
+@pytest.mark.parametrize("direction_host", ["sqlite", "postgres"], indirect=True)
 async def test_one_normal_plate_original_public_physical_report_chain(inbound_host, put_failed):
     host = inbound_host
     source = dict(
@@ -471,6 +473,8 @@ async def test_one_normal_plate_original_public_physical_report_chain(inbound_ho
         progress = await ports.advance(session, job_id=job_id, now_ms=116)
         original = progress.actions[-1]
         assert original.kind == "DEPARTURE_DECIDE"
+        assert member.status == "COMPLETED" and member.arrival_state == "ARRIVED"
+        assert member.departure_state == "WAITING" and member.departure_result_ref is None
         assert await archive.clean(session, task_id=task.task_id, now_ms=114 + RETENTION_MS)
         assert task.details_cleaned
         assert await session.scalar(select(func.count()).select_from(AutoInboundPlate)) == 0
@@ -498,10 +502,8 @@ async def test_one_normal_plate_original_public_physical_report_chain(inbound_ho
         ).state == "COMPLETED"
 
 
-@pytest.fixture
-async def ready_inbound(inbound_host):
-    host = inbound_host
-    source = dict(
+def ready_source():
+    return dict(
         rack_id="rack",
         location_code="P",
         bin_code="SOURCE",
@@ -515,6 +517,12 @@ async def ready_inbound(inbound_host):
         reel_diameter=15,
         reel_totalthickness=20,
     )
+
+
+@pytest.fixture
+async def ready_inbound(inbound_host):
+    host = inbound_host
+    source = ready_source()
     async with host.factory.begin() as session:
         work = await session.get(AutoBinWork, host.work_id)
         await host.work_plans.start_bin(
@@ -1260,6 +1268,7 @@ async def test_nonempty_outcome_does_not_authorize_empty_decision(ready_inbound,
         )
 
 
+@pytest.mark.parametrize("direction_host", ["sqlite", "postgres"], indirect=True)
 async def test_next_source_grants_one_pick_before_current_put_result(ready_inbound):
     from app.businesses.smt_auto.material_models import SortingDecisionRound, SortingMaterial
 
@@ -1315,14 +1324,14 @@ async def test_next_source_grants_one_pick_before_current_put_result(ready_inbou
         assert decision.round_state == "ACCEPTED"
 
 
-async def cancel_source(session):
+async def cancel_source(session, rack_id="rack"):
     from app.businesses._components.sorting_task.contracts import Cancel
     from app.businesses.smt_auto.task_service import AutoTaskService
 
     ctx = SimpleNamespace(
         session=session,
         operation="sorting.task.cancel@v1",
-        operation_id="stop",
+        operation_id="stop" if rack_id == "rack" else f"stop-{rack_id}",
         timestamp=41,
         parsed={},
     )
@@ -1331,7 +1340,7 @@ async def cancel_source(session):
         Cancel(
             task_id="t",
             cancel_scope="PLAN_MEMBERS",
-            source_racks=[dict(rack_id="rack", plan_revision=1)],
+            source_racks=[dict(rack_id=rack_id, plan_revision=1)],
         ),
     )
 
@@ -1358,9 +1367,27 @@ async def test_member_cancel_preserves_pick_evidence_without_new_action(ready_in
         assert await session.scalar(select(func.count()).select_from(EcsCommand)) == int(sent)
 
         assert await host.inbound.source_clear(session, job_id=plate.source_rack_job_id)
+        work = await session.get(AutoBinWork, host.work_id)
+        args = dict(work_line_id=1, arrival_id=work.arrival_id)
+        plan = await host.inbound.work_plans.start_bin(session, **args, now_ms=51)
+        assert plan.round_no == 2 and plan.unresolved
+        assert plan.request_data["source_racks"] == [dict(rack_id="other", location_code="Q")]
+        assert (await host.inbound.work_plans.start_bin(session, **args, now_ms=52)).id == plan.id
+    await host.settle("putaway.work_plan@v1", dict(result="NO_WORK"))
+    async with host.factory.begin() as session:
+        from app.businesses.smt_auto.task_flow import TaskFlow
+
+        await host.inbound.work_plans.consume_bin(session, **args, now_ms=60)
+        flow = TaskFlow(
+            host.requests, roller=host.roller, dispatch=host.dispatch, inbound=host.inbound
+        )
+        assert await flow.start_release(session, **args, now_ms=61) == "RELEASING"
 
 
-@pytest.mark.parametrize("phase", ["decide", "put", "report", "completed", "invalid_successor"])
+@pytest.mark.parametrize("direction_host", ["sqlite", "postgres"], indirect=True)
+@pytest.mark.parametrize(
+    "phase", ["decide", "put", "report", "completed", "invalid_successor", "withdrawn"]
+)
 async def test_inbound_late_evidence_never_launches_cancelled_successor(ready_inbound, phase):
     host = ready_inbound
 
@@ -1385,10 +1412,14 @@ async def test_inbound_late_evidence_never_launches_cancelled_successor(ready_in
         reel_totalthickness=0,
     )
     data = dict(result="ACCEPT", target=target, detailMessage="OK")
-    if phase in ("decide", "invalid_successor"):
+    if phase in ("decide", "invalid_successor", "withdrawn"):
         source = {**first.source_locator, **first.source_params}
         if phase == "invalid_successor":
             source["rack_id"] = "unassigned"
+        if phase == "withdrawn":
+            source.update(rack_id="other", location_code="Q")
+            async with host.factory.begin() as session:
+                await cancel_source(session, "other")
         data["next_source_action"] = source
     if phase == "decide":
         async with host.factory.begin() as session:
@@ -1401,14 +1432,25 @@ async def test_inbound_late_evidence_never_launches_cancelled_successor(ready_in
         assert first.next_source_action_consumed_at_ms is None
         return
     assert first.put_command_code
+    if phase == "withdrawn":
+        assert first.next_source_material_id is None
+        assert first.next_source_action_consumed_at_ms is None
+        assert first.next_source_action == source
     if phase == "put":
         async with host.factory.begin() as session:
             await cancel_source(session)
+            work = await session.get(AutoBinWork, host.work_id)
+            assert not await host.inbound.bin_closed(session, work)
     await host.arm_result(first.put_command_code)
     first = await advance(70)
     assert first.execution_state == "PUT_SUCCEEDED"
     if phase == "put":
         assert first.business_status == "CANCELLED" and first.report_message_id is None
+        async with host.factory.begin() as session:
+            work = await session.get(AutoBinWork, host.work_id)
+            assert await host.inbound.bin_closed(session, work)
+            work.terminal_basis = {**work.terminal_basis, "operation_id": "unrelated"}
+            assert not await host.inbound.bin_closed(session, work)
         return
     assert first.report_message_id
     if phase == "report":
@@ -1423,6 +1465,165 @@ async def test_inbound_late_evidence_never_launches_cancelled_successor(ready_in
             assert first.parent_cancel_operation_id == "stop"
             assert first.business_status == "COMPLETED" and first.completed_at_ms == 80
             return
-        assert first.business_status == ("REVIEW" if phase == "invalid_successor" else "CANCELLED")
-        assert not first.pending and not first.completed_at_ms
+        if phase == "invalid_successor":
+            assert first.business_status == "REVIEW" and not first.completed_at_ms
+        else:
+            assert first.business_status == "COMPLETED" and first.completed_at_ms == 80
+            if phase == "report":
+                assert first.parent_cancel_operation_id == "stop"
+        assert not first.pending
         assert await session.scalar(select(func.count()).select_from(EcsCommand)) == 2
+
+
+@pytest.mark.parametrize("direction_host", ["postgres"], indirect=True)
+async def test_exact_decision_busy_keeps_pending_until_retry(ready_inbound):
+    from app.businesses.smt_auto.service import SmtAutoService
+
+    host = ready_inbound
+    svc = SmtAutoService(replace(host.dispatch.capabilities, ecs=host.ecs))
+    async with host.factory.begin() as session:
+        plate = await host.inbound.advance(
+            session, work_line_id=1, plate_id=host.plate_id, now_ms=40
+        )
+    await host.arm_result(plate.pick_command_code, scan=True)
+    async with host.factory.begin() as session:
+        plate = await host.inbound.advance(
+            session, work_line_id=1, plate_id=host.plate_id, now_ms=50
+        )
+    op = "putaway.material.decide@v1"
+    await host.settle(op, dict(result="WAIT", retry_after_ms=100))
+    async with host.factory.begin() as holder:
+        await holder.get(WorkLine, 1, with_for_update=True)
+        assert await svc.scan_pending(operation=op, operation_id=plate.decision_operation_id) == 0
+    async with host.factory.begin() as session:
+        original = await session.get(AutoInboundPlate, host.plate_id)
+        assert original.pending and original.next_check_at_ms is not None
+        assert original.decision_operation_id == plate.decision_operation_id
+        due = original.next_check_at_ms
+    assert await svc.advance("INBOUND_PLATE", host.plate_id, now_ms=due - 1) == "WAITING"
+    await svc.advance("INBOUND_PLATE", host.plate_id, now_ms=due)
+    async with host.factory.begin() as session:
+        original = await session.get(AutoInboundPlate, host.plate_id)
+        assert original.next_check_at_ms is None
+        assert (
+            original.decision_state == "WAITING"
+            and original.decision_operation_id == plate.decision_operation_id
+        )
+        assert original.decision_next_eligible_at_ms == due + 100
+
+
+@pytest.mark.parametrize("direction_host", ["postgres"], indirect=True)
+@pytest.mark.parametrize("stage", ["pick", "decide"])
+@pytest.mark.parametrize("conflict", ["write", "commit"])
+async def test_retry_reuses_original_intent(ready_inbound, stage, conflict):
+    from sqlalchemy import event
+    from sqlalchemy.exc import DBAPIError
+
+    from app.businesses.smt_auto.transactions import AutoS1Transactions
+
+    host = ready_inbound
+    if stage == "decide":
+        async with host.factory.begin() as session:
+            plate = await host.inbound.advance(
+                session, work_line_id=1, plate_id=host.plate_id, now_ms=40
+            )
+        await host.arm_result(plate.pick_command_code, scan=True)
+    attempts = []
+
+    class Advance:
+        async def advance_original(self, session, kind, record_id, *, now_ms, nowait):
+            p = await host.inbound.advance(
+                session, work_line_id=1, plate_id=record_id, now_ms=now_ms
+            )
+            command = await session.scalar(
+                select(EcsCommand).where(EcsCommand.command_code == p.pick_command_code)
+            )
+            attempts.append(
+                (
+                    p.pick_call_key,
+                    p.pick_command_code,
+                    command.request_wire,
+                    p.decision_operation_id,
+                    (await session.get(ReliableMessage, p.decision_message_id)).frozen_request_wire
+                    if p.decision_message_id
+                    else None,
+                )
+            )
+            if len(attempts) == 1:
+
+                def fail(_):
+                    raise DBAPIError(None, None, SimpleNamespace(sqlstate="40001"), False)
+
+                if conflict == "commit":
+                    event.listen(session.sync_session, "before_commit", fail, once=True)
+                else:
+                    fail(None)
+
+    await AutoS1Transactions(host.dispatch.capabilities, service=Advance()).advance(
+        "INBOUND_PLATE", host.plate_id, now_ms=50
+    )
+    assert len(attempts) == 2 and attempts[0] == attempts[1]
+    async with host.factory.begin() as session:
+        assert await session.scalar(select(func.count()).select_from(EcsCommand)) == 1
+        assert await session.scalar(
+            select(func.count())
+            .select_from(AutoInboundDecisionRound)
+            .where(AutoInboundDecisionRound.purpose == "MATERIAL_DECIDE")
+        ) == int(stage == "decide")
+
+
+@pytest.mark.parametrize("direction_host", ["sqlite", "postgres"], indirect=True)
+async def test_late_ready_for_withdrawn_source_replans_only_remaining_sources(inbound_host):
+    host = inbound_host
+    async with host.factory.begin() as session:
+        work = await session.get(AutoBinWork, host.work_id)
+        args = dict(work_line_id=1, arrival_id=work.arrival_id)
+        first = await host.work_plans.start_bin(session, **args, now_ms=20)
+        await cancel_source(session)
+    await host.settle("putaway.work_plan@v1", dict(result="READY", source=ready_source()))
+    async with host.factory.begin() as session:
+        await host.work_plans.consume_bin(session, **args, now_ms=30)
+        assert not await session.scalar(select(AutoInboundPlate.id))
+        retry = await host.work_plans.start_bin(session, **args, now_ms=40)
+        assert retry.previous_round_id == first.id
+        assert retry.request_data["source_racks"] == [dict(rack_id="other", location_code="Q")]
+
+
+@pytest.mark.parametrize("direction_host", ["postgres"], indirect=True)
+async def test_other_rack_lock_does_not_block_material_pick(ready_inbound):
+    import asyncio
+
+    host = ready_inbound
+    async with host.factory.begin() as holder:
+        assert await holder.scalar(
+            select(AutoInboundSourceMember.id)
+            .where(AutoInboundSourceMember.rack_id == "other")
+            .with_for_update()
+        )
+        async with asyncio.timeout(3), host.factory.begin() as session:
+            plate = await host.inbound.advance(
+                session, work_line_id=1, plate_id=host.plate_id, now_ms=40
+            )
+            assert plate.pick_command_code
+
+
+@pytest.mark.parametrize("direction_host", ["sqlite", "postgres"], indirect=True)
+async def test_last_withdrawn_source_drains_empty_wait_once(ready_inbound):
+    from app.businesses.smt_auto.task_flow import TaskFlow
+
+    host = ready_inbound
+    async with host.factory.begin() as session:
+        await cancel_source(session)
+        await cancel_source(session, "other")
+        work = await session.get(AutoBinWork, host.work_id)
+        args = dict(work_line_id=1, arrival_id=work.arrival_id)
+        plan = await host.inbound.work_plans.start_bin(session, **args, now_ms=51)
+        assert plan.round_no == 2 and plan.request_data["source_racks"] == []
+    await host.settle("putaway.work_plan@v1", {"result": "WAIT", "retry_after_ms": 10})
+    async with host.factory.begin() as session:
+        await host.inbound.work_plans.consume_bin(session, **args, now_ms=60)
+        assert await host.inbound.work_plans.start_bin(session, **args, now_ms=75) is None
+        flow = TaskFlow(
+            host.requests, roller=host.roller, dispatch=host.dispatch, inbound=host.inbound
+        )
+        assert await flow.start_release(session, **args, now_ms=80) == "RELEASING"

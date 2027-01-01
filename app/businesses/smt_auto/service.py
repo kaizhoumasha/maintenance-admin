@@ -1,8 +1,9 @@
 """AUTO runtime and business-owned pending advancement."""
 
+import asyncio
 import logging
 import random
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from time import perf_counter, time_ns
 
 from sqlalchemy import or_, select, text
@@ -69,6 +70,7 @@ PLATE_MODELS = {
     "OUTBOUND_PLATE": AutoOutboundPlate,
     "OUTBOUND_REPORT": AutoOutboundPlate,
 }
+_MAX_PARALLEL_TASKS = 4
 _BUSY_RETRY_MIN_MS = 250
 _BUSY_RETRY_MAX_MS = 750
 
@@ -93,6 +95,8 @@ class AutoTaskQueue:
 
 
 class SmtAutoService(AutoTaskService):
+    scoped_pending = True
+
     def __init__(self, capabilities, *, worklines=()):
         from .inbound import Inbound
         from .outbound import Outbound
@@ -197,7 +201,7 @@ class SmtAutoService(AutoTaskService):
             kind, record_id, now_ms=now_ms, operation=operation, timing=timing
         )
 
-    def _pending(self, now_ms, *, include_future_archive=False):
+    def _pending(self, now_ms, *, include_future=False):
         task_due = or_(AutoTask.next_check_at_ms.is_(None), AutoTask.next_check_at_ms <= now_ms)
         bin_due = or_(
             AutoBinWork.next_check_at_ms.is_(None), AutoBinWork.next_check_at_ms <= now_ms
@@ -209,6 +213,8 @@ class SmtAutoService(AutoTaskService):
             AutoOutboundPlate.next_check_at_ms.is_(None),
             AutoOutboundPlate.next_check_at_ms <= now_ms,
         )
+        if include_future:
+            task_due = bin_due = inbound_plate_due = outbound_plate_due = True
         return {
             "TASK": select(AutoTask.task_id).where(
                 task_due,
@@ -242,6 +248,12 @@ class SmtAutoService(AutoTaskService):
                 bin_due,
             ),
             "OUTBOUND_FACE": select(AutoOutboundSourceMember.id).where(
+                True
+                if include_future
+                else or_(
+                    AutoOutboundSourceMember.next_check_at_ms.is_(None),
+                    AutoOutboundSourceMember.next_check_at_ms <= now_ms,
+                ),
                 AutoOutboundSourceMember.arrived_at_ms.is_not(None),
                 AutoOutboundSourceMember.terminal_basis.is_(None),
                 or_(
@@ -280,7 +292,7 @@ class SmtAutoService(AutoTaskService):
                 AutoTask.status.in_(("COMPLETED", "CANCELLED")),
                 ~AutoTask.details_cleaned,
                 AutoTask.closed_at_ms.is_not(None)
-                if include_future_archive
+                if include_future
                 else AutoTask.closed_at_ms <= now_ms - RETENTION_MS,
                 ~expired_inbound_departure(AutoTask.work_line_id, AutoTask.task_id),
             ),
@@ -295,7 +307,13 @@ class SmtAutoService(AutoTaskService):
             yield snapshot
 
     async def scan_pending(
-        self, *, limit=100, operation=None, operation_id=None, notified_at_ms=None
+        self,
+        *,
+        limit=100,
+        operation=None,
+        operation_id=None,
+        notified_at_ms=None,
+        discovery_guard=None,
     ):
         if type(limit) is not int or not 1 <= limit <= 1000:
             raise ValueError("invalid pending page size")
@@ -321,65 +339,106 @@ class SmtAutoService(AutoTaskService):
                     kind, operation_id, now_ms=now_ms, operation=operation, timing=timing
                 )
             except WorkLineBusy:
-                await self._defer_busy(kind, operation_id, now_ms)
+                await self._defer_busy(kind, operation_id, now_ms, operation=operation)
                 return 0
             if outcome is not None:
                 return int(not isinstance(outcome, str))
         sweep_started = perf_counter()
-        preceding_ms = 0.0
         queries = self._pending(now_ms)
         with PendingSnapshot() as pending:
-            async with self._pending_snapshot() as snapshot:
-                await self._capture(snapshot, pending, queries)
+            guard = discovery_guard() if discovery_guard else nullcontext(True)
+            async with guard as acquired:
+                if not acquired:
+                    return 0
+                async with self._pending_snapshot() as snapshot:
+                    postgres = snapshot.get_bind().dialect.name == "postgresql"
+                    await self._capture(snapshot, pending, queries)
             pending.rewind()
-            cursors = {kind: True for kind in pending.kinds()}
+            cursors = dict.fromkeys(pending.kinds())
             total = 0
+            preceding_ms = 0.0
             while cursors:
                 for kind in tuple(cursors):
                     ids = pending.read_batch(kind, limit)
                     if not ids:
                         del cursors[kind]
                         continue
-                    for record_id in ids:
-                        started = perf_counter()
-                        try:
-                            if kind == "OUTBOUND_PLATE":
-                                await self.advance(
-                                    kind,
-                                    record_id,
-                                    now_ms=now_ms,
-                                    timing={
-                                        "trigger": "sweep",
-                                        "plate_id": record_id,
-                                        "preceding_count": total,
-                                        "preceding_ms": preceding_ms,
-                                        "sweep_scan_ms": (started - sweep_started) * 1000
-                                        - preceding_ms,
-                                    },
+                    groups = [ids]
+                    if postgres and kind in queries:
+                        groups = await self._task_groups(queries[kind], ids)
+                    started = perf_counter()
+                    # Keep each task's order in a page. Physical locks still arbitrate
+                    # overlapping notifications and the two independent arm commands.
+                    for offset in range(0, len(groups), _MAX_PARALLEL_TASKS):
+                        async with asyncio.TaskGroup() as workers:
+                            for group in groups[offset : offset + _MAX_PARALLEL_TASKS]:
+                                workers.create_task(
+                                    self._advance_group(
+                                        kind, group, now_ms, total, preceding_ms, sweep_started
+                                    )
                                 )
-                            else:
-                                await self.advance(kind, record_id, now_ms=now_ms)
-                        except WorkLineBusy:
-                            await self._defer_busy(kind, record_id, now_ms)
-                            pass
-                        except Exception as error:
-                            log_exception(
-                                logger,
-                                "SMT AUTO advance failed",
-                                error,
-                                component="smt_auto",
-                                phase="advance",
-                                context={"request_id": str(record_id)},
-                            )
-                        total += 1
-                        preceding_ms += (perf_counter() - started) * 1000
+                                total += len(group)
+                    preceding_ms += (perf_counter() - started) * 1000
             return total
 
-    async def _defer_busy(self, kind, record_id, now_ms):
+    async def _task_groups(self, query, ids):
+        # The fixed discovery snapshot is read-only. Recheck a bounded page in
+        # READ COMMITTED and release row locks before any physical advancement.
+        model = query.column_descriptions[0]["entity"]
+        identity = query.selected_columns[0]
+        page = (
+            query.add_columns(model.task_id)
+            .where(identity.in_(ids))
+            .order_by(identity)
+            .with_for_update(skip_locked=True, key_share=True, read=True)
+        )
+        groups = {}
+        async with self.capabilities.session_factory() as session, session.begin():
+            for record_id, task_id in await session.execute(page):
+                groups.setdefault(task_id, []).append(record_id)
+        return list(groups.values())
+
+    async def _advance_group(self, kind, ids, now_ms, total, preceding_ms, sweep_started):
+        for record_id in ids:
+            started = perf_counter()
+            try:
+                if kind == "OUTBOUND_PLATE":
+                    await self.advance(
+                        kind,
+                        record_id,
+                        now_ms=now_ms,
+                        timing={
+                            "trigger": "sweep",
+                            "plate_id": record_id,
+                            "preceding_count": total,
+                            "preceding_ms": preceding_ms,
+                            "sweep_scan_ms": (started - sweep_started) * 1000 - preceding_ms,
+                        },
+                    )
+                else:
+                    await self.advance(kind, record_id, now_ms=now_ms)
+            except WorkLineBusy:
+                await self._defer_busy(kind, record_id, now_ms)
+            except Exception as error:
+                log_exception(
+                    logger,
+                    "SMT AUTO advance failed",
+                    error,
+                    component="smt_auto",
+                    phase="advance",
+                    context={"request_id": str(record_id)},
+                )
+            total += 1
+            preceding_ms += (perf_counter() - started) * 1000
+
+    async def _defer_busy(self, kind, record_id, now_ms, *, operation=None):
         model = {
+            "INBOUND_DECISION": AutoInboundPlate,
+            "OUTBOUND_DECISION": AutoOutboundPlate,
             "TASK": AutoTask,
             "BIN": AutoBinWork,
             "BIN_RELEASE_RESULT": AutoBinWork,
+            "OUTBOUND_FACE": AutoOutboundSourceMember,
             **PLATE_MODELS,
         }.get(kind)
         factory = getattr(getattr(self, "capabilities", None), "session_factory", None)
@@ -388,17 +447,39 @@ class SmtAutoService(AutoTaskService):
         identity = AutoTask.task_id if model is AutoTask else model.id
         if kind.endswith("_REPORT") and isinstance(record_id, str):
             identity = model.report_operation_id
+        match = identity == record_id
+        if kind.endswith("_DECISION"):
+            decision = (
+                AutoInboundDecisionRound
+                if kind == "INBOUND_DECISION"
+                else AutoOutboundDecisionRound
+            )
+            match = (
+                select(decision.id)
+                .where(
+                    decision.operation == operation,
+                    decision.operation_id == record_id,
+                    decision.purpose.in_(("MATERIAL_DECIDE", "EMPTY_DECIDE")),
+                    decision.unresolved,
+                    decision.task_id == model.task_id,
+                    decision.plate_id == model.id,
+                )
+                .exists()
+            )
         try:
             async with factory() as session, session.begin():
                 if not hasattr(session, "scalar"):
                     return
                 row = await session.scalar(
-                    select(model).where(identity == record_id).with_for_update(nowait=True)
+                    select(model).where(match).with_for_update(skip_locked=True)
                 )
                 if row is None:
                     return
                 if kind.endswith("_REPORT"):
                     if row.report_message_id is None or row.report_consumed_at_ms is not None:
+                        return
+                elif kind == "OUTBOUND_FACE":
+                    if row.terminal_basis is not None:
                         return
                 elif not getattr(row, "pending", False):
                     return
@@ -439,9 +520,7 @@ class SmtAutoService(AutoTaskService):
         now_ms = unix_ms(self.wms.clock())
         with PendingSnapshot() as pending:
             async with self._pending_snapshot() as session:
-                await self._capture(
-                    session, pending, self._pending(now_ms, include_future_archive=True)
-                )
+                await self._capture(session, pending, self._pending(now_ms, include_future=True))
                 pending.rewind()
                 session.info["smt_auto_periodic_check"] = True
                 try:
@@ -544,11 +623,12 @@ class SmtAutoService(AutoTaskService):
             if work is None:
                 return "NOT_FOUND"
             next_check_at_ms = getattr(work, "next_check_at_ms", None)
-            if next_check_at_ms is not None:
-                if next_check_at_ms > now_ms:
-                    return "WAITING"
-                work.next_check_at_ms = None
+            if next_check_at_ms is not None and next_check_at_ms > now_ms:
+                return "WAITING"
             await lock_workline(session, work.work_line_id, nowait=nowait)
+            if next_check_at_ms is not None:
+                await session.refresh(work, with_for_update=True)
+                work.next_check_at_ms = None
             return await self.task_flow.consume_release(
                 session, work_line_id=work.work_line_id, arrival_id=work.arrival_id, now_ms=now_ms
             )
@@ -563,6 +643,7 @@ class SmtAutoService(AutoTaskService):
                 self.dispatch,
                 line_id,
                 include_job_ids=(record_id,),
+                task_id=job.origin.task_id,
                 roller=self.roller,
                 nowait=nowait,
             )
@@ -597,6 +678,7 @@ class SmtAutoService(AutoTaskService):
                 self.dispatch,
                 line_id,
                 roller=self.roller,
+                task_id=original.get("scope_id") if original.get("scope_kind") == "TASK" else None,
                 include_job_ids=(job_id,) if job_id else (),
                 nowait=nowait,
             )
@@ -620,15 +702,11 @@ class SmtAutoService(AutoTaskService):
             return None if kind == "CORRECT_RETURN_FACE_READY" else "NOT_FOUND"
         check_owner = task if kind == "TASK" else subject
         next_check_at_ms = getattr(check_owner, "next_check_at_ms", None)
-        if next_check_at_ms is not None:
-            if next_check_at_ms > now_ms:
-                return "WAITING"
-            check_owner.next_check_at_ms = None
+        if next_check_at_ms is not None and next_check_at_ms > now_ms:
+            return "WAITING"
         line_id = subject.work_line_id if kind == "BIN" else task.work_line_id
         if timing is not None:
             timing["work_line_id"] = line_id
-        # The outbound plate mutates its original task only. Line-level safety checks still
-        # read other tasks' outstanding physical facts while holding the common WorkLine lock.
         bindings = await lock_line(
             session,
             self.dispatch,
@@ -640,6 +718,8 @@ class SmtAutoService(AutoTaskService):
             nowait=nowait,
         )
         await session.refresh(subject)
+        if next_check_at_ms is not None:
+            check_owner.next_check_at_ms = None
         if decision is not None:
             await session.refresh(decision)
             if (
@@ -683,6 +763,7 @@ class SmtAutoService(AutoTaskService):
                 arrival_id=subject.arrival_id,
                 now_ms=now_ms,
                 task_id=task.task_id if task is not None else None,
+                locked_bindings=bindings,
             )
             if configured:
                 await self.work_plans.start_bin(
@@ -691,6 +772,7 @@ class SmtAutoService(AutoTaskService):
                     arrival_id=subject.arrival_id,
                     now_ms=now_ms,
                     task_id=task.task_id if task is not None else None,
+                    locked_bindings=bindings,
                 )
             if not configured and not (task is not None and task.status == "CANCELLED"):
                 return "WAITING"

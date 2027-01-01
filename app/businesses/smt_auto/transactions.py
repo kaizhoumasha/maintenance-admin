@@ -11,6 +11,7 @@ from app.businesses._components.bin_roller.service import RackLockSetChanged
 from app.businesses.runtime import Capabilities
 from app.reliable.lifecycle import EvidencePersistenceError, database_failure_code
 
+from .locking import WorkLineBusy
 from .task_service import AutoTaskService
 
 logger = logging.getLogger(__name__)
@@ -44,6 +45,7 @@ class AutoS1Transactions:
         if self.service is None and kind in {"TASK", "BIN_RELEASE"} and self.task_flow is None:
             raise ValueError("AUTO S5 host assembly required")
         retry_elapsed_ms = 0.0
+        retry_values = {}
         for attempt in range(3):
             metrics = (
                 {**timing, "workline_lock_ms": 0.0, "all_locks_ms": 0.0}
@@ -56,6 +58,7 @@ class AutoS1Transactions:
             try:
                 async with self.capabilities.session_factory() as session, session.begin():
                     if hasattr(session, "info"):
+                        session.info["retry_values"] = retry_values
                         session.info["auto_lock_timing"] = lock_timing
                         if kind == "TASK":
                             session.info["auto_task_locks"] = {}
@@ -111,7 +114,10 @@ class AutoS1Transactions:
                     raise
                 retry = "LOCK_SET_CHANGED"
             except (DBAPIError, EvidencePersistenceError) as error:
-                if database_failure_code(error) != "40001" or attempt == 2:
+                code = database_failure_code(error)
+                if code == "55P03" and self.service is not None:
+                    raise WorkLineBusy(lock_timing.get("work_line_id")) from error
+                if code != "40001" or attempt == 2:
                     raise
                 retry = "40001"
             else:

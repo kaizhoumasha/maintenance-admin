@@ -10,12 +10,12 @@ from app.businesses._components.sorting_task.contracts import CompletionDecision
 from app.businesses._components.sorting_task.request.sorting_task_completion_confirm_v1 import (
     CompletionConfirm,
 )
-from app.core.identifiers import uuid7
 from app.core.strict_json import canonical_digest
 from app.integrations.ecs_command.contracts import ResultEnvelope
 from app.reliable import ScopeRef
 
 from ._execution_facts import plans_contiguous
+from .intent import intent_id
 from .locking import lock_line
 from .material_state import cancelled_and_drained
 from .models import (
@@ -30,6 +30,7 @@ from .models import (
     AutoTask,
     AutoTaskInput,
     AutoTaskRequest,
+    SortingRack,
 )
 from .roller_ports import RollerPorts, matching_arrival
 from .work_plan_contracts import DECISIONS
@@ -324,7 +325,14 @@ class TaskFlow:
                 or round_.operation != expected_operation
                 or round_.consumed_at_ms is None
                 or round_.request_data != expected_data
-                or (previous is not None and round_.consumed_at_ms < previous.next_eligible_at_ms)
+                or (
+                    previous is not None
+                    and previous.error_code != "SOURCE_WITHDRAWN"
+                    and (
+                        previous.next_eligible_at_ms is None
+                        or round_.consumed_at_ms < previous.next_eligible_at_ms
+                    )
+                )
             ):
                 return False
             result = await self.requests.get_result(
@@ -367,6 +375,8 @@ class TaskFlow:
                         return False
                 elif decision.result != "NO_WORK":
                     return False
+            elif inbound and decision.result == "READY" and round_.error_code == "SOURCE_WITHDRAWN":
+                pass
             elif (
                 decision.result != "WAIT"
                 or round_.wait_recorded_at_ms != round_.consumed_at_ms
@@ -1043,6 +1053,24 @@ class TaskFlow:
             if decision.result == "COMPLETED":
                 if basis is None or basis != task.confirmation_basis:
                     return "CONFLICT"
+                # Member obligations and the original confirmation were both verified
+                # above. RackDispatch retains its independent departure obligation.
+                for rack in await session.scalars(
+                    select(SortingRack)
+                    .where(
+                        SortingRack.task_id == task.task_id,
+                        SortingRack.status.in_(("PLANNED", "ACTIVE")),
+                        SortingRack.cancelled_at_ms.is_(None),
+                    )
+                    .order_by(SortingRack.id)
+                ):
+                    rack.status, rack.pending, rack.closed_at_ms = "COMPLETED", False, now_ms
+                    rack.completion_basis = dict(
+                        kind="TASK_CONFIRMED",
+                        operation_id=original.operation_id,
+                        plan_input_id=rack.plan_input_id,
+                        plan_revision=rack.plan_revision,
+                    )
                 task.status, task.closed_at_ms, task.pending = "COMPLETED", now_ms, False
                 task.direct_obligations_closed_at_ms = (
                     task.direct_obligations_closed_at_ms or now_ms
@@ -1079,7 +1107,13 @@ class TaskFlow:
                 and basis == task.confirmation_basis
             ):
                 return "WAITING"
-        operation_id = str(uuid7())
+        operation_id = intent_id(
+            session,
+            "completion",
+            task_id,
+            task.plan_revision,
+            confirmations[-1].operation_id if confirmations else None,
+        )
         payload = CompletionConfirm(task_id=task_id, last_applied_plan_revision=task.plan_revision)
         message = await self.requests.send(
             session, payload, operation_id=operation_id, scope=ScopeRef("smt_auto", "TASK", task_id)

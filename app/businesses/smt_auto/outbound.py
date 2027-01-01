@@ -5,7 +5,6 @@ from decimal import Decimal
 from pydantic import ValidationError
 from sqlalchemy import and_, or_, select
 
-from app.core.identifiers import uuid7
 from app.integrations.ecs_callback import EventApplicationRef
 from app.integrations.ecs_command import CommandOwner
 from app.integrations.ecs_command.contracts import ResultEnvelope
@@ -22,6 +21,7 @@ from ._execution_facts import (
 from .ecs_command import ArmResult, PickAndPut
 from .inbound import PhysicalSettings
 from .inbound_contracts import Scan
+from .intent import intent_id
 from .locking import lock_line
 from .material_cancel import drain_decisions, drain_material
 from .models import (
@@ -325,7 +325,7 @@ class Outbound:
             "scanned_at": pending["timestamp"],
             "thickness_mm": pending["thickness_mm"],
         }
-        identity = str(uuid7())
+        identity = intent_id(session, "outbound.rescan", plate.id, data, pending["event_id"])
         if plate.bin_work_id is not None:
             operation, request = "outbound.bin.material.decide@v1", BinDecide(**data)
         else:
@@ -671,7 +671,8 @@ class Outbound:
             and not view.hold_reason
         )
 
-    async def _platform_handoff(self, session, work_line_id, plate, rack_arm_code, normal):
+    async def _platform_handoff(self, session, work_line_id, plate, devices, normal):
+        rack_arm_code = devices.get("RACK_ARM")
         outstanding = await session.scalars(
             select(AutoOutboundPlate)
             .join(AutoTask, AutoTask.task_id == AutoOutboundPlate.task_id)
@@ -715,8 +716,10 @@ class Outbound:
                 or plate.task_id != original.task_id
                 or not (
                     pipelined
-                    and put.get("device_code") == rack_arm_code
                     and put.get("params", {}).get("source") == SCAN
+                    and put.get("device_code")
+                    and put["device_code"]
+                    == devices.get("BIN_ARM" if put["params"].get("target") == NG else "RACK_ARM")
                     or await self._rack_put_accepted(session, original, rack_arm_code)
                 )
             ):
@@ -724,7 +727,7 @@ class Outbound:
             handoff = dict(
                 key=original.put_call_key,
                 code=original.put_command_code,
-                device_code=rack_arm_code,
+                device_code=put["device_code"],
             )
         return True, handoff
 
@@ -790,7 +793,7 @@ class Outbound:
                 return plate
             normal = await self._bin_normal_ready(session, plate)
             allowed, handoff = await self._platform_handoff(
-                session, work_line_id, plate, line.device_bindings.get("RACK_ARM"), normal
+                session, work_line_id, plate, line.device_bindings, normal
             )
             if not allowed:
                 return plate
@@ -1004,7 +1007,13 @@ class Outbound:
         if current is None or retry:
             if no_read:
                 return plate
-            identity = str(uuid7())
+            identity = intent_id(
+                session,
+                "outbound.decide",
+                plate.id,
+                context,
+                current.operation_id if current else None,
+            )
             model = BinDecide if plate.bin_work_id else RackDecide
             ref = await self.requests.send(session, model(**context), operation_id=identity)
             decision = AutoOutboundDecisionRound(
@@ -1106,7 +1115,7 @@ class Outbound:
                 else {k: target[k] for k in ("type", "rack_id", "rack_face", "slot_id")},
                 occurred_at=put.finish_time,
             )
-            plate.report_operation_id = str(uuid7())
+            plate.report_operation_id = intent_id(session, "outbound.report", plate.id, report)
             ref = await self.requests.send(
                 session, MovementReport(**report), operation_id=plate.report_operation_id
             )
@@ -1261,7 +1270,7 @@ class Outbound:
             plate.bin_work_id is not None and result.data.get("pick_and_put_result") == "PICK_EMPTY"
         )
         if pick_empty_ng and round_ is None:
-            operation_id = str(uuid7())
+            operation_id = intent_id(session, "outbound.empty", plate.id, context)
             ref = await self.requests.send(
                 session, EmptyDecide.model_validate(context), operation_id=operation_id
             )
@@ -1389,7 +1398,9 @@ class Outbound:
                             plate.pending = False
                 await session.flush()
                 return
-        operation_id = str(uuid7())
+        operation_id = intent_id(
+            session, "outbound.empty", plate.id, context, round_.operation_id if round_ else None
+        )
         ref = await self.requests.send(
             session, EmptyDecide.model_validate(context), operation_id=operation_id
         )

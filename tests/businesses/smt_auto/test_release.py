@@ -437,3 +437,74 @@ async def test_future_inbound_archive_retains_sweep_without_cleaning_early(s5_ro
         task.closed_at_ms = unix_ms(host.requests.clock())
     assert not await service.periodic_terminal()
     assert await service.scan_pending() == 0
+
+
+@pytest.mark.parametrize("direction_host", ["sqlite", "postgres"], indirect=True)
+async def test_cancel_stops_wait_retry_and_new_task_can_scan_same_code(s5_roller):
+    from types import SimpleNamespace
+
+    from app.businesses._components.sorting_task.contracts import Cancel
+    from app.businesses.smt_auto.models import AutoOutboundDecisionRound
+    from app.businesses.smt_auto.task_service import AutoTaskService
+
+    host = s5_roller
+    async with host.factory.begin() as session:
+        (await session.get(AutoTask, "t")).status = "PREPARING"
+    old = await host.scan(timestamp=10)
+    async with host.factory.begin() as session:
+        await AutoTaskService(roller=host.roller).accept_task_cancel(
+            SimpleNamespace(
+                session=session,
+                operation="sorting.task.cancel@v1",
+                operation_id="stop",
+                timestamp=11,
+                parsed={},
+            ),
+            Cancel(task_id="t", cancel_scope="TASK"),
+        )
+    await no_work(host, dict(result="WAIT", retry_after_ms=100))
+    async with host.factory.begin() as session:
+        args = dict(work_line_id=1, arrival_id=old.arrival_id)
+        original = await host.work_plans.consume_bin(session, **args, now_ms=30)
+        assert not original.unresolved
+        await host.work_plans.start_bin(session, **args, now_ms=150)
+        assert (
+            await session.scalar(select(func.count()).select_from(AutoOutboundDecisionRound)) == 1
+        )
+        session.add(
+            AutoTask(
+                task_id="new",
+                business_type="outbound",
+                work_line_id=1,
+                workline_code="LINE",
+                issued_operation_id="newissued",
+                issued_timestamp=151,
+                issued_data={},
+                status="EXECUTING",
+                dispatch_sequence=2,
+                plan_revision=0,
+                prepare_accepted=True,
+                prepare_accepted_at_ms=152,
+            )
+        )
+        await session.flush()
+        session.add(
+            AutoTaskRequest(
+                task_id="new",
+                purpose="PREPARE",
+                operation="sorting.task.prepare@v1",
+                operation_id="newprepare",
+                message_id=101,
+                request_data={"task_id": "new", "workline_code": "LINE"},
+                response_snapshot={"http_status": 202, "code": "PREPARE_ACCEPTED", "data": {}},
+                consumed_at_ms=152,
+                unresolved=False,
+            )
+        )
+    new = await host.scan(timestamp=160)
+    assert new.task_id == "new" and new.arrival_id != old.arrival_id
+    async with host.factory.begin() as session:
+        assert (await session.get(AutoBinWork, old.id)).task_id == "t"
+        assert await session.scalar(
+            select(AutoOutboundDecisionRound.id).where(AutoOutboundDecisionRound.task_id == "new")
+        )

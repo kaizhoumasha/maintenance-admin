@@ -28,7 +28,8 @@ def decision_requested(material, decision):
     material.pick_state = "SUCCEEDED"
     command = material.source_arrival_snapshot.get("pick_command", {})
     material.platform_scan_revision = command.get("platform_scan_revision", 1)
-    material.platform_scan_event_ref = command.get("platform_scan_event_id")
+    event_id = command.get("platform_scan_event_id")
+    material.platform_scan_event_ref = str(event_id) if event_id is not None else None
     material.scan_event_ref = material.platform_scan_event_ref or material.pick_result_ref
     material.thickness_mm = decision.request_data["thickness_mm"]
     scan = {key: decision.request_data[key] for key in ("barcode", "scanned_at", "thickness_mm")}
@@ -120,7 +121,7 @@ def put_succeeded(material, result, now_ms):
 
 
 def complete(material, now_ms):
-    if material.business_status != "OPEN" or material.parent_cancelled_at_ms is not None:
+    if material.business_status != "OPEN":
         return
     if material.empty_observation is not None and material.physical_closure_basis:
         basis = material.physical_closure_basis
@@ -155,6 +156,9 @@ def finish_cancel(material, now_ms, *, unresolved=False):
         or (material.report_message_id and material.report_consumed_at_ms is None)
     )
     if not material.pending:
+        if material.review_reason:
+            material.business_status = "REVIEW"
+            return
         material.business_status = "CANCELLED"
         material.direct_obligations_closed_at_ms = now_ms
 
@@ -179,7 +183,4 @@ def record_report(material, report, now_ms):
     material.report_state = report.response_code
     material.report_basis = material.report_response
     material.report_response_ref = canonical_digest(material.report_response)
-    if material.parent_cancelled_at_ms is not None:
-        finish_cancel(material, now_ms)
-    else:
-        complete(material, now_ms)
+    complete(material, now_ms)

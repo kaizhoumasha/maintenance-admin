@@ -20,7 +20,7 @@ async def test_old_task_put_does_not_block_current_task_pick(decided_outbound):
         session,
         work_line_id=1,
         plate=current,
-        rack_arm_code="ARM02",
+        devices={"RACK_ARM": "ARM02", "BIN_ARM": "ARM01"},
         normal=True,
     )
 

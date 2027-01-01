@@ -51,6 +51,8 @@ async def matching_arrival(roller, session, work):
 
 
 class RollerPorts:
+    task_scoped_scan2 = True
+
     def __init__(self, *, work_plans=None, task_flow=None):
         self.work_plans = work_plans
         self.task_flow = task_flow

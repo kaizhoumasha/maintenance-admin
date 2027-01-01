@@ -16,6 +16,7 @@ from app.models import ReliableDeliveryAttempt, ReliableMessage
 from app.reliable import EnqueueResult, MessageDraft, MessageStatus, Outbox
 from app.reliable.config import parse_reliable_config, target_config_hint, targets_for_protocol
 from app.reliable.types import REPLACEMENT_PENDING
+from app.transactions import retry_value
 
 from .adapter import ADAPTERS, PROTOCOL_OF
 from .operation import Endpoint, InvalidRequestPayload, UnknownOperation, operations
@@ -361,7 +362,11 @@ class WmsRequests:
                 {
                     "operation_id": operation_id,
                     "operation": operation,
-                    "timestamp": unix_ms(self.clock()),
+                    "timestamp": retry_value(
+                        session,
+                        ("wms", self.owner_domain, operation, operation_id),
+                        lambda: unix_ms(self.clock()),
+                    ),
                     "data": data,
                 },
                 ensure_ascii=False,

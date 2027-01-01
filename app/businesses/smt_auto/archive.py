@@ -187,7 +187,7 @@ class Archive:
         if task is None or task.business_type != "inbound" or task.status not in _TERMINAL:
             return False
         dispatch = self.racks.dispatch
-        await lock_line(session, dispatch, task.work_line_id, nowait=nowait)
+        await lock_line(session, dispatch, task.work_line_id, task_id=task_id, nowait=nowait)
         await session.refresh(task)
         if (
             task.business_type != "inbound"

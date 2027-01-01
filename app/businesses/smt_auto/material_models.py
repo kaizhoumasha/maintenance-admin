@@ -213,7 +213,6 @@ class SortingBin(Base):
                 "scan2_release_command_code IS NOT NULL AND scan2_release_consumed_at_ms IS NULL"
             ),
         ),
-        Index("sorting_bin_batch", "task_id", "inbound_batch_operation_id"),
         Index("sorting_bins_batch", "task_id", "inbound_batch_operation_id"),
         Index("sorting_bins_task_revision_status", "task_id", "plan_revision", "status"),
         Index("sorting_bins_pending", "task_id", "pending", "next_check_at_ms", "sorting_bin_id"),

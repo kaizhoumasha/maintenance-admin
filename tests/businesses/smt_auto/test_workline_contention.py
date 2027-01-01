@@ -413,8 +413,8 @@ async def test_archive_clean_passes_workline_nowait_to_lock(monkeypatch):
 
     calls = []
 
-    async def lock_line(session, dispatch, work_line_id, *, nowait=False):
-        calls.append((dispatch, work_line_id, nowait))
+    async def lock_line(session, dispatch, work_line_id, *, task_id, nowait=False):
+        calls.append((dispatch, work_line_id, task_id, nowait))
 
     monkeypatch.setattr("app.businesses.smt_auto.locking.lock_line", lock_line)
 
@@ -435,4 +435,53 @@ async def test_archive_clean_passes_workline_nowait_to_lock(monkeypatch):
     dispatch = object()
     archive = Archive(None, SimpleNamespace(dispatch=dispatch))
     assert await archive.clean(Session(), task_id="task-1", now_ms=1, nowait=True) is False
-    assert calls == [(dispatch, 7, True)]
+    assert calls == [(dispatch, 7, "task-1", True)]
+
+
+@pytest.mark.parametrize("direction_host", ["postgres"], indirect=True)
+async def test_scan_runs_tasks_in_parallel_and_skips_locked_candidates(s5_roller):
+    from app.businesses.smt_auto.models import AutoTask
+
+    host = s5_roller
+    async with host.factory.begin() as session:
+        for line in (2, 3):
+            session.add(
+                WorkLine(
+                    id=line,
+                    line_code=f"L{line}",
+                    line_name=f"L{line}",
+                    business_code="smt_auto",
+                    is_enabled=True,
+                )
+            )
+            await session.flush()
+            session.add(
+                AutoTask(
+                    task_id=str(line),
+                    business_type="outbound",
+                    work_line_id=line,
+                    workline_code=f"L{line}",
+                    issued_operation_id=f"issue-{line}",
+                    issued_timestamp=1,
+                    issued_data={},
+                    status="EXECUTING",
+                    dispatch_sequence=line,
+                    plan_revision=0,
+                )
+            )
+    svc = service_module.SmtAutoService(host.dispatch.capabilities)
+    started = set()
+    concurrent = asyncio.Event()
+
+    async def advance(kind, record_id, **kwargs):
+        if kind == "TASK":
+            started.add(record_id)
+            if len(started) == 2:
+                concurrent.set()
+            await concurrent.wait()
+
+    svc.advance = advance
+    async with host.factory.begin() as holder:
+        await holder.get(AutoTask, "3", with_for_update=True)
+        await asyncio.wait_for(svc.scan_pending(), 3)
+    assert started == {"t", "2"}

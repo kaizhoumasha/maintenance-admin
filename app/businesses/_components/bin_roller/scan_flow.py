@@ -110,13 +110,16 @@ async def accept_scan(roller, ctx: EcsEventContext, payload: ScanCompletedData):
         same
         and previous is not None
         and key == "bin_passage"
-        and previous["closed_at"] is not None
+        and (
+            previous["closed_at"] is not None
+            or (point == "SCAN2" and getattr(roller.production, "task_scoped_scan2", False) is True)
+        )
         and previous["scope_kind"] == "TASK"
         and current.is_valid
         and current.task_id is not None
         and current.task_id != previous["scope_id"]
     ):
-        # A confirmed new WMS task starts independently; the closed task is never reparented.
+        # A confirmed new WMS task starts independently; the original passage is never reparented.
         same = False
     if same and previous is not None:
         code = previous["release_command_code" if point == "SCAN2" else prefix + "_command_code"]

@@ -80,3 +80,39 @@ async def test_scan_failure_allows_next_business_scan(pg_sessions, monkeypatch):
         await tasks.advance_pending(pg_sessions, "xray")
     runtime.progressions["xray"] = succeed
     assert await asyncio.wait_for(tasks.advance_pending(pg_sessions, "xray"), 3) == 1
+
+
+async def test_discovery_guard_ends_before_execution(pg_sessions, monkeypatch):
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    calls = []
+
+    async def scan(*, discovery_guard=None, operation_id=None, **kwargs):
+        if operation_id:
+            return 2
+        if discovery_guard:
+            async with discovery_guard() as acquired:
+                assert acquired
+                calls.append("discovered")
+        entered.set()
+        await release.wait()
+        return 1
+
+    runtime = SimpleNamespace(
+        progressions={"auto": scan}, services={"auto": SimpleNamespace(scoped_pending=True)}
+    )
+    monkeypatch.setattr(tasks, "_runtime", lambda *_: runtime)
+    sweep = asyncio.create_task(tasks.advance_pending(pg_sessions, "auto"))
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        assert (
+            await asyncio.wait_for(
+                tasks.advance_pending(pg_sessions, "auto", operation="test@v1", operation_id="id"),
+                2,
+            )
+            == 2
+        )
+        assert calls == ["discovered"]
+    finally:
+        release.set()
+        await sweep

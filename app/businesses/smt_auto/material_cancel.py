@@ -13,6 +13,50 @@ from .outbound_contracts import validate_material_decision
 from .work_plan_contracts import Wait
 
 
+async def reopen_target_bin(session, material):
+    # Follow the exact grant chain. A delayed cancellation must never change a
+    # newer WORK_PLAN for the same target bin.
+    work = await session.get(SortingBin, material.sorting_bin_id)
+    if (
+        not work
+        or work.task_id != material.task_id
+        or work.terminal_basis
+        or work.cancelled_at_ms is not None
+    ):
+        return
+    seen = set()
+    while material and material.id not in seen:
+        seen.add(material.id)
+        grant = await session.get(SortingDecisionRound, material.grant_round_id)
+        if (
+            grant is None
+            or grant.task_id != work.task_id
+            or grant.operation_id != material.grant_operation_id
+        ):
+            return
+        if grant.purpose == "WORK_PLAN":
+            if (
+                grant.sorting_bin_id == work.id
+                and grant.result == "READY"
+                and not await session.scalar(
+                    select(SortingDecisionRound.id).where(
+                        SortingDecisionRound.previous_round_id == grant.id
+                    )
+                )
+            ):
+                grant.error_code = "SOURCE_WITHDRAWN"
+            return
+        if grant.material_id is None:
+            return
+        material = await session.get(SortingMaterial, grant.material_id)
+        if (
+            material is None
+            or material.task_id != work.task_id
+            or material.sorting_bin_id != work.id
+        ):
+            return
+
+
 async def stop_materials(session, task_id, now_ms, basis, *, rack_ids=None):
     query = select(SortingMaterial).where(
         SortingMaterial.task_id == task_id,
@@ -42,6 +86,14 @@ async def stop_materials(session, task_id, now_ms, basis, *, rack_ids=None):
     for material, unresolved in await session.execute(
         query.add_columns(open_round).order_by(SortingMaterial.id).with_for_update()
     ):
+        if (
+            rack_ids is not None
+            and material.flow_kind == "PUTAWAY"
+            and material.sorting_rack_id in rack_ids
+            and material.business_status == "OPEN"
+            and material.next_source_material_id is None
+        ):
+            await reopen_target_bin(session, material)
         material.parent_cancelled_at_ms = now_ms
         material.parent_cancel_operation_id = basis.get("operation_id")
         material.parent_cancel_basis = basis

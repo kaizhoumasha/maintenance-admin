@@ -182,7 +182,6 @@ CREATE TABLE enterprise_backend.sorting_bins (
     CONSTRAINT sorting_bins_task_id_fkey FOREIGN KEY(task_id) REFERENCES enterprise_backend.sorting_task (auto_task_id)
 );
 
-CREATE INDEX sorting_bin_batch ON enterprise_backend.sorting_bins (task_id, inbound_batch_operation_id);
 
 CREATE INDEX sorting_bin_due ON enterprise_backend.sorting_bins (sorting_bin_id) WHERE pending;
 

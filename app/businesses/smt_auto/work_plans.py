@@ -6,7 +6,6 @@ from dataclasses import asdict
 from pydantic import ValidationError
 from sqlalchemy import and_, or_, select
 
-from app.core.identifiers import uuid7
 from app.integrations.ecs_callback.binding import DeviceBinding
 from app.integrations.wms_request import WmsRequests
 from app.models import WorkLine
@@ -14,6 +13,7 @@ from app.models import WorkLine
 from . import material_state
 from ._execution_facts import arrival_is_open, read_decision
 from .inbound_contracts import SourceAbsent, Target
+from .intent import intent_id
 from .locking import lock_line
 from .models import (
     AutoBinWork,
@@ -26,7 +26,7 @@ from .models import (
     AutoTask,
     AutoTaskInput,
 )
-from .roller_ports import RollerPorts, matching_arrival
+from .roller_ports import RollerPorts
 from .work_plan_contracts import DECISIONS, RackReady
 
 _BIN_RECHECK_MS = (10000, 30000, 60000, 120000, 300000)
@@ -143,6 +143,7 @@ class WorkPlans:
         if (
             subject is None
             or subject.association != "TASK"
+            or (task_id is not None and subject.task_id != task_id)
             or subject.bin_code is None
             or subject.cancelled_at_ms is not None
             or subject.production_hold_reason is not None
@@ -153,6 +154,7 @@ class WorkPlans:
         line = await session.get(WorkLine, work_line_id)
         if (
             task is None
+            or task.status not in ("PREPARING", "EXECUTING")
             or line is None
             or task.work_line_id != work_line_id
             or subject.business_type != task.business_type
@@ -201,7 +203,12 @@ class WorkPlans:
             return None
         if original is not None and (
             original.unresolved
-            or (trigger_plate_id is None and not normal and original.next_eligible_at_ms is None)
+            or (
+                trigger_plate_id is None
+                and not normal
+                and original.next_eligible_at_ms is None
+                and original.error_code != "SOURCE_WITHDRAWN"
+            )
             or (original.next_eligible_at_ms is not None and now_ms < original.next_eligible_at_ms)
         ):
             return original
@@ -218,20 +225,13 @@ class WorkPlans:
             return None
         if normal and (
             original is None
-            or task.status not in ("EXECUTING", "CANCELLED")
+            or task.status != "EXECUTING"
             or not await arrival_is_open(self.roller, session, subject)
         ):
             return None
         if original is None:
             current = await RollerPorts().read_current_task(session, work_line_id=work_line_id)
-            if task.status == "CANCELLED":
-                if (
-                    self.roller is None
-                    or not await RollerPorts.prepared(session, task)
-                    or not await matching_arrival(self.roller, session, subject)
-                ):
-                    return None
-            elif current.task_id != task.task_id or not current.is_valid:
+            if current.task_id != task.task_id or not current.is_valid:
                 return None
             if await self._confirmation(session, task.task_id):
                 return None
@@ -254,7 +254,9 @@ class WorkPlans:
             data = dict(
                 task_id=task.task_id, bin_code=subject.bin_code, scanned_at=subject.scanned_at
             )
-        operation_id = str(uuid7())
+        operation_id = intent_id(
+            session, "bin.plan", subject.id, data, original.operation_id if original else None
+        )
         reference = await self.requests.send(session, WorkPlan(**data), operation_id=operation_id)
         round_ = model(
             flow_kind="PUTAWAY" if task.business_type == "inbound" else "OUTBOUND_BIN",
@@ -280,18 +282,25 @@ class WorkPlans:
                 round_.trigger_plate_id = original.trigger_plate_id
             subject.normal_plan_due = False
         session.add(round_)
-        await self._invalidate(session, work_line_id)
+        await self._invalidate(session, work_line_id, subject.task_id)
         await session.flush()
         return round_
 
-    async def consume_bin(self, session, *, work_line_id, arrival_id, now_ms, task_id=None):
-        await self._lock_line(session, work_line_id, task_id=task_id)
+    async def consume_bin(
+        self, session, *, work_line_id, arrival_id, now_ms, task_id=None, locked_bindings=None
+    ):
+        if locked_bindings is None:
+            await self._lock_line(session, work_line_id, task_id=task_id)
         subject = await session.scalar(
             select(AutoBinWork)
             .where(AutoBinWork.work_line_id == work_line_id, AutoBinWork.arrival_id == arrival_id)
             .with_for_update()
         )
-        if subject is None or subject.association != "TASK":
+        if (
+            subject is None
+            or subject.association != "TASK"
+            or (task_id is not None and subject.task_id != task_id)
+        ):
             return None
         inbound = subject.business_type == "inbound"
         model = AutoInboundDecisionRound if inbound else AutoOutboundDecisionRound
@@ -322,7 +331,7 @@ class WorkPlans:
                     "operation_id": round_.operation_id,
                 }
                 subject.terminal_at_ms = now_ms
-                await self._invalidate(session, work_line_id)
+                await self._invalidate(session, work_line_id, subject.task_id)
                 await session.flush()
             return round_
         expected = {
@@ -464,11 +473,10 @@ class WorkPlans:
                 return round_
             if proof:
                 member = await session.get(AutoInboundSourceMember, proof["rack_assignment_id"])
-                if (
-                    member is None
-                    or member.task_id != task.task_id
-                    or member.withdrawn_at_ms is not None
-                ):
+                if member is None or member.task_id != task.task_id:
+                    return round_
+                if member.withdrawn_at_ms is not None:
+                    round_.error_code = "SOURCE_WITHDRAWN"
                     return round_
             plate = AutoInboundPlate if inbound else AutoOutboundPlate
             session.add(
@@ -504,7 +512,7 @@ class WorkPlans:
                     pending=True,
                 )
             )
-        await self._invalidate(session, work_line_id)
+        await self._invalidate(session, work_line_id, subject.task_id)
         await session.flush()
         return round_
 
@@ -514,7 +522,9 @@ class WorkPlans:
         has_plates = await session.scalar(
             select(AutoInboundPlate.id).where(AutoInboundPlate.bin_work_id == subject.id).limit(1)
         )
-        if has_plates is not None and not await self.inbound.bin_closed(session, subject):
+        if has_plates is not None and not await self.inbound.bin_closed(
+            session, subject, checking_wait=True
+        ):
             return False
         members = tuple(
             await session.scalars(
@@ -1046,7 +1056,9 @@ class WorkPlans:
                 arrived_at=member.arrived_at_ms,
             )
         )
-        operation_id = str(uuid7())
+        operation_id = intent_id(
+            session, "rack.plan", member.id, data, original.operation_id if original else None
+        )
         if correction is None:
             reference = await self.requests.send(
                 session, WorkPlan(**data), operation_id=operation_id
@@ -1304,10 +1316,12 @@ class WorkPlans:
         await session.flush()
         return round_
 
-    async def _invalidate(self, session, work_line_id):
+    async def _invalidate(self, session, work_line_id, task_id):
         if self.dispatch is not None:
             jobs = await self.dispatch.admission_jobs(session, work_line_id=work_line_id)
-            await self.dispatch.note_facts_changed(session, job_ids=tuple(job.id for job in jobs))
+            await self.dispatch.note_facts_changed(
+                session, job_ids=tuple(job.id for job in jobs if job.task_id == task_id)
+            )
 
     async def _confirmation(self, session, task_id):
         return await RollerPorts().confirmation_pending(session, task_id=task_id)

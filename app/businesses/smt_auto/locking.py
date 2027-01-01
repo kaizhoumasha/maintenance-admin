@@ -65,11 +65,11 @@ async def lock_line(
     if (
         cache is not None
         and dispatch is not None
-        and task_id is None
+        and material_id is None
         and not session.in_nested_transaction()
     ):
         include_job_ids = tuple(include_job_ids)
-        scope = (session.get_transaction(), dispatch, work_line_id)
+        scope = (session.get_transaction(), dispatch, work_line_id, task_id)
         held = cache.get(scope)
         if held is not None:
             prior_roller, covered, bindings = held
@@ -96,7 +96,7 @@ async def lock_line(
             select(Device)
             .where(Device.work_line_id == work_line_id)
             .order_by(Device.id)
-            .with_for_update()
+            .with_for_update(nowait=nowait)
         )
     )
     bindings = {
@@ -117,7 +117,7 @@ async def lock_line(
     if task_id is not None:
         task_scope = task_scope.where(AutoTask.task_id == task_id)
     if material_id is None:
-        task_scope = task_scope.with_for_update()
+        task_scope = task_scope.with_for_update(nowait=nowait)
     tasks = tuple(await session.scalars(task_scope.order_by(AutoTask.task_id)))
     for model in (
         AutoTaskInput,
@@ -137,19 +137,24 @@ async def lock_line(
                 condition &= model.id == material_id
             elif model is SortingDecisionRound:
                 condition &= model.material_id == material_id
-            elif model is AutoBinWork:
+            elif model in (AutoBinWork, SortingRack):
+                owner_id = (
+                    SortingMaterial.sorting_bin_id
+                    if model is AutoBinWork
+                    else SortingMaterial.sorting_rack_id
+                )
                 condition &= (
                     model.id
-                    == select(SortingMaterial.sorting_bin_id)
+                    == select(owner_id)
                     .where(SortingMaterial.id == material_id, SortingMaterial.task_id.in_(tasks))
                     .scalar_subquery()
                 )
             elif model in (AutoTaskRequest, AutoTaskInput):
                 continue
         await session.execute(
-            select(model.id).where(condition).order_by(model.id).with_for_update()
+            select(model.id).where(condition).order_by(model.id).with_for_update(nowait=nowait)
         )
-    if roller is not None:
+    if roller is not None and material_id is None:
         await roller.lock_production_subjects(session, work_line_id, jobs)
     await dispatch.lock_admission_actions(session, job_ids=job_ids)
     current = await dispatch.admission_jobs(

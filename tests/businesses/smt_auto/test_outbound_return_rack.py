@@ -127,6 +127,7 @@ async def test_return_face_pick_requires_recorded_correction_of_invalid_ready(
 
 
 @pytest.mark.parametrize("event_first", [False, True])
+@pytest.mark.parametrize("direction_host", ["sqlite", "postgres"], indirect=True)
 async def test_return_rack_pick_uses_independent_platform_scan(outbound_host, event_first):
     from app.models import EcsCommand
 
@@ -220,6 +221,7 @@ async def test_return_rack_scan_conflict_waits_for_linked_correction(outbound_ho
 
 
 @pytest.mark.parametrize("next_mode", ["NO_WORK", "valid", "wrong_face", "repeat_slot", "ng"])
+@pytest.mark.parametrize("direction_host", ["sqlite", "postgres"], indirect=True)
 async def test_return_face_original_pick_and_final_target(outbound_host, next_mode):
     from app.models import EcsCommand
 

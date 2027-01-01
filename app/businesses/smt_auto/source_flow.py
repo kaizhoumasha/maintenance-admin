@@ -5,10 +5,10 @@ from dataclasses import asdict
 from sqlalchemy import select
 
 from app.businesses._components.rack_dispatch.contracts import JobOrigin
-from app.core.identifiers import uuid7
 from app.integrations.wms_transport import TransportCaller
 from app.models import WorkLine
 
+from .intent import intent_id
 from .locking import lock_line
 from .models import AutoInboundSourceMember, AutoTask, AutoTaskInput
 from .rack_ports import AutoRackPorts, RackAuthorization
@@ -24,7 +24,7 @@ class SourceFlow:
         task = await session.get(AutoTask, task_id)
         if task is None or task.business_type != "inbound":
             return
-        bindings = await lock_line(session, self.dispatch, task.work_line_id)
+        bindings = await lock_line(session, self.dispatch, task.work_line_id, task_id=task.task_id)
         jobs = list(
             await self.dispatch.jobs(
                 session,
@@ -169,7 +169,7 @@ class SourceFlow:
                 point,
                 None,
                 TransportCaller(str(task.work_line_id)),
-                str(uuid7()),
+                intent_id(session, "source.rack", task_id, [member.id, point, member.rack_id]),
                 asdict(binding),
             )
             job_id = await self.ports.register(

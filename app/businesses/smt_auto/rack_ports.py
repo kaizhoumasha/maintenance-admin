@@ -174,9 +174,9 @@ class AutoRackPorts:
         self.inbound = inbound
         self.outbound = outbound
 
-    async def _snapshot(self, session, work_line_id, *, lock=False):
-        query = (
-            select(AutoTask).where(AutoTask.work_line_id == work_line_id).order_by(AutoTask.task_id)
+    async def _snapshot(self, session, work_line_id, *, task_id, lock=False):
+        query = select(AutoTask).where(
+            AutoTask.work_line_id == work_line_id, AutoTask.task_id == task_id
         )
         if lock:
             query = query.with_for_update()
@@ -186,7 +186,15 @@ class AutoRackPorts:
         for model in COLLECTIONS:
             query = select(model).where(model.task_id.in_(task_ids)).order_by(model.id)
             if model is AutoBinWork:
-                query = select(model).where(model.work_line_id == work_line_id).order_by(model.id)
+                # Unassigned arrivals are physical facts of this line.
+                query = (
+                    select(model)
+                    .where(
+                        model.work_line_id == work_line_id,
+                        (model.task_id == task_id) | model.task_id.is_(None),
+                    )
+                    .order_by(model.id)
+                )
             if lock:
                 query = query.with_for_update()
             rows[model] = list(
@@ -204,7 +212,7 @@ class AutoRackPorts:
         point = PointRef(
             "smt_auto", origin.work_line_id, job_id, origin.rack_id, origin.point or ""
         )
-        tasks, rows = await self._snapshot(session, origin.work_line_id)
+        tasks, rows = await self._snapshot(session, origin.work_line_id, task_id=origin.task_id)
         task = next((t for t in tasks if t.task_id == origin.task_id), None)
         if task is not None and (restored := archived_facts(task, progress, point)) is not None:
             return restored
@@ -733,7 +741,9 @@ class AutoRackPorts:
         if not await self._resources(session, origin, original_binding):
             return None
         await self._lock_line_jobs(session, origin.work_line_id)
-        tasks, rows = await self._snapshot(session, origin.work_line_id, lock=True)
+        tasks, rows = await self._snapshot(
+            session, origin.work_line_id, task_id=origin.task_id, lock=True
+        )
         task = next((t for t in tasks if t.task_id == origin.task_id), None)
         if not self._current(task, origin, rows):
             return None
@@ -839,7 +849,9 @@ class AutoRackPorts:
         ):
             return None
         await self._lock_line_jobs(session, progress.origin.work_line_id)
-        tasks, rows = await self._snapshot(session, progress.origin.work_line_id, lock=True)
+        tasks, rows = await self._snapshot(
+            session, progress.origin.work_line_id, task_id=progress.origin.task_id, lock=True
+        )
         task = next((t for t in tasks if t.task_id == progress.origin.task_id), None)
         if not self._current(task, progress.origin, rows):
             return None
@@ -915,6 +927,8 @@ class AutoRackPorts:
                 raise ValueError("original AUTO preparation identity drift")
             setattr(row, column, job_id)
             setattr(row, reference, action_id)
+            if isinstance(row, (AutoInboundSourceMember, AutoOutboundSourceMember)):
+                row.arrival_state = "REQUESTED"
             await self.dispatch.note_facts_changed(session, job_ids=(job_id,))
             await session.flush()
         return action_id
@@ -925,7 +939,11 @@ class AutoRackPorts:
         if before is None:
             return None
         locked_bindings = await lock_line(
-            session, self.dispatch, before.origin.work_line_id, include_job_ids=(job_id,)
+            session,
+            self.dispatch,
+            before.origin.work_line_id,
+            task_id=before.origin.task_id,
+            include_job_ids=(job_id,),
         )
         before = await self.dispatch.progress(session, job_id=job_id)
         # Non-pending AUTO targets have no late-arrival recovery in RackDispatch.
@@ -957,7 +975,32 @@ class AutoRackPorts:
             now_ms=now_ms,
             allow_new_departure=allow_departure,
         )
-        if progress is None or progress.origin.source_kind != "AUTO_OUTBOUND_RETURN":
+        if progress is None:
+            return progress
+        inbound = progress.origin.source_kind == "AUTO_INBOUND_SOURCE"
+        if not inbound and progress.origin.source_kind != "AUTO_OUTBOUND_RETURN":
+            return progress
+        model = AutoInboundSourceMember if inbound else AutoOutboundSourceMember
+        members = (
+            select(model)
+            .where(
+                model.rack_job_id == progress.id,
+                model.task_id == progress.origin.task_id,
+                model.rack_id == progress.origin.rack_id,
+            )
+            .order_by(model.id)
+        )
+        current = next(
+            (
+                a
+                for a in progress.actions
+                if a.id == progress.current_action_id and a.job_id == progress.id
+            ),
+            None,
+        )
+        if current and current.kind in ("DEPARTURE_DECIDE", "DEPART"):
+            for member in await session.scalars(members):
+                self._departure(member, progress, current, now_ms)
             return progress
         action = next((a for a in progress.actions if a.id == progress.position_action_id), None)
         previously_applied = (
@@ -984,30 +1027,66 @@ class AutoRackPorts:
             or action.target != point
             or action.actual_position != point
             or progress.actual_position != point
-            or action.actual_face != action.target_face
-            or progress.actual_face != action.target_face
+            or (not inbound and action.actual_face != action.target_face)
+            or progress.actual_face != action.actual_face
         ):
             return progress
-        members = await session.scalars(
-            select(AutoOutboundSourceMember)
-            .where(
-                AutoOutboundSourceMember.rack_job_id == progress.id,
-                AutoOutboundSourceMember.preparation_action_id == action.id,
-                AutoOutboundSourceMember.task_id == progress.origin.task_id,
-                AutoOutboundSourceMember.rack_id == progress.origin.rack_id,
-                AutoOutboundSourceMember.rack_face == action.target_face,
-            )
-            .order_by(AutoOutboundSourceMember.id)
-        )
+        auth_kind = "INBOUND_MEMBER" if inbound else "OUTBOUND_MEMBER"
         changed = False
-        for member in members:
+        for member in await session.scalars(
+            members.where(
+                model.preparation_action_id == action.id, model.rack_face == action.target_face
+            )
+        ):
             if (
                 member.arrived_at_ms is None
-                and action.source_ref == RackAuthorization("OUTBOUND_MEMBER", member.id).source_ref
+                and action.source_ref == RackAuthorization(auth_kind, member.id).source_ref
             ):
                 member.arrived_at_ms = now_ms
+                member.arrival_state = "ARRIVED"
+                if member.status == "PLANNED" and member.withdrawn_at_ms is None:
+                    member.status = "ACTIVE"
                 changed = True
         if changed:
             await self.dispatch.note_facts_changed(session, job_ids=(job_id,))
             await session.flush()
         return progress
+
+    @staticmethod
+    def _departure(member, progress, action, now_ms):
+        # Submission acceptance closes dispatch responsibility, not physical travel.
+        if member.departure_state in ("CLOSED", "CLOSED_BY_SCOPE"):
+            return
+        proof = None
+        if progress.review_reason:
+            state = "UNKNOWN"
+        elif progress.state == "CLOSED_BY_SCOPE" and not progress.pending:
+            state = "CLOSED_BY_SCOPE"
+            proof = progress.closure_basis
+        elif action.kind == "DEPARTURE_DECIDE":
+            state = "READY" if action.phase == "READY" else "WAITING"
+        elif (
+            action.phase == "ACCEPTED"
+            and action.completion_rule == "ACCEPTED_DEPARTURE"
+            and action.acceptance_basis
+        ):
+            proof = action.acceptance_basis
+            state = (
+                "CLOSED"
+                if progress.state == "COMPLETED"
+                and progress.closure_reason == "DEPARTURE_ACK"
+                and not progress.pending
+                else "ACCEPTED"
+            )
+        else:
+            state = "READY" if action.phase == "REGISTERED" else "UNKNOWN"
+        if (member.departure_state, member.departure_action_id) == (state, action.id):
+            return
+        member.departure_state = state
+        member.departure_job_id = progress.id
+        member.departure_action_id = action.id
+        member.departure_submit_operation_id = action.submit_operation_id
+        member.departure_submit_message_id = action.submit_message_id
+        member.departure_observed_at_ms = now_ms
+        member.departure_basis = proof
+        member.departure_result_ref = canonical_digest(proof) if proof else None
