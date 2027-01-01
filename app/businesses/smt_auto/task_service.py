@@ -21,6 +21,7 @@ from app.integrations.wms_callback import Accepted, Conflict, Duplicate, Rejecte
 from app.models import WorkLine
 from app.reliable import ScopeRef
 
+from ._execution_facts import accepted_prepare
 from .archive import archive_guard
 from .models import (
     AutoBinWork,
@@ -207,16 +208,20 @@ class AutoTaskService:
         return task.task_id
 
     async def _prepare(self, session, task):
-        return await session.scalar(
-            select(AutoTaskRequest)
-            .where(
-                AutoTaskRequest.task_id == task.task_id,
-                AutoTaskRequest.purpose == "PREPARE",
-                AutoTaskRequest.operation == "sorting.task.prepare@v1",
+        requests = (
+            await session.scalars(
+                select(AutoTaskRequest)
+                .where(
+                    AutoTaskRequest.task_id == task.task_id,
+                    AutoTaskRequest.purpose == "PREPARE",
+                )
+                .with_for_update()
+                .execution_options(populate_existing=True)
             )
-            .with_for_update()
-            .execution_options(populate_existing=True)
-        )
+        ).all()
+        if len(requests) != 1 or requests[0].operation != "sorting.task.prepare@v1":
+            return None
+        return requests[0]
 
     async def advance_prepare(self, session, *, task_id, now_ms):
         from types import SimpleNamespace
@@ -229,42 +234,44 @@ class AutoTaskService:
             return task.status
         if original.request_data != {"task_id": task.task_id, "workline_code": task.workline_code}:
             return task.status
-        if not original.unresolved:
+        if original.unresolved:
+            result = await self.wms.get_result(
+                session,
+                message_id=original.message_id,
+                operation=original.operation,
+                operation_id=original.operation_id,
+            )
             if (
-                task.status == "CANCELLED"
-                and task.prepare_accepted_at_ms is not None
-                and original.consumed_at_ms is not None
+                (result.message_id, result.operation, result.operation_id)
+                != (original.message_id, original.operation, original.operation_id)
+                or result.availability != "FOUND"
+                or result.response_state != "VALID"
             ):
-                task.pending = False
+                return task.status
+            try:
+                PrepareAccepted.parse(
+                    result.http_status, result.response_code, result.response_data
+                )
+            except ValueError:
+                return task.status
+            original.response_snapshot = {
+                "http_status": result.http_status,
+                "code": result.response_code,
+                "data": result.response_data,
+                "timestamp": result.response_timestamp,
+            }
+            if original.response_recorded_at_ms is None:
+                original.response_recorded_at_ms = now_ms
+            original.consumed_at_ms = now_ms
+            original.unresolved = False
+        elif not accepted_prepare(task, (original,)):
             return task.status
-        result = await self.wms.get_result(
-            session,
-            message_id=original.message_id,
-            operation=original.operation,
-            operation_id=original.operation_id,
-        )
-        if (
-            (result.message_id, result.operation, result.operation_id)
-            != (original.message_id, original.operation, original.operation_id)
-            or result.availability != "FOUND"
-            or result.response_state != "VALID"
-        ):
-            return task.status
-        try:
-            PrepareAccepted.parse(result.http_status, result.response_code, result.response_data)
-        except ValueError:
-            return task.status
-        original.response_snapshot = {
-            "http_status": result.http_status,
-            "code": result.response_code,
-            "data": result.response_data,
-            "timestamp": result.response_timestamp,
-        }
-        original.response_recorded_at_ms = original.response_recorded_at_ms or now_ms
-        original.consumed_at_ms = now_ms
-        original.unresolved = False
+
+        task.prepare_accepted = True
         if task.prepare_accepted_at_ms is None:
-            task.prepare_accepted_at_ms = now_ms
+            task.prepare_accepted_at_ms = original.consumed_at_ms
+        if task.prepare_response_timestamp is None:
+            task.prepare_response_timestamp = original.response_snapshot.get("timestamp")
         if task.status == "CANCELLED":
             task.pending = False
         return task.status

@@ -13,11 +13,11 @@ from app.businesses._components.bin_roller.ports import (
     SuccessorContext,
 )
 from app.businesses._components.rack_dispatch.contracts import Coverage, FactRef, PointRef
-from app.businesses._components.sorting_task.contracts import PrepareAccepted
 from app.core.clock import unix_ms
 from app.integrations.ecs_callback import EcsEventContext
 from app.models import WorkLine
 
+from ._execution_facts import accepted_prepare
 from .models import AutoBinWork, AutoSupplyMember, AutoTask, AutoTaskInput, AutoTaskRequest
 
 
@@ -83,25 +83,7 @@ class RollerPorts:
                 )
             )
         )
-        if len(preparations) != 1:
-            return False
-        prepare = preparations[0]
-        if (
-            prepare.operation != "sorting.task.prepare@v1"
-            or prepare.unresolved
-            or prepare.consumed_at_ms is None
-            or prepare.request_data
-            != {"task_id": task.task_id, "workline_code": task.workline_code}
-        ):
-            return False
-        response = prepare.response_snapshot or {}
-        try:
-            PrepareAccepted.parse(
-                response.get("http_status"), response.get("code"), response.get("data")
-            )
-        except (ValueError, TypeError):
-            return False
-        return True
+        return accepted_prepare(task, preparations)
 
     async def resolve_scan2_task(self, session: AsyncSession, *, work_line_id: int) -> CurrentTask:
         await session.execute(

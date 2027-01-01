@@ -20,7 +20,6 @@ from app.businesses._components.rack_dispatch.contracts import (
     PointDemand,
     PointRef,
 )
-from app.businesses._components.sorting_task.contracts import PrepareAccepted
 from app.businesses.bin_types import BinType
 from app.core.strict_json import canonical_digest
 from app.integrations.ecs_callback.binding import DeviceBinding
@@ -29,7 +28,7 @@ from app.models import WorkLine
 from app.reliable import ScopeRef
 from app.services.device_bindings import resolve_binding
 
-from ._execution_facts import read_decision
+from ._execution_facts import accepted_prepare, plans_contiguous, read_decision
 from .archive import archived_facts
 from .locking import lock_line
 from .models import (
@@ -101,39 +100,12 @@ def _ref(row):
     )
 
 
-def _accepted(task, requests):
-    original = [r for r in requests if r.task_id == task.task_id and r.purpose == "PREPARE"]
-    if len(original) != 1:
-        return False
-    request = original[0]
-    if (
-        task.prepare_accepted_at_ms is None
-        or request.operation != "sorting.task.prepare@v1"
-        or request.unresolved
-        or request.consumed_at_ms is None
-        or request.request_data != {"task_id": task.task_id, "workline_code": task.workline_code}
-        or not isinstance(request.response_snapshot, dict)
-    ):
-        return False
-    response = request.response_snapshot
-    try:
-        PrepareAccepted.parse(
-            response.get("http_status"), response.get("code"), response.get("data")
-        )
-    except (ValueError, TypeError):
-        return False
-    return True
-
-
-def _plans(task, inputs):
-    rows = [r for r in inputs if r.task_id == task.task_id and r.applied_plan_revision is not None]
+def _current_plan(task, rows):
     return (
         task.plan_revision > 0
-        and sorted(r.applied_plan_revision for r in rows) == list(range(1, task.plan_revision + 1))
-        and all(
-            r.disposition == "APPLIED" and r.operation == "sorting.task.plan_delta@v1" for r in rows
-        )
-        and not any(r.task_id == task.task_id and r.disposition == "BLOCKED" for r in inputs)
+        and task.prepare_accepted_at_ms is not None
+        and accepted_prepare(task, rows[AutoTaskRequest])
+        and plans_contiguous(task, rows[AutoTaskInput])
     )
 
 
@@ -257,7 +229,7 @@ class AutoRackPorts:
         )
         demand, handoff = "UNKNOWN", "UNKNOWN"
         if task and origin.point and origin.workline_code == task.workline_code:
-            valid = _plans(task, rows[AutoTaskInput]) and _accepted(task, rows[AutoTaskRequest])
+            valid = _current_plan(task, rows)
             members = [
                 r
                 for model in (AutoInboundSourceMember, AutoOutboundSourceMember)
@@ -267,7 +239,6 @@ class AutoRackPorts:
             member_identity = bool(members) and all(
                 r.task_id == task.task_id and r.rack_id == origin.rack_id for r in members
             )
-            blocked_inputs = any(r.disposition == "BLOCKED" for r in rows[AutoTaskInput])
             # A consumed final target grant waiting for its own movement is not occupancy.
             waiting = []
             for plate in rows[AutoOutboundPlate]:
@@ -371,8 +342,8 @@ class AutoRackPorts:
                 )
                 else progress.release_requested or progress.state != "ACTIVE"
             )
-            cancelled_and_clear = task.status == "CANCELLED" and not physical and not blocked_inputs
-            if valid and not blocked_inputs and not physical and not unsafe_progress:
+            cancelled_and_clear = task.status == "CANCELLED" and not physical
+            if valid and not physical and not unsafe_progress:
                 handoff = "CLEAR"
             elif physical:
                 handoff = "BLOCKED"
@@ -398,9 +369,7 @@ class AutoRackPorts:
                         ):
                             demand = "NONE"
                 elif cancelled_and_clear or (
-                    not physical
-                    and not blocked_inputs
-                    and all(self._withdrawn(r, rows[AutoTaskInput]) for r in members)
+                    not physical and all(self._withdrawn(r, rows[AutoTaskInput]) for r in members)
                 ):
                     demand = "NONE"
             if valid and origin.source_kind == "AUTO_OUTBOUND_TARGET":
@@ -446,8 +415,6 @@ class AutoRackPorts:
                 demand = await self.outbound.target_demand(session, job=progress, rows=rows)
             if waiting:
                 demand = "CONTINUE"
-            if blocked_inputs:
-                demand = "UNKNOWN"
             if task.status == "CANCELLED" and origin.source_kind in (
                 "AUTO_OUTBOUND_RETURN",
                 "AUTO_OUTBOUND_TARGET",
@@ -806,8 +773,7 @@ class AutoRackPorts:
             and task.task_type == "AUTO"
             and task.business_type
             == ("inbound" if origin.source_kind == "AUTO_INBOUND_SOURCE" else "outbound")
-            and _accepted(task, rows[AutoTaskRequest])
-            and _plans(task, rows[AutoTaskInput])
+            and _current_plan(task, rows)
         )
 
     async def _resources(

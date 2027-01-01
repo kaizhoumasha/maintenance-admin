@@ -314,6 +314,7 @@ async def direction_host(monkeypatch, request, postgres_tables):
                 status="EXECUTING",
                 dispatch_sequence=1,
                 plan_revision=0,
+                prepare_accepted=True,
                 prepare_accepted_at_ms=1,
             )
         )

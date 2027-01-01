@@ -10,7 +10,7 @@ from app.businesses._components.bin_roller.rack_flow import (
 )
 from app.businesses._shared.periodic import awaiting_result
 
-from ._execution_facts import arrival_is_open
+from ._execution_facts import arrival_is_open, plans_contiguous
 from .models import (
     AutoBinWork,
     AutoOutboundDecisionRound,
@@ -27,6 +27,7 @@ async def _task_wait(host, session, task, now_ms):
     if (
         task.status != "EXECUTING"
         or task.business_type != "outbound"
+        or not task.prepare_accepted
         or not task.plan_revision
         or task.next_check_at_ms is not None
         or task.confirmation_next_check_at_ms is not None
@@ -51,17 +52,17 @@ async def _task_wait(host, session, task, now_ms):
             select(model.id).where(model.task_id == task.task_id, condition).limit(1)
         ):
             return False
-    inputs = (
+    plans = (
         await session.scalars(
             select(AutoTaskInput)
-            .where(AutoTaskInput.task_id == task.task_id)
+            .where(
+                AutoTaskInput.task_id == task.task_id,
+                AutoTaskInput.applied_plan_revision.is_not(None),
+            )
             .order_by(AutoTaskInput.applied_plan_revision)
         )
     ).all()
-    plans = [i for i in inputs if i.applied_plan_revision is not None]
-    if any(i.disposition == "BLOCKED" for i in inputs) or [
-        i.applied_plan_revision for i in plans
-    ] != list(range(1, task.plan_revision + 1)):
+    if not plans_contiguous(task, plans):
         return False
     first = next((p for p in plans if p.effective_request.get("target_rack")), None)
     if first and not (first.target_job_id and first.target_preparation_action_id):

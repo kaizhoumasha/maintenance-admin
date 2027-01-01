@@ -15,6 +15,7 @@ from app.core.strict_json import canonical_digest
 from app.integrations.ecs_command.contracts import ResultEnvelope
 from app.reliable import ScopeRef
 
+from ._execution_facts import plans_contiguous
 from .locking import lock_line
 from .models import (
     AutoBinWork,
@@ -428,16 +429,14 @@ class TaskFlow:
         inputs = tuple(
             await session.scalars(
                 select(AutoTaskInput)
-                .where(AutoTaskInput.task_id == task.task_id)
+                .where(
+                    AutoTaskInput.task_id == task.task_id,
+                    AutoTaskInput.disposition != "BLOCKED",
+                )
                 .order_by(AutoTaskInput.id)
             )
         )
-        applied = sorted(
-            r.applied_plan_revision for r in inputs if r.applied_plan_revision is not None
-        )
-        if applied != list(range(1, task.plan_revision + 1)) or any(
-            r.disposition == "BLOCKED" for r in inputs
-        ):
+        if not plans_contiguous(task, inputs):
             return None
         if (
             task.plan_revision == 0
