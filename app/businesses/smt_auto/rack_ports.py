@@ -962,6 +962,9 @@ class AutoRackPorts:
             session, self.dispatch, before.origin.work_line_id, include_job_ids=(job_id,)
         )
         before = await self.dispatch.progress(session, job_id=job_id)
+        # Non-pending AUTO targets have no late-arrival recovery in RackDispatch.
+        if before.origin.source_kind == "AUTO_OUTBOUND_TARGET" and not before.pending:
+            return before
         try:
             binding = DeviceBinding(**before.origin.resources)
         except (TypeError, ValueError):
@@ -973,8 +976,11 @@ class AutoRackPorts:
         if allow_departure and before.origin.source_kind == "AUTO_OUTBOUND_TARGET":
             task = await session.get(AutoTask, before.origin.task_id)
             if task is None or task.status != "CANCELLED":
+                # An ACTIVE target cannot depart with remaining demand. A RELEASING
+                # job still needs the original reports even if demand has changed.
                 allow_departure = (
-                    self.outbound is not None
+                    (before.state != "ACTIVE" or demand.state == "NONE")
+                    and self.outbound is not None
                     and await self.outbound.target_reports_closed(session, job_id=job_id)
                 )
         progress = await self.dispatch.advance(

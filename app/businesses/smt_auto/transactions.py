@@ -41,9 +41,14 @@ class AutoS1Transactions:
                 else None
             )
             started = perf_counter()
+            lock_timing = {}
             commit_started = None
             try:
                 async with self.capabilities.session_factory() as session, session.begin():
+                    if hasattr(session, "info"):
+                        session.info["auto_lock_timing"] = lock_timing
+                        if kind == "TASK":
+                            session.info["auto_task_locks"] = {}
                     if session.get_bind().dialect.name == "postgresql":
                         await session.connection(
                             execution_options={
@@ -118,6 +123,30 @@ class AutoS1Transactions:
                     )
                     logger.info("SMT AUTO outbound advance timing %s", metrics)
                 return outcome
+            finally:
+                acquired = lock_timing.pop("acquired", None)
+                if acquired is not None:
+                    finished = perf_counter()
+                    held_ms = (finished - acquired) * 1000
+                    if kind == "TASK" or held_ms >= 500:
+                        level = (
+                            logging.ERROR
+                            if held_ms >= 3000
+                            else logging.WARNING
+                            if held_ms >= 1000
+                            else logging.INFO
+                        )
+                        logger.log(
+                            level,
+                            "SMT AUTO lock timing %s",
+                            {
+                                **lock_timing,
+                                "kind": kind,
+                                "attempt": attempt + 1,
+                                "workline_lock_hold_ms": held_ms,
+                                "transaction_ms": (finished - started) * 1000,
+                            },
+                        )
             if metrics is not None:
                 elapsed_ms = (perf_counter() - started) * 1000
                 retry_elapsed_ms += elapsed_ms
