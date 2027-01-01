@@ -56,7 +56,8 @@ async def test_bin_pick_empty_notifies_wms_releases_and_routes_scan3_ng(outbound
         assert round_ is not None
         assert round_.operation == "outbound.source.empty_decide@v1"
         assert round_.unresolved
-        assert plate.pending is False
+        assert plate.pending is True
+        assert plate.source_closed_basis is None
         assert plate.physical_closure_basis == {
             "kind": "PICK_EMPTY_NG",
             "command_code": pick_code,
@@ -113,6 +114,8 @@ async def test_bin_pick_empty_notifies_wms_releases_and_routes_scan3_ng(outbound
         assert round_.consumed_at_ms == 55
         assert round_.response_snapshot["data"] == {"result": "SOURCE_DONE"}
         assert plate.final_decision_round_id == round_.id
+        assert plate.source_closed_basis == {"kind": "SOURCE_DONE", "round_id": round_.id}
+        assert plate.pending is False
 
         assert (
             await flow.release_bin(session, work_line_id=1, arrival_id=arrival_id, now_ms=60)
