@@ -28,6 +28,7 @@ from .models import (
 
 RETENTION_MS = 7 * 24 * 60 * 60 * 1000
 _TERMINAL = {"COMPLETED", "CANCELLED"}
+_RACK_TERMINAL = _TERMINAL | {"SUPERSEDED"}
 _DETAILS = (
     SortingDecisionRound,
     SortingMaterial,
@@ -128,7 +129,7 @@ def _last_consumption(task, details):
             rack.assignment_kind not in ("INBOUND_SOURCE_RACK", "BIN_SOURCE_FACE")
             or rack.work_line_id not in (None, task.work_line_id)
             or rack.pending
-            or rack.status not in _TERMINAL
+            or rack.status not in _RACK_TERMINAL
             or rack.arrival_state in ("REQUESTED", "UNKNOWN")
             or rack.departure_state in ("WAITING", "READY", "UNKNOWN")
         ):

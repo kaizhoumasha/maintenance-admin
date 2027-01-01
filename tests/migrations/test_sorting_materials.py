@@ -14,6 +14,19 @@ from scripts.clear_workline_execution_history import clear
 from tests.helpers import run_alembic
 from tests.migration_helpers import isolated_schema_database, migration_database_ddl
 
+LEGACY_TABLES = {
+    "smt_auto_inbound_plate",
+    "smt_auto_outbound_plate",
+    "smt_auto_inbound_decision_round",
+    "smt_auto_outbound_decision_round",
+    "smt_auto_bin_work",
+    "smt_auto_inbound_source_member",
+    "smt_auto_outbound_source_member",
+    "smt_auto_supply_member",
+    "smt_auto_task_request",
+    "smt_auto_task_input",
+}
+
 
 async def insert_task(connection, task_id, line):
     await connection.execute(
@@ -98,7 +111,8 @@ def check_schema(connection):
     inspector = inspect(connection)
     schema = SCHEMA if connection.dialect.name == "postgresql" else None
     tables = set(inspector.get_table_names(schema=schema))
-    assert not any(name.startswith("smt_auto_") for name in tables)
+    assert not LEGACY_TABLES & tables
+    assert {"sorting_racks", "sorting_bins", "sorting_materials"} <= tables
     for table in TABLES.values():
         if table.name == "sorting_task":
             continue

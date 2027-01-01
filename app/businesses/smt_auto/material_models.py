@@ -75,7 +75,7 @@ class SortingRack(Base):
         ),
         CheckConstraint("rack_role IN ('SUPPLY','TARGET','RETURN')", name="sorting_racks_role"),
         CheckConstraint(
-            "status IN ('PLANNED','ACTIVE','COMPLETED','CANCELLED','REVIEW')",
+            "status IN ('PLANNED','ACTIVE','COMPLETED','CANCELLED','SUPERSEDED','REVIEW')",
             name="sorting_racks_status",
         ),
         CheckConstraint(

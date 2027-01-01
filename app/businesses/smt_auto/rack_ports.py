@@ -43,6 +43,7 @@ from .models import (
     AutoTask,
     AutoTaskInput,
     AutoTaskRequest,
+    SortingRack,
 )
 from .outbound_contracts import Accept
 from .work_plan_contracts import size_inch_value
@@ -359,7 +360,9 @@ class AutoRackPorts:
                 active = [
                     r
                     for r in members
-                    if r.withdrawn_by_input_id is None and r.withdrawn_at_ms is None
+                    if r.status in ("PLANNED", "ACTIVE")
+                    and r.withdrawn_by_input_id is None
+                    and r.withdrawn_at_ms is None
                 ]
                 if active and not cancelled_and_clear:
                     demand = "CONTINUE"
@@ -377,10 +380,18 @@ class AutoRackPorts:
                         ):
                             demand = "NONE"
                 elif cancelled_and_clear or (
-                    not physical and all(self._withdrawn(r, rows[AutoTaskInput]) for r in members)
+                    not physical
+                    and all(
+                        self._withdrawn(r, rows[AutoTaskInput])
+                        or r.status in ("CANCELLED", "COMPLETED", "SUPERSEDED")
+                        for r in members
+                    )
                 ):
                     demand = "NONE"
             if valid and origin.source_kind == "AUTO_OUTBOUND_TARGET":
+                target_status = await session.scalar(
+                    select(SortingRack.status).where(SortingRack.rack_job_id == job_id).limit(1)
+                )
                 original = [
                     r
                     for r in rows[AutoTaskInput]
@@ -391,7 +402,8 @@ class AutoRackPorts:
                 if len(original) == 1:
                     target = original[0].effective_request.get("target_rack", {})
                     if (
-                        target.get("rack_id") == origin.rack_id
+                        target_status in (None, "PLANNED", "ACTIVE")
+                        and target.get("rack_id") == origin.rack_id
                         and target.get("rack_face") == origin.initial_face
                     ):
                         demand = "CONTINUE"
@@ -405,6 +417,7 @@ class AutoRackPorts:
                     [
                         await self.outbound.face_source_terminal(session, m)
                         or self._withdrawn(m, rows[AutoTaskInput])
+                        or m.status in ("CANCELLED", "COMPLETED", "SUPERSEDED")
                         for m in members
                     ]
                 ):
@@ -413,6 +426,7 @@ class AutoRackPorts:
                         m.task_id == task.task_id
                         and m.rack_id == origin.rack_id
                         and m.rack_job_id is None
+                        and m.status in ("PLANNED", "ACTIVE")
                         and m.withdrawn_at_ms is None
                         and m.withdrawn_by_input_id is None
                         for m in rows[AutoOutboundSourceMember]
@@ -420,7 +434,11 @@ class AutoRackPorts:
                         demand = "CONTINUE"
 
             if self.outbound is not None and valid and origin.source_kind == "AUTO_OUTBOUND_TARGET":
-                demand = await self.outbound.target_demand(session, job=progress, rows=rows)
+                demand = (
+                    "NONE"
+                    if target_status in ("CANCELLED", "COMPLETED", "SUPERSEDED")
+                    else await self.outbound.target_demand(session, job=progress, rows=rows)
+                )
             if waiting:
                 demand = "CONTINUE"
             if task.status == "CANCELLED" and origin.source_kind in (
@@ -1038,6 +1056,14 @@ class AutoRackPorts:
         ):
             return progress
         auth_kind = "INBOUND_MEMBER" if inbound else "OUTBOUND_MEMBER"
+        await self._supersede_point_members(
+            session,
+            work_line_id=progress.origin.work_line_id,
+            point=progress.origin.point,
+            current_job_id=job_id,
+            current_action_id=action.id,
+            now_ms=now_ms,
+        )
         changed = False
         for member in await session.scalars(
             members.where(
@@ -1057,6 +1083,54 @@ class AutoRackPorts:
             await self.dispatch.note_facts_changed(session, job_ids=(job_id,))
             await session.flush()
         return progress
+
+    async def _supersede_point_members(
+        self,
+        session,
+        *,
+        work_line_id: int,
+        point: str,
+        current_job_id: str,
+        current_action_id: str,
+        now_ms: int,
+    ) -> None:
+        """Release older task projections when a newer rack is observed at a point."""
+        jobs = await self.dispatch.jobs(
+            session,
+            work_line_id=work_line_id,
+            source_kinds=(
+                "AUTO_INBOUND_SOURCE",
+                "AUTO_OUTBOUND_RETURN",
+                "AUTO_OUTBOUND_TARGET",
+            ),
+            point=point,
+            pending=True,
+        )
+        previous_job_ids = tuple(job.id for job in jobs if job.id != current_job_id)
+        if not previous_job_ids:
+            return
+        rows = await session.scalars(
+            select(SortingRack)
+            .where(
+                SortingRack.rack_job_id.in_(previous_job_ids),
+                SortingRack.arrived_at_ms.is_not(None),
+                SortingRack.status.in_(("PLANNED", "ACTIVE")),
+            )
+            .with_for_update()
+        )
+        for row in rows:
+            row.status = "SUPERSEDED"
+            row.pending = False
+            row.closed_at_ms = row.closed_at_ms or now_ms
+            row.terminal_at_ms = row.terminal_at_ms or now_ms
+            row.terminal_basis = {
+                **(row.terminal_basis or {}),
+                "kind": "POINT_SUPERSEDED",
+                "point": point,
+                "superseded_by_rack_job_id": current_job_id,
+                "superseded_by_action_id": current_action_id,
+                "observed_at_ms": now_ms,
+            }
 
     @staticmethod
     def _departure(member, progress, action, now_ms):
@@ -1096,3 +1170,13 @@ class AutoRackPorts:
         member.departure_observed_at_ms = now_ms
         member.departure_basis = proof
         member.departure_result_ref = canonical_digest(proof) if proof else None
+        if state == "CLOSED" and member.status == "ACTIVE":
+            member.status = "COMPLETED"
+            member.pending = False
+            member.closed_at_ms = member.closed_at_ms or now_ms
+            member.completion_basis = {
+                "kind": "DEPARTURE_ACK",
+                "departure_job_id": progress.id,
+                "departure_action_id": action.id,
+                "observed_at_ms": now_ms,
+            }

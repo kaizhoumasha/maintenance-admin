@@ -17,8 +17,9 @@ from app.businesses.smt_auto.models import (
     AutoTaskRequest,
 )
 from app.businesses.smt_auto.rack_ports import AutoRackPorts, RackAuthorization, _ready
+from app.core.identifiers import uuid7
 from app.integrations.ecs_callback.binding import DeviceBinding
-from app.models import Device, DeviceRoute, ReliableMessage, WorkLine
+from app.models import Device, DeviceRoute, ReliableMessage, TransportTask, WorkLine
 from app.models.base import Base
 from tests.businesses.rack_dispatch import apply_outcome, origin, respond, store
 
@@ -968,3 +969,259 @@ async def test_departure_waits_for_current_admission_and_consumes_original_decis
     assert member.departure_state == "CLOSED" and member.departure_result_ref
     assert member.departure_basis == completed.actions[-1].acceptance_basis
     assert member.status == "CANCELLED" and member.withdrawn_by_input_id == cancellation.id
+
+
+async def test_new_arrival_releases_previous_sorting_rack_projection(rack_host, monkeypatch):
+    db, ports, dispatch, _, _, _, member = rack_host
+    previous = AutoInboundSourceMember(
+        task_id="task",
+        plan_input_id=member.plan_input_id,
+        plan_revision=1,
+        rack_id="previous",
+        rack_array_index=1,
+        rack_job_id="previous-job",
+        arrived_at_ms=10,
+        status="ACTIVE",
+        pending=True,
+    )
+    db.add(previous)
+    await db.flush()
+
+    async def jobs(session, **kwargs):
+        return (
+            SimpleNamespace(id="previous-job"),
+            SimpleNamespace(id="current-job"),
+        )
+
+    monkeypatch.setattr(dispatch, "jobs", jobs)
+    await ports._supersede_point_members(
+        db,
+        work_line_id=12,
+        point="P",
+        current_job_id="current-job",
+        current_action_id="current-action",
+        now_ms=20,
+    )
+
+    assert previous.status == "SUPERSEDED"
+    assert not previous.pending
+    assert previous.terminal_basis == {
+        "kind": "POINT_SUPERSEDED",
+        "point": "P",
+        "superseded_by_rack_job_id": "current-job",
+        "superseded_by_action_id": "current-action",
+        "observed_at_ms": 20,
+    }
+
+
+async def test_departure_ack_closes_active_sorting_rack_lifecycle(rack_host):
+    db, ports, dispatch, binding, auth, original, member = rack_host
+    job = await ports.register(db, original, authorization=auth, original_binding=binding)
+    await ports.prepare(
+        db, job_id=job, kind="ENTER", authorization=auth, face=None, original_binding=binding
+    )
+    entry = (await dispatch.progress(db, job_id=job)).actions[-1]
+    await apply_outcome(db, entry, "SUCCEEDED")
+    await ports.advance(db, job_id=job, now_ms=2)
+    assert member.status == "ACTIVE" and member.arrival_state == "ARRIVED"
+
+    async def source_clear(session, *, job_id):
+        return True
+
+    async def source_exhausted(session, **kwargs):
+        return True
+
+    inbound = SimpleNamespace(
+        source_clear=source_clear,
+        work_plans=SimpleNamespace(inbound_source_exhausted=source_exhausted),
+    )
+    ports = AutoRackPorts(dispatch, inbound=inbound)
+    root = (await ports.advance(db, job_id=job, now_ms=3)).actions[-1]
+    assert root.kind == "DEPARTURE_DECIDE"
+    await respond(
+        db,
+        root.decision_operation_id,
+        200,
+        "DECIDED",
+        {"result": "READY", "rack_destination": {"type": "ZONE", "location_code": "Z"}},
+    )
+    departure = (await ports.advance(db, job_id=job, now_ms=4)).actions[-1]
+    assert departure.kind == "DEPART"
+    await respond(
+        db,
+        departure.submit_operation_id,
+        202,
+        "RECEIVED",
+        {"transport_task_id": departure.transport_task_id},
+    )
+    closed = await ports.advance(db, job_id=job, now_ms=5)
+    assert closed.state == "COMPLETED" and not closed.pending
+    assert member.status == "COMPLETED"
+    assert not member.pending
+    assert member.completion_basis == {
+        "kind": "DEPARTURE_ACK",
+        "departure_job_id": job,
+        "departure_action_id": departure.id,
+        "observed_at_ms": 5,
+    }
+    assert job not in await dispatch.runnable_auto_ids(db)
+
+    await ports.advance(db, job_id=job, now_ms=6)
+    assert member.status == "COMPLETED" and not member.pending
+
+
+async def test_rack_arrivals_follow_observation_order_without_plan_order_gate(rack_host):
+    db, ports, dispatch, binding, auth, original, first = rack_host
+    plan = await db.get(AutoTaskInput, first.plan_input_id)
+    plan.effective_request = {"added_source_racks": [{"rack_id": "rack"}, {"rack_id": "rack-b"}]}
+    second = AutoInboundSourceMember(
+        task_id="task",
+        plan_input_id=plan.id,
+        plan_revision=1,
+        rack_id="rack-b",
+        rack_array_index=1,
+    )
+    db.add(second)
+    await db.flush()
+    second_auth = RackAuthorization("INBOUND_MEMBER", second.id)
+    second_origin = replace(
+        original,
+        rack_id="rack-b",
+        source_ref=second_auth.source_ref,
+        cycle_id=str(uuid7()),
+    )
+
+    second_job = await ports.register(
+        db, second_origin, authorization=second_auth, original_binding=binding
+    )
+    second_action = await ports.prepare(
+        db,
+        job_id=second_job,
+        kind="ENTER",
+        authorization=second_auth,
+        face=None,
+        original_binding=binding,
+    )
+    await apply_outcome(
+        db,
+        (await dispatch.progress(db, job_id=second_job)).actions[-1],
+        "SUCCEEDED",
+        rack_id="rack-b",
+    )
+    action = (await dispatch.progress(db, job_id=second_job)).actions[-1]
+    transport = await db.scalar(
+        select(TransportTask).where(TransportTask.transport_task_id == action.transport_task_id)
+    )
+    assert transport is not None
+    transport.applied_outcome = {**transport.applied_outcome, "arrival_face": None}
+    await db.flush()
+    await ports.advance(db, job_id=second_job, now_ms=10)
+    assert second_action and second.arrived_at_ms == 10 and second.status == "ACTIVE"
+
+    first_job = await ports.register(db, original, authorization=auth, original_binding=binding)
+    await ports.prepare(
+        db, job_id=first_job, kind="ENTER", authorization=auth, face=None, original_binding=binding
+    )
+    await apply_outcome(
+        db, (await dispatch.progress(db, job_id=first_job)).actions[-1], "SUCCEEDED"
+    )
+    first_action = (await dispatch.progress(db, job_id=first_job)).actions[-1]
+    first_transport = await db.scalar(
+        select(TransportTask).where(
+            TransportTask.transport_task_id == first_action.transport_task_id
+        )
+    )
+    first_transport.applied_outcome = {**first_transport.applied_outcome, "arrival_face": None}
+    await db.flush()
+    await ports.advance(db, job_id=first_job, now_ms=20)
+    assert first.arrived_at_ms == 20 and first.status == "ACTIVE"
+    assert second.status == "SUPERSEDED" and not second.pending
+    assert (await dispatch.progress(db, job_id=second_job)).id == second_job
+
+
+async def test_new_task_arrival_supersedes_old_projection_without_cross_task_block(rack_host):
+    db, ports, dispatch, binding, auth, original, current = rack_host
+    old_task = AutoTask(
+        task_id="old-task",
+        business_type="inbound",
+        work_line_id=12,
+        workline_code="LINE",
+        issued_operation_id="old-issued",
+        issued_timestamp=1,
+        issued_data={},
+        status="CANCELLED",
+        dispatch_sequence=1,
+        plan_revision=1,
+        prepare_accepted_at_ms=1,
+        closed_at_ms=2,
+        direct_obligations_closed_at_ms=2,
+        pending=False,
+    )
+    db.add(old_task)
+    await db.flush()
+    old_plan = AutoTaskInput(
+        task_id="old-task",
+        operation="sorting.task.plan_delta@v1",
+        operation_id="old-plan",
+        request_timestamp=1,
+        first_received_at_ms=1,
+        effective_digest="old",
+        contract_version="v1",
+        effective_request={"added_source_racks": [{"rack_id": "old-rack"}]},
+        disposition="APPLIED",
+        applied_plan_revision=1,
+    )
+    db.add(old_plan)
+    await db.flush()
+    old_member = AutoInboundSourceMember(
+        task_id="old-task",
+        plan_input_id=old_plan.id,
+        plan_revision=1,
+        rack_id="old-rack",
+        rack_array_index=0,
+        arrived_at_ms=5,
+        status="ACTIVE",
+    )
+    db.add(old_member)
+    await db.flush()
+    old_auth = RackAuthorization("INBOUND_MEMBER", old_member.id)
+    old_origin = replace(
+        original,
+        task_id="old-task",
+        rack_id="old-rack",
+        source_ref=old_auth.source_ref,
+        cycle_id=str(uuid7()),
+    )
+    old_job = await dispatch.register(db, old_origin)
+    old_member.rack_job_id = old_job
+    await db.flush()
+
+    current_job = await ports.register(db, original, authorization=auth, original_binding=binding)
+    await ports.prepare(
+        db,
+        job_id=current_job,
+        kind="ENTER",
+        authorization=auth,
+        face=None,
+        original_binding=binding,
+    )
+    await apply_outcome(
+        db, (await dispatch.progress(db, job_id=current_job)).actions[-1], "SUCCEEDED"
+    )
+    current_action = (await dispatch.progress(db, job_id=current_job)).actions[-1]
+    current_transport = await db.scalar(
+        select(TransportTask).where(
+            TransportTask.transport_task_id == current_action.transport_task_id
+        )
+    )
+    current_transport.applied_outcome = {
+        **current_transport.applied_outcome,
+        "arrival_face": None,
+    }
+    await db.flush()
+    await ports.advance(db, job_id=current_job, now_ms=10)
+
+    assert current.status == "ACTIVE"
+    assert old_member.status == "SUPERSEDED" and not old_member.pending
+    assert (await dispatch.progress(db, job_id=old_job)).id == old_job
+    assert old_job in await dispatch.runnable_auto_ids(db)

@@ -9,7 +9,7 @@
 
 本 SPEC 重新定义 SMT-AUTO 的业务持久化边界。核心原则是把三个不同层次的对象分开保存。
 
-1. `sorting_racks` 保存 `sorting.task.plan_delta` 分配的货架面。
+1. `sorting_racks` 保存 `sorting.task.plan_delta` 分配的全部任务货架成员，包含 KT 五层原料架、转运架、退料架和单层来料架。
 2. `sorting_bins` 保存货架面到达工作位后，由 `bin.inbound_batch` 返回的真实 BIN member。
 3. `sorting_materials` 保存一次物料执行工作项，覆盖授权、取料、扫码、WMS 决定、放料和 movement report。
 
@@ -99,7 +99,7 @@ return_rack 到达退料架工作位 ──────────────�
                                            └─ movement_report
 ```
 
-`sorting.task.plan_delta` 不直接生成 BIN，也不直接生成物料。货架成员可以是供箱货架面、入库来源货架、出库目标货架面或 return rack 面，具体类型必须由显式 `assignment_kind` 保存。货架面到位后才消费 `bin.inbound_batch`。return rack 直接以物料来源工作，不虚构 BIN。
+`sorting.task.plan_delta` 不直接生成 BIN，也不直接生成物料。货架成员可以是 KT 供箱面、入库来源货架、转运目标面、退料架面或单层来料架，具体角色使用 `assignment_kind` 和 `rack_role` 保存。`sorting_racks` 是任务内的分配与生命周期账本，不是跨任务的全局在位表。货架面到位后才消费 `bin.inbound_batch`。return rack 直接以物料来源工作，不虚构 BIN。
 
 ### 3.3 统一表和 JSON 的边界
 
@@ -180,6 +180,27 @@ JSON 只用于以下内容。
 - 取消不把未完成物理动作改写为 `COMPLETED`，也不删除证据。
 - 没有未决外部义务时，物料可以以 `CANCELLED` 收口。若已有完整正常完成证据，则以 `COMPLETED` 收口并保留父级取消标记。证据冲突或缺失时，物料或成员进入 `REVIEW`，任务复核查询返回 `review_required=true`，不新增 `REVIEW` task status。
 - 取消后的对账责任由 WMS 负责，WES 不因对账未完成卡住后续任务编排。
+
+### 5.5 端到端流程澄清
+
+以下流程以出库为例，入库上架复用同一条任务、货架、BIN、扫码和物料执行链，只替换 WMS operation 和来源目标方向。
+
+1. WMS 发送 `ISSUE`，WES 写入 `sorting_tasks`，并保存原始任务输入。
+2. 任务满足执行条件后，WES 发送 `sorting.task.prepare`。
+3. WMS 接受后发送 `PLAN_DELTA`。WES 只在成功应用该版本后写入对应的 `sorting_racks`。
+4. `sorting_racks` 的成员不要求按数组顺序到位，也不要求 CTU 投箱按数组顺序执行。数组下标只用于稳定展示和同一事务内的幂等定位。
+5. WES 根据目标点容量和当前可调度状态挑选入场任务。容量是调度吞吐约束，不能把未到位的货架当成已到位，也不能用旧任务的未回库记录阻塞新任务。
+6. 一个货架成员的流程是入场、RCS ACK、搬运中、到位通知、必要时旋转、再次 ACK、离场请求和离场 ACK。对 WES 来说，离场请求已经被 RCS 接受时，sorting 业务生命周期结束。物理回库通知只更新 RackDispatch 和证据记录，不重新打开该任务成员。
+7. 每个工作点只保留一个当前在位投影。收到新的到位事实时，旧成员在 `sorting_racks` 中转为 `SUPERSEDED`，记录新旧 RackDispatch identity 和观察时间。旧成员的迟到 ECS、RCS 或 WMS 证据仍按原 identity 消费，不能用旧事实阻塞新成员。
+8. KT 五层原料架到位后，WES 请求 `bin.inbound_batch`。WMS 返回的当前货架面 BIN 清单逐行写入 `sorting_bins`，随后为每个可投送 BIN 登记 CTU 搬运。BIN 清单和 CTU 投送均允许无序。
+9. BIN 依次经过 SCAN1 和 SCAN2。SCAN1 只校验 `-B` 方向并记录扫码和释放事实。没有投箱记录时，WES 创建物理 arrival 记录并继续按 `NO_TASK` 或 `EXCEPTION` 分类，不能因为缺少投箱记录直接抛出业务错误。方向错误的 BIN 进入 NG 旁路。方向正确的 BIN 到 SCAN2 后，WES 请求出库 `WORK_PLAN`，SMT-MANUAL 使用 `work_admission_decide`，并把返回的物料记录写入 `sorting_materials.origin_source`。
+10. SMT-AUTO 以 `outbound.bin.work_plan` 返回的物料为单位执行源侧取料、扫码平台扫码、`outbound.bin.material.decide` 和目标侧放料。当前物料的放料证据未收口时，可以预取下一个 `work_plan`，但不能复用物料 identity。
+11. WES 持续请求 `outbound.bin.work_plan`，收到 `NO_WORK` 后释放当前 SCAN2 BIN。`NO_WORK` 只结束该 BIN 的取料授权，不能单独证明物理离场或任务完成。
+12. 下一个 BIN 到达 SCAN2 后重复上述流程。若退料架已经有效到位，优先请求 `outbound.rackslot.material.decide`，退料架不构造虚拟 BIN。
+13. 当所有可执行 BIN、货架和物料义务都收口后，WES 请求 `sorting.task.completion_confirm`。WMS 的确认结果与本地证据共同决定任务收口。
+14. SCAN2 释放后的 BIN 继续经过 SCAN3、SCAN4 和 `Return_batch`。NG BIN 从 SCAN3 旁路进入 NG 区，不进入 SCAN4。SCAN3、SCAN4 的回箱事实不能重新打开已经完成的 BIN member。
+
+WES 只负责自动化编排、identity 绑定、证据记录和可恢复的 pending。库存、业务决定和任务回收由 WMS 负责，设备防呆和物理互锁由 ECS/RCS 负责。WES 不为了等待外部回库而跨任务锁住点位。
 
 ## 6. 目标数据模型
 
@@ -299,7 +320,18 @@ JSON 只用于以下内容。
 
 ### 6.4 `sorting_racks`
 
-一行代表任务计划分配的一个货架成员。带面货架成员是货架面，整架来源或直接取料成员不强行伪造 `rack_face`。
+一行代表任务计划分配的一个货架成员。带面货架成员是货架面，整架来源或直接取料成员不强行伪造 `rack_face`。该表记录任务实际使用的全部货架类型，不限于 KT 五层原料架。
+
+货架类型和任务角色按下表落入同一张表。
+
+| 物理货架 | 典型角色 | `assignment_kind` | 说明 |
+|---|---|---|---|
+| KT 五层原料架 | BIN 供给面 | `BIN_SOURCE_FACE` | 到位后请求 `bin.inbound_batch` |
+| 转运架 | 出库目标面 | `OUTBOUND_TARGET_FACE` | 作为物料放料目标 |
+| 退料架 | 出库来源面 | `OUTBOUND_RETURN_FACE` | 直接产生 RackSlot 物料，不生成 BIN |
+| 单层来料架 | 入库来源架 | `INBOUND_SOURCE_RACK` | 入库上架的来源事实 |
+
+`rack_array_index`、`face_array_index` 仅是 WMS 计划数组的稳定引用，不能成为到位、投箱或物料执行的顺序条件。
 
 | 字段 | 类型 | 空值 | 说明 |
 |---|---|---|---|
@@ -329,7 +361,7 @@ JSON 只用于以下内容。
 | `departure_basis` | jsonb | 是 | RackDispatch public port 返回的冻结依据 |
 | `departure_observed_at_ms` | bigint | 是 | 最近一次离场事实观察时间 |
 | `arrival_state` | enum | 否 | `NOT_REQUESTED`、`REQUESTED`、`ARRIVED`、`FAILED`、`UNKNOWN` |
-| `status` | enum | 否 | `PLANNED`、`ACTIVE`、`COMPLETED`、`CANCELLED`、`REVIEW` |
+| `status` | enum | 否 | `PLANNED`、`ACTIVE`、`COMPLETED`、`CANCELLED`、`SUPERSEDED`、`REVIEW` |
 | `arrived_at_ms` | bigint | 是 | 到位事实时间 |
 | `cancelled_at_ms` | bigint | 是 | 取消事实时间 |
 | `cancelled_by_input_id` | integer FK | 是 | 精确取消输入 |
@@ -339,7 +371,7 @@ JSON 只用于以下内容。
 | `pending` | boolean | 否 | 是否仍有待办 |
 | `next_check_at_ms` | bigint | 是 | 下一检查时间 |
 
-唯一约束如下。`UNIQUE(task_id, plan_revision, assignment_kind, member_key)`。有货架面的成员还必须满足 `(rack_id, rack_face)` 非空。成员取消只能改变命中的 assignment row，不能删除行。
+唯一约束如下。`UNIQUE(task_id, plan_revision, assignment_kind, member_key)`。有货架面的成员还必须满足 `(rack_id, rack_face)` 非空。成员取消只能改变命中的 assignment row，不能删除行。`SUPERSEDED` 表示同一工作点收到更新的到位事实，旧成员失去当前在位资格，但它的原始外部证据仍需按原 identity 保留和消费。
 
 索引如下。
 
@@ -350,7 +382,7 @@ JSON 只用于以下内容。
 
 `rack_job_id` 和 `preparation_action_id` 只能保存公共调度返回的稳定身份，不能由业务层拼接或按“当前最新货架 job”猜测。
 
-`departure_*` 是 RackDispatch 的业务投影，不是 RackDispatch 内部表的替代品。离场请求、接纳和结果必须通过公开 port 获取原始 job/action identity。`ACCEPTED` 表示原始离场提交被正式接纳，`CLOSED` 只表示 RackDispatch 已按原始 identity 收口。它们都不能单独证明货架已经物理离开。`DEPARTURE_SUBMISSION_EXPIRED`、未知结果和未解决 predecessor 必须保留 `UNKNOWN` 或 `pending`，不能因新计划成员出现而清除旧离场责任。
+`departure_*` 是 RackDispatch 的业务投影，不是 RackDispatch 内部表的替代品。离场请求、接纳和结果必须通过公开 port 获取原始 job/action identity。`ACCEPTED` 表示原始离场提交被正式接纳，对 sorting 业务已经足够结束当前货架成员生命周期。`CLOSED` 继续表示 RackDispatch 已按原始 identity 收口。物理回库可以在之后补写记录，不能重新打开 sorting 成员。`DEPARTURE_SUBMISSION_EXPIRED`、未知结果和未解决 predecessor 必须保留 `UNKNOWN` 或 `pending`，但不得阻塞一个已经有新到位事实的点位或新任务。
 
 ### 6.5 `sorting_bins`
 
@@ -815,6 +847,10 @@ PENDING/AT_SCAN2 -> CANCELLED
 
 SCAN2 release 的成功消费是唯一的 BIN 业务完成转换。SCAN3/SCAN4 只能写独立退箱证据。
 
+### 8.6 货架点位投影
+
+`sorting_racks` 不建立跨任务的物理占位锁。到位事实按工作线和点位形成当前投影，同一点位新的有效到位事实优先。旧成员进入 `SUPERSEDED`，保留 `terminal_basis` 中的新旧 RackDispatch identity。旧成员在 sorting 业务表中的 `pending` 可以结束，原始 RackDispatch 和平台证据仍按自己的 identity 继续消费。它们不再表示该点位仍被旧任务占用。
+
 ## 9. 收口规则
 
 ### 9.1 正常 ACCEPT
@@ -1025,9 +1061,11 @@ PICK 与 PUT 使用不同的 command identity、`call_key` 和 evidence 引用�
 ### 14.1 计划和货架面
 
 - 收到一次有效 `sorting.task.plan_delta` 后只创建对应 `sorting_racks`。
+- KT 五层原料架、转运架、退料架和单层来料架都以各自 `assignment_kind` 写入 `sorting_racks`。
 - 重复 delivery 不增加货架面。
 - 同任务更高 `plan_revision` 可以创建新的同架面版本。
 - 货架取消只更新取消事实，不伪造到位或完成。
+- 同一点位收到新的有效到位事实后，旧成员进入 `SUPERSEDED`，新成员不等待旧成员物理回库。
 
 ### 14.2 BIN
 

@@ -113,7 +113,7 @@ CREATE TABLE enterprise_backend.sorting_racks (
     CONSTRAINT sorting_face_identity UNIQUE (task_id, plan_revision, assignment_kind, rack_id, rack_face),
     CONSTRAINT sorting_racks_sorting_racks_assignment_kind_check CHECK (assignment_kind IN ('BIN_SOURCE_FACE','INBOUND_SOURCE_RACK','OUTBOUND_TARGET_FACE','OUTBOUND_RETURN_FACE','MANUAL_DIRECT_PICK')),
     CONSTRAINT sorting_racks_sorting_racks_role_check CHECK (rack_role IN ('SUPPLY','TARGET','RETURN')),
-    CONSTRAINT sorting_racks_sorting_racks_status_check CHECK (status IN ('PLANNED','ACTIVE','COMPLETED','CANCELLED','REVIEW')),
+    CONSTRAINT sorting_racks_sorting_racks_status_check CHECK (status IN ('PLANNED','ACTIVE','COMPLETED','CANCELLED','SUPERSEDED','REVIEW')),
     CONSTRAINT sorting_racks_sorting_racks_departure_state_check CHECK (departure_state IN ('NOT_REQUESTED','WAITING','READY','ACCEPTED','UNKNOWN','CLOSED','CLOSED_BY_SCOPE')),
     CONSTRAINT sorting_racks_sorting_racks_arrival_state_check CHECK (arrival_state IN ('NOT_REQUESTED','REQUESTED','ARRIVED','FAILED','UNKNOWN')),
     CONSTRAINT sorting_racks_task_id_fkey FOREIGN KEY(task_id) REFERENCES enterprise_backend.sorting_task (auto_task_id),
