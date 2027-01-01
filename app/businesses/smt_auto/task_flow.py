@@ -29,6 +29,7 @@ from .models import (
 )
 from .roller_ports import RollerPorts, matching_arrival
 from .work_plan_contracts import DECISIONS
+from .work_plans import recorded_bin_recheck
 
 
 async def withdrawn_outbound_source(session, *, dispatch, task, member, inputs, plates):
@@ -308,6 +309,9 @@ class TaskFlow:
                 or result.response_code != "DECIDED"
             ):
                 return False
+            if not inbound and round_ is not last and recorded_bin_recheck(round_, result):
+                previous = round_
+                continue
             try:
                 decision = DECISIONS["inbound" if inbound else "bin"].validate_python(
                     result.response_data

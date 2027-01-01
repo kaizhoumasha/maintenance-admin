@@ -36,7 +36,7 @@ from .request.outbound_material_movement_report_v1 import MovementReport
 from .request.outbound_rackslot_material_decide_v1 import MaterialDecide as RackDecide
 from .work_plan_contracts import DECISIONS as PLANS
 from .work_plan_contracts import Wait, size_inch_value
-from .work_plans import WorkPlans, outbound_locator_closed
+from .work_plans import WorkPlans, outbound_locator_closed, recorded_bin_recheck
 
 OWNER = CommandOwner("smt_auto")
 REPORT = "outbound.material.movement_report@v1"
@@ -487,6 +487,8 @@ class Outbound:
             if await self._recorded_wait(session, previous):
                 if previous.normal_continuation != round_.normal_continuation:
                     return False
+            elif previous.wait_recorded_at_ms is not None:
+                return False
             elif round_.normal_continuation:
                 return bool(
                     not previous.unresolved
@@ -1127,6 +1129,8 @@ class Outbound:
             or snapshot.get("timestamp") != response.response_timestamp
         ):
             return False
+        if recorded_bin_recheck(round_, response):
+            return True
         try:
             wait = Wait.model_validate(data)
         except (ValueError, TypeError):
