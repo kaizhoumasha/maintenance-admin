@@ -127,6 +127,33 @@ async def test_carton_arrived_uses_contract_identity_when_event_time_precedes_co
     assert notes == []
 
 
+@pytest.mark.parametrize(("pcs", "state"), [(0, "CONSUMED"), (5, "AT_WORK")])
+async def test_work_arrival_after_settlement_projects_carton_without_another_deduction(pcs, state):
+    carton = SimpleNamespace(
+        source_command_code="pick",
+        carton_id="C",
+        barcode="BC",
+        cover_type="UPPER",
+        location="OP-WORK01",
+        state="RESERVED",
+        available_pcs=pcs,
+    )
+    action = _applied("T", "C", "OPEN_CARTON", "open")
+    action.request_data = {"settled": True, "source_command_code": "pick"}
+    task = SimpleNamespace(upper_carton_id=None, pending=False)
+    notes = []
+    await carton_arrived(
+        _context(_Session(carton, action, task), notes),
+        CartonArrivedData(
+            location="OP-WORK01", cover_type="UPPER", barcode="BC", source_command_code="pick"
+        ),
+    )
+    assert notes == []
+    assert (carton.state, carton.available_pcs) == (state, pcs)
+    assert task.upper_carton_id == "C" and task.pending
+    assert action.request_data["work_arrived"] and not action.pending
+
+
 @pytest.mark.asyncio
 async def test_carton_arrived_at_buffer_requires_buffer_number():
     carton = SimpleNamespace(
@@ -375,7 +402,8 @@ async def test_carton_arrived_unknown_carton_is_acknowledged():
 
 
 @pytest.mark.asyncio
-async def test_carton_arrived_persists_cache_state_in_database(tmp_path, sqlite_tables):
+@pytest.mark.parametrize("with_id", [True, False])
+async def test_carton_arrived_persists_cache_state_in_database(tmp_path, sqlite_tables, with_id):
     async with AsyncExitStack() as stack:
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'carton-arrived.db'}")
         stack.push_async_callback(engine.dispose)
@@ -384,6 +412,14 @@ async def test_carton_arrived_persists_cache_state_in_database(tmp_path, sqlite_
 
         async with session_factory.begin() as session:
             session.add(_line())
+            if not with_id:
+                session.add(
+                    OpeningCarton(
+                        id="old", carton_id="BC-CACHE", barcode="OTHER", task_id="old",
+                        product_code="548", cover_type="UPPER", available_pcs=0,
+                        location="OP-WORK01", state="CONSUMED", source_command_code="old",
+                    )
+                )
             action = _applied("TASK-CACHE", "C-CACHE", "OPEN_CARTON", "open-cache")
             action.request_data = {
                 "settled": True,
@@ -425,7 +461,7 @@ async def test_carton_arrived_persists_cache_state_in_database(tmp_path, sqlite_
                 _context(session, notes, "REMAINING_BUFFER"),
                 CartonArrivedData(
                     location="OP-BUFFER01",
-                    carton_id="C-CACHE",
+                    carton_id="C-CACHE" if with_id else None,
                     cover_type="UPPER",
                     barcode="BC-CACHE",
                     source_command_code="open-cache",

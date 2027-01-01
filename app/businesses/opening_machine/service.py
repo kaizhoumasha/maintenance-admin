@@ -2,11 +2,12 @@ import logging
 from math import ceil
 from time import time_ns
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
 from app.businesses._shared.exception_notify import ExceptionNotify
+from app.businesses._shared.periodic import awaiting_result
 from app.core.identifiers import uuid7
 from app.diagnostics import log_exception
 from app.integrations.ecs_command import CommandOwner, TriggerResult
@@ -588,6 +589,130 @@ class OpeningMachineService:
             if after is None:
                 return total
 
+    @staticmethod
+    def _active_actions(task_id):
+        # Older workers cleared pending before arrival or load registration.
+        # Never resume them after the carton has advanced to the next action.
+        unresolved = (
+            OpeningAction.kind.in_(("PICK_AND_PUT", "MOVE_BACKWARD", "OPEN_CARTON"))
+            & OpeningAction.request_data["removed"].as_boolean().is_not(True)
+            & (
+                (
+                    (OpeningAction.kind != "MOVE_BACKWARD")
+                    & OpeningAction.request_data["settled"].as_boolean().is_not(True)
+                )
+                | (
+                    (OpeningAction.kind == "MOVE_BACKWARD")
+                    & OpeningAction.request_data["work_arrived"].as_boolean().is_not(True)
+                )
+            )
+            & ~OpeningAction.has_carton_successor()
+        )
+        return select(OpeningAction).where(
+            OpeningAction.task_id == task_id,
+            OpeningAction.kind.in_(
+                (
+                    "PICK_AND_PUT",
+                    "OPEN_CARTON",
+                    "CARTON_LOAD_REQUEST",
+                    "MOVE_BACKWARD",
+                )
+            ),
+            OpeningAction.state.in_(("SENT", "FAILED"))
+            | ((OpeningAction.state == "APPLIED") & (OpeningAction.pending.is_(True) | unresolved)),
+        )
+
+    async def _external_wait(self, session, task):
+        if task.state != "STARTED":
+            return False
+        if task.supply_report_operation_id or task.supply_report_message_id:
+            if task.pending or not (
+                task.supply_report_operation_id and task.supply_report_message_id
+            ):
+                return False
+            # The scan cleared pending after consuming the report. Only WMS can close the order.
+            result = await self.capabilities.wms.get_result(
+                session,
+                message_id=task.supply_report_message_id,
+                operation="opening_machine.task.supply_report@v1",
+                operation_id=task.supply_report_operation_id,
+            )
+            return (
+                result.availability == "FOUND"
+                and result.message_id == task.supply_report_message_id
+                and result.operation_id == task.supply_report_operation_id
+                and result.operation == "opening_machine.task.supply_report@v1"
+                and result.delivery_status == "DONE"
+                and result.response_code in {"RECORDED", "DUPLICATE"}
+            )
+        if not task.pending or self.capabilities.ecs is None:
+            return False
+        actions = (await session.scalars(self._active_actions(task.task_id))).all()
+        if not actions:
+            return False
+        for action in actions:
+            if not action.command_code:
+                return False
+            command = await self.capabilities.ecs.get_command(
+                session, owner=CommandOwner("opening_machine"), command_code=action.command_code
+            )
+            if (
+                not command
+                or command.command_code != action.command_code
+                or command.device_code != action.device_code
+                or command.task_type != action.kind
+            ):
+                return False
+            if action.state == "SENT":
+                return len(actions) == 1 and awaiting_result(command, action.command_code)
+            data = action.request_data
+            if (
+                action.kind != "OPEN_CARTON"
+                or action.state != "APPLIED"
+                or command.status != "SUCCEEDED"
+                or command.hold_reason
+                or command.needs_reconciliation
+                or not command.applied_result_id
+                or not isinstance(data.get("outbound"), dict)
+                or data["outbound"].get("result_id") != command.applied_result_id
+                or (command.result or {}).get("result") != "SUCCESS"
+                or data.get("settled") is not True
+                or type(data.get("planned_qty")) is not int
+                or not 0 < data["planned_qty"] <= MAX_LOAD_PCS
+                or type(data.get("settled_qty")) is not int
+                or data.get("work_arrived")
+                or data.get("cache_arrived")
+                or not data.get("source_command_code")
+            ):
+                return False
+            carton = await session.scalar(
+                select(OpeningCarton).where(
+                    OpeningCarton.task_id == task.task_id,
+                    OpeningCarton.carton_id == action.carton_id,
+                    OpeningCarton.cover_type == data.get("cover_type"),
+                    OpeningCarton.state == "RESERVED",
+                )
+            )
+            if not carton or not self._matches_stock(action, carton):
+                return False
+        return True
+
+    async def periodic_terminal(self) -> bool:
+        async with self.capabilities.session_factory() as session, session.begin():
+            if session.get_bind().dialect.name == "postgresql":
+                await session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
+                await session.execute(text("SET TRANSACTION READ ONLY"))
+            # A queued order behind a line owner cannot run until that owner changes.
+            tasks = await session.scalars(
+                select(OpeningTask).where(
+                    self._eligible_task() | OpeningTask.state.in_(("STARTING", "STARTED"))
+                )
+            )
+            for task in tasks:
+                if not await self._external_wait(session, task):
+                    return False
+            return True
+
     async def _scan_page(self, limit, after, ceiling):
         async with self.capabilities.session_factory() as session, session.begin():
             query = select(OpeningTask.id, OpeningTask.workline_code, OpeningTask.state).where(
@@ -720,50 +845,8 @@ class OpeningMachineService:
                 opened = None
                 ecs = getattr(self.capabilities, "ecs", None)
                 if ecs is not None and hasattr(ecs, "get_command"):
-                    # Older workers cleared pending before arrival or load registration.
-                    # Never resume them after the carton has advanced to the next action.
-                    unresolved = (
-                        OpeningAction.kind.in_(("PICK_AND_PUT", "MOVE_BACKWARD", "OPEN_CARTON"))
-                        & OpeningAction.request_data["removed"].as_boolean().is_not(True)
-                        & (
-                            (
-                                (OpeningAction.kind != "MOVE_BACKWARD")
-                                & OpeningAction.request_data["settled"].as_boolean().is_not(True)
-                            )
-                            | (
-                                (OpeningAction.kind == "MOVE_BACKWARD")
-                                & OpeningAction.request_data["work_arrived"]
-                                .as_boolean()
-                                .is_not(True)
-                            )
-                        )
-                        & (
-                            (OpeningAction.kind != "OPEN_CARTON")
-                            | OpeningAction.request_data["work_arrived"].as_boolean().is_(True)
-                            | OpeningAction.request_data["cache_arrived"].as_boolean().is_(True)
-                        )
-                        & ~OpeningAction.has_carton_successor()
-                    )
                     active = await session.scalars(
-                        select(OpeningAction)
-                        .where(
-                            OpeningAction.task_id == task.task_id,
-                            OpeningAction.kind.in_(
-                                (
-                                    "PICK_AND_PUT",
-                                    "OPEN_CARTON",
-                                    "CARTON_LOAD_REQUEST",
-                                    "MOVE_BACKWARD",
-                                )
-                            ),
-                            OpeningAction.state.in_(("SENT", "FAILED"))
-                            | (
-                                (OpeningAction.state == "APPLIED")
-                                & (OpeningAction.pending.is_(True) | unresolved)
-                            ),
-                        )
-                        .limit(2)
-                        .with_for_update()
+                        self._active_actions(task.task_id).limit(2).with_for_update()
                     )
                     actions = active.all()
                     if len(actions) > 1:
@@ -895,15 +978,13 @@ class OpeningMachineService:
                         if action.request_data.get("work_arrived"):
                             opened.state = "CONSUMED" if opened.available_pcs == 0 else "AT_WORK"
                             opened.location = "OP-WORK01"
-                            action.pending = False
                         elif action.request_data.get("cache_arrived"):
                             opened.state = "CACHED"
                             opened.location = "OP-BUFFER01"
-                            action.pending = False
                         else:
                             opened.state = "RESERVED"
                         action.pending = False
-                        task.pending = not action.request_data.get("report_carton_opened")
+                        task.pending = True
                         continue
                     elif action_kind == "MOVE_BACKWARD":
                         action.pending = True

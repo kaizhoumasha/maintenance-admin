@@ -1132,3 +1132,44 @@ async def test_invalid_bin_ready_then_no_work_releases_without_pick(outbound_hos
         )
         assert await flow.start_release(session, **args, now_ms=10041) == "RELEASING"
         assert not await session.scalar(select(AutoOutboundPlate.id))
+
+
+async def test_bin_pick_empty_consumes_source_done_on_periodic_scan(outbound_host):
+    host = outbound_host
+    _enable_exception_notify(host)
+    _, plate_id, pick_code = await _start_outbound_bin(host)
+    assert (await host.arm_result(pick_code, status="FAILED", empty=True)).status_code == 200
+    async with host.factory.begin() as session:
+        await host.outbound.advance(session, work_line_id=1, plate_id=plate_id, now_ms=50)
+        line = await session.get(WorkLine, 1)
+        line.position_bindings = dict(line.position_bindings, INBOUND_LEFT="P", INBOUND_RIGHT="Q")
+
+    service = periodic_service(host)
+    await service.scan_pending()
+    async with host.factory() as session:
+        work = await session.get(AutoBinWork, host.work_id)
+        assert work.release_command_code is None
+
+    await host.settle("outbound.source.empty_decide@v1", {"result": "SOURCE_DONE"})
+    await service.scan_pending()
+    async with host.factory() as session:
+        plate = await session.get(AutoOutboundPlate, plate_id)
+        assert plate.pending is False
+        assert plate.source_closed_basis is not None
+        assert plate.source_closed_basis["kind"] == "SOURCE_DONE"
+        decision = await session.get(AutoOutboundDecisionRound, plate.final_decision_round_id)
+        assert decision.consumed_at_ms is not None
+        assert not decision.unresolved
+
+    await service.scan_pending()
+    async with host.factory() as session:
+        work = await session.get(AutoBinWork, host.work_id)
+        assert work.release_command_code
+        assert work.terminal_basis["bin_route"] == "NG"
+        rounds = await session.scalars(
+            select(AutoOutboundDecisionRound).where(
+                AutoOutboundDecisionRound.plate_id == plate_id,
+                AutoOutboundDecisionRound.purpose == "EMPTY_DECIDE",
+            )
+        )
+        assert len(rounds.all()) == 1

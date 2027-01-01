@@ -84,14 +84,22 @@ async def test_concurrent_progression_has_one_winner_and_one_busy(auto_receiver)
         work_id = work.id
 
     barrier = asyncio.Barrier(2)
+    contention = asyncio.Event()
     progressed = []
 
     class Service:
         async def advance_original(self, session, kind, record_id, **kwargs):
             assert (kind, record_id) == ("BIN", work_id)
             assert kwargs == {"now_ms": 1, "nowait": True}
-            await barrier.wait()
-            await lock_workline(session, flow.line_id, nowait=True)
+            async with asyncio.timeout(10):
+                await barrier.wait()
+                try:
+                    await lock_workline(session, flow.line_id, nowait=True)
+                except WorkLineBusy:
+                    contention.set()
+                    raise
+                # Hold the row until PostgreSQL has rejected the competing NOWAIT.
+                await contention.wait()
             subject = await session.get(AutoBinWork, work_id)
             assert subject is not None and subject.pending
             subject.pending = False
@@ -105,12 +113,10 @@ async def test_concurrent_progression_has_one_winner_and_one_busy(auto_receiver)
         return_exceptions=True,
     )
 
-    assert sum(isinstance(outcome, WorkLineBusy) for outcome in outcomes) == 1
-    assert sum(not isinstance(outcome, BaseException) for outcome in outcomes) == 1
-    assert all(
-        not isinstance(outcome, BaseException) or isinstance(outcome, WorkLineBusy)
-        for outcome in outcomes
-    )
+    assert outcomes.count("ADVANCED") == 1, outcomes
+    (busy,) = [outcome for outcome in outcomes if isinstance(outcome, WorkLineBusy)]
+    assert busy.work_line_id == flow.line_id
+    assert database_failure_code(busy.__cause__) == "55P03"
     assert progressed == [work_id]
 
     async with flow.factory.begin() as verify:
