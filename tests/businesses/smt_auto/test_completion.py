@@ -1515,7 +1515,7 @@ async def test_release_lock_contention_defers_without_waiting(s5_roller, kind):
 
 @pytest.mark.parametrize("direction_host", ["postgres"], indirect=True)
 async def test_unused_target_is_closed_without_physical_arrival(s5_roller):
-    from app.businesses.smt_auto.material_models import TargetRack
+    from app.businesses._components.sorting_task.material_models import TargetRack
     from app.businesses.smt_auto.task_flow import TaskFlow
 
     host = s5_roller

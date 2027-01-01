@@ -1277,7 +1277,10 @@ async def test_nonempty_outcome_does_not_authorize_empty_decision(ready_inbound,
 
 @pytest.mark.parametrize("direction_host", ["sqlite", "postgres"], indirect=True)
 async def test_next_source_grants_one_pick_before_current_put_result(ready_inbound):
-    from app.businesses.smt_auto.material_models import SortingDecisionRound, SortingMaterial
+    from app.businesses._components.sorting_task.material_models import (
+        SortingDecisionRound,
+        SortingMaterial,
+    )
 
     host = ready_inbound
     async with host.factory.begin() as session:

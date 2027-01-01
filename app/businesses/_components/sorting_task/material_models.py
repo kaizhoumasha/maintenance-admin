@@ -58,11 +58,11 @@ class SortingRack(Base):
             "rack_id",
             "rack_face",
             unique=True,
-            postgresql_where=text("assignment_kind <> 'MANUAL_DIRECT_PICK'"),
-            sqlite_where=text("assignment_kind <> 'MANUAL_DIRECT_PICK'"),
+            postgresql_where=text("slot_id IS NULL"),
+            sqlite_where=text("slot_id IS NULL"),
         ),
         Index(
-            "sorting_manual_member_identity",
+            "sorting_slot_identity",
             "task_id",
             "plan_revision",
             "assignment_kind",
@@ -70,8 +70,8 @@ class SortingRack(Base):
             "rack_face",
             "slot_id",
             unique=True,
-            postgresql_where=text("assignment_kind = 'MANUAL_DIRECT_PICK'"),
-            sqlite_where=text("assignment_kind = 'MANUAL_DIRECT_PICK'"),
+            postgresql_where=text("slot_id IS NOT NULL"),
+            sqlite_where=text("slot_id IS NOT NULL"),
         ),
         Index(
             "sorting_whole_rack",
@@ -85,7 +85,7 @@ class SortingRack(Base):
         ),
         CheckConstraint(
             "assignment_kind IN ('BIN_SOURCE_FACE','INBOUND_SOURCE_RACK',"
-            "'OUTBOUND_TARGET_FACE','OUTBOUND_RETURN_FACE','MANUAL_DIRECT_PICK')",
+            "'OUTBOUND_TARGET_FACE','OUTBOUND_RETURN_FACE')",
             name="sorting_racks_assignment_kind",
         ),
         CheckConstraint("rack_role IN ('SUPPLY','TARGET','RETURN')", name="sorting_racks_role"),
@@ -119,7 +119,7 @@ class SortingRack(Base):
     workline_code: Mapped[str | None] = mapped_column(String(100))
     task_type: Mapped[str | None] = mapped_column(String(32))
     assignment_kind: Mapped[str] = mapped_column(
-        String(32), default="MANUAL_DIRECT_PICK", server_default="MANUAL_DIRECT_PICK"
+        String(32), default="OUTBOUND_RETURN_FACE", server_default="OUTBOUND_RETURN_FACE"
     )
 
     rack_id: Mapped[str] = mapped_column(String(100))

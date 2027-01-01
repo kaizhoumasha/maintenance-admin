@@ -110,7 +110,7 @@ CREATE TABLE enterprise_backend.sorting_racks (
     work_line_id BIGINT,
     workline_code VARCHAR(100),
     task_type VARCHAR(32),
-    assignment_kind VARCHAR(32) DEFAULT 'MANUAL_DIRECT_PICK' NOT NULL,
+    assignment_kind VARCHAR(32) DEFAULT 'OUTBOUND_RETURN_FACE' NOT NULL,
     rack_id VARCHAR(100) NOT NULL,
     rack_face VARCHAR(10),
     slot_id VARCHAR(100),
@@ -155,7 +155,7 @@ CREATE TABLE enterprise_backend.sorting_racks (
     CONSTRAINT sorting_racks_rack_assignment_id_key UNIQUE (rack_assignment_id, task_id),
     CONSTRAINT sorting_racks_plan_input_id_fkey FOREIGN KEY(plan_input_id, task_id) REFERENCES enterprise_backend.sorting_task_inputs (id, task_id),
     CONSTRAINT sorting_racks_cancelled_by_input_id_fkey FOREIGN KEY(cancelled_by_input_id, task_id) REFERENCES enterprise_backend.sorting_task_inputs (id, task_id),
-    CONSTRAINT sorting_racks_sorting_racks_assignment_kind_check CHECK (assignment_kind IN ('BIN_SOURCE_FACE','INBOUND_SOURCE_RACK','OUTBOUND_TARGET_FACE','OUTBOUND_RETURN_FACE','MANUAL_DIRECT_PICK')),
+    CONSTRAINT sorting_racks_sorting_racks_assignment_kind_check CHECK (assignment_kind IN ('BIN_SOURCE_FACE','INBOUND_SOURCE_RACK','OUTBOUND_TARGET_FACE','OUTBOUND_RETURN_FACE')),
     CONSTRAINT sorting_racks_sorting_racks_role_check CHECK (rack_role IN ('SUPPLY','TARGET','RETURN')),
     CONSTRAINT sorting_racks_sorting_racks_status_check CHECK (status IN ('PLANNED','PENDING','STARTED','ACTIVE','COMPLETED','CANCELLED','SUPERSEDED','REVIEW')),
     CONSTRAINT sorting_racks_sorting_racks_departure_state_check CHECK (departure_state IN ('NOT_REQUESTED','WAITING','READY','ACCEPTED','UNKNOWN','CLOSED','CLOSED_BY_SCOPE')),
@@ -174,9 +174,9 @@ CREATE INDEX sorting_racks_task_revision_status ON enterprise_backend.sorting_ra
 
 CREATE UNIQUE INDEX sorting_whole_rack ON enterprise_backend.sorting_racks (task_id, plan_revision, assignment_kind, rack_id) WHERE rack_face IS NULL;
 
-CREATE UNIQUE INDEX sorting_face_identity ON enterprise_backend.sorting_racks (task_id, plan_revision, assignment_kind, rack_id, rack_face) WHERE assignment_kind <> 'MANUAL_DIRECT_PICK';
+CREATE UNIQUE INDEX sorting_face_identity ON enterprise_backend.sorting_racks (task_id, plan_revision, assignment_kind, rack_id, rack_face) WHERE slot_id IS NULL;
 
-CREATE UNIQUE INDEX sorting_manual_member_identity ON enterprise_backend.sorting_racks (task_id, plan_revision, assignment_kind, rack_id, rack_face, slot_id) WHERE assignment_kind = 'MANUAL_DIRECT_PICK';
+CREATE UNIQUE INDEX sorting_slot_identity ON enterprise_backend.sorting_racks (task_id, plan_revision, assignment_kind, rack_id, rack_face, slot_id) WHERE slot_id IS NOT NULL;
 
 CREATE TABLE enterprise_backend.sorting_bins (
     sorting_bin_id SERIAL NOT NULL,

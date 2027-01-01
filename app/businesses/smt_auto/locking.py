@@ -6,11 +6,15 @@ from sqlalchemy import select
 from sqlalchemy.exc import DBAPIError
 
 from app.businesses._components.bin_roller.service import RackLockSetChanged
+from app.businesses._components.sorting_task.material_models import (
+    SortingDecisionRound,
+    SortingMaterial,
+    SortingRack,
+)
 from app.models import Device, WorkLine
 from app.reliable.lifecycle import database_failure_code
 from app.services.device_bindings import resolve_binding
 
-from .material_models import SortingDecisionRound, SortingMaterial, SortingRack
 from .models import (
     AutoBinWork,
     AutoTask,

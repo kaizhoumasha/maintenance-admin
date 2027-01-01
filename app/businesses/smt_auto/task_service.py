@@ -10,6 +10,12 @@ from sqlalchemy import func, literal, select
 from app.businesses._components.bin_roller.ports import SourceFaceRef, SupplyChange
 from app.businesses._components.bin_roller.service import BinRoller
 from app.businesses._components.sorting_task.contracts import PrepareAccepted, validate_task_branch
+from app.businesses._components.sorting_task.material_models import (
+    SortingDecisionRound,
+    SortingMaterial,
+    SortingRack,
+    TargetRack,
+)
 from app.businesses._components.sorting_task.ports import ForceCloseRequest, TaskOwnerRef
 from app.businesses._components.sorting_task.queue import insert_issued, prepare_next, queue_changes
 from app.businesses._components.sorting_task.request.sorting_task_completion_confirm_v1 import (
@@ -24,7 +30,6 @@ from ._execution_facts import accepted_prepare
 from .archive import archive_guard
 from .intent import intent_id
 from .material_cancel import stop_materials
-from .material_models import SortingDecisionRound, SortingMaterial, SortingRack, TargetRack
 from .models import (
     AutoBinWork,
     AutoInboundSourceMember,

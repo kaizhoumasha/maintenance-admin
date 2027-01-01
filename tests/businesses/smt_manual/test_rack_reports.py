@@ -252,7 +252,7 @@ async def test_new_task_arrival_replaces_old_return_projection_at_same_point(man
     old_member = next(row for row in rows if row["task_id"] == "T1")
     current_member = next(row for row in rows if row["task_id"] == "T2")
     assert (
-        old_member["assignment_kind"] == current_member["assignment_kind"] == "MANUAL_DIRECT_PICK"
+        old_member["assignment_kind"] == current_member["assignment_kind"] == "OUTBOUND_RETURN_FACE"
     )
     assert old_member["status"] == "SUPERSEDED" and not old_member["pending"]
     assert current_member["arrival_state"] == "ARRIVED"
