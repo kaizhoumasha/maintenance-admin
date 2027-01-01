@@ -179,7 +179,7 @@ class AutoRackPorts:
             AutoTask.work_line_id == work_line_id, AutoTask.task_id == task_id
         )
         if lock:
-            query = query.with_for_update()
+            query = query.with_for_update(nowait=True)
         tasks = list(await session.scalars(query.execution_options(populate_existing=True)))
         task_ids = [t.task_id for t in tasks]
         rows = {}
@@ -196,7 +196,7 @@ class AutoRackPorts:
                     .order_by(model.id)
                 )
             if lock:
-                query = query.with_for_update()
+                query = query.with_for_update(nowait=True)
             rows[model] = list(
                 await session.scalars(query.execution_options(populate_existing=True))
             )
@@ -455,9 +455,13 @@ class AutoRackPorts:
                 )
         return False
 
-    async def _lock_line_jobs(self, session, work_line_id):
-        jobs = await self.dispatch.jobs(session, work_line_id=work_line_id, source_kinds=SOURCES)
-        await self.dispatch.lock_jobs(session, job_ids=tuple(sorted(job.id for job in jobs)))
+    async def _lock_line_jobs(self, session, origin):
+        jobs = await self.dispatch.admission_jobs(
+            session, work_line_id=origin.work_line_id, task_id=origin.task_id
+        )
+        await self.dispatch.lock_admission_jobs(
+            session, job_ids=tuple(job.id for job in jobs), nowait=True
+        )
 
     async def _authorization(self, session, origin, authorization, *, kind, face):
         model = AUTH_MODELS.get(authorization.kind)
@@ -742,7 +746,7 @@ class AutoRackPorts:
     ):
         if not await self._resources(session, origin, original_binding):
             return None
-        await self._lock_line_jobs(session, origin.work_line_id)
+        await self._lock_line_jobs(session, origin)
         tasks, rows = await self._snapshot(
             session, origin.work_line_id, task_id=origin.task_id, lock=True
         )
@@ -850,7 +854,7 @@ class AutoRackPorts:
             session, progress.origin, original_binding
         ):
             return None
-        await self._lock_line_jobs(session, progress.origin.work_line_id)
+        await self._lock_line_jobs(session, progress.origin)
         tasks, rows = await self._snapshot(
             session, progress.origin.work_line_id, task_id=progress.origin.task_id, lock=True
         )

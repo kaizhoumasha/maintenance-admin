@@ -369,6 +369,18 @@ async def test_cancelled_return_face_drains_original_plan_without_new_pick(outbo
 
     host = outbound_host
     _, member_id, plate_id = await return_face(host, consume=stage != "pending")
+    if stage == "ready":
+        async with host.factory.begin() as session:
+            plan = await session.scalar(select(AutoTaskInput))
+            other = AutoOutboundSourceMember(
+                task_id="t",
+                plan_input_id=plan.id,
+                plan_revision=1,
+                rack_id="return",
+                rack_face="B",
+                rack_array_index=1,
+            )
+            session.add(other)
     service = SmtAutoService(host.dispatch.capabilities)
     if stage == "picked":
         async with host.factory.begin() as session:
@@ -419,3 +431,65 @@ async def test_cancelled_return_face_drains_original_plan_without_new_pick(outbo
         else:
             assert not await session.scalar(select(AutoOutboundPlate))
         assert await host.outbound.source_clear(session, job_id=member.rack_job_id)
+
+    if stage != "ready":
+        return
+    from app.businesses.smt_auto.outbound_racks import OutboundRacks
+
+    async with host.factory.begin() as session:
+        racks = OutboundRacks(host.outbound)
+        for now in [51, 52, 53]:
+            await racks.advance(session, task_id="t", now_ms=now)
+        next_face = await session.get(AutoOutboundSourceMember, other.id)
+        progress = await host.dispatch.progress(session, job_id=member.rack_job_id)
+        assert next_face.rack_job_id, (
+            progress.state,
+            [a.kind for a in progress.actions],
+            next_face.status,
+        )
+
+
+@pytest.mark.parametrize("point", ["Q", "OLD-POINT"])
+@pytest.mark.parametrize("direction_host", ["postgres"], indirect=True)
+async def test_released_historical_rack_does_not_block_enter(outbound_host, point):
+    import asyncio
+    from dataclasses import replace
+
+    from app.businesses._components.rack_dispatch.models import RackJob
+    from app.businesses.smt_auto.outbound_racks import OutboundRacks
+    from app.reliable import ScopeRef
+
+    host = outbound_host
+    async with host.factory.begin() as session:
+        scope = ScopeRef("smt_auto", "TASK", "old")
+        job = await host.dispatch.register(
+            session,
+            replace(
+                origin("AUTO_OUTBOUND_RETURN"),
+                task_id="old",
+                point=point,
+                work_line_id=1,
+                initial_face="A",
+            ),
+            scope=scope,
+        )
+        await host.dispatch.close_scope(session, scope, reason="STOP")
+        prior = await host.dispatch.progress(session, job_id=job)
+        assert prior.state == "CLOSED_BY_SCOPE" and not prior.pending
+        plan = await session.scalar(select(AutoTaskInput))
+        current = AutoOutboundSourceMember(
+            task_id="t",
+            plan_input_id=plan.id,
+            plan_revision=1,
+            rack_id="return",
+            rack_face="A",
+            rack_array_index=0,
+        )
+        session.add(current)
+    async with host.factory.begin() as holder:
+        await holder.get(RackJob, job, with_for_update=True)
+        async with host.factory.begin() as session:
+            await asyncio.wait_for(
+                OutboundRacks(host.outbound).advance(session, task_id="t", now_ms=50), timeout=1.25
+            )
+            assert (await session.get(AutoOutboundSourceMember, current.id)).rack_job_id

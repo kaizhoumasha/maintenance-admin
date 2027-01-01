@@ -182,11 +182,16 @@ class WorkPlans:
             ):
                 return None
             existing = await session.scalar(
-                select(model).where(
-                    model.bin_work_id == subject.id, model.trigger_plate_id == trigger_plate_id
+                select(model)
+                .where(
+                    model.task_id == task.task_id,
+                    model.bin_work_id == subject.id,
+                    model.trigger_plate_id == trigger_plate_id,
                 )
+                .order_by(model.round_no.desc())
+                .limit(1)
             )
-            if existing is not None:
+            if existing is not None and existing.error_code != "SOURCE_CLOSED":
                 return existing
         elif trigger_plate_id is not None:
             if not await self.inbound_trigger(session, subject, trigger_plate_id):
@@ -387,7 +392,7 @@ class WorkPlans:
                 "location_code": source["location_code"],
             } not in expected["source_racks"]:
                 return round_
-        if (
+        closed_locator = (
             not inbound
             and not drain_only
             and subject.cancelled_at_ms is None
@@ -404,7 +409,8 @@ class WorkPlans:
                     "cell_id": data["cell_id"],
                 },
             )
-        ):
+        )
+        if closed_locator and not round_.normal_continuation:
             return round_
         if inbound and data["result"] == "READY":
             proof = (round_.source_rack_bindings or {}).get(data["source"]["rack_id"])
@@ -431,6 +437,10 @@ class WorkPlans:
         round_.response_recorded_at_ms = now_ms
         round_.consumed_at_ms = now_ms
         round_.unresolved = False
+        if closed_locator:
+            # Preserve the original READY but never grant a pick on a closed cell.
+            round_.error_code = "SOURCE_CLOSED"
+            return round_
         if drain_only:
             return round_
         if subject.cancelled_at_ms is not None:

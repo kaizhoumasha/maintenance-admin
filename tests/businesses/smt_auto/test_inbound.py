@@ -231,7 +231,9 @@ async def inbound_host(s5_roller, request, monkeypatch):
             claim, AttemptOutcome(MessageStatus.DONE, result=response, verdict=verdict)
         )
 
-    async def result(code, *, scan=False, status="SUCCESS", empty=False, **extra):
+    async def result(
+        code, *, scan=False, status="SUCCESS", empty=False, error_code="STOPPED", **extra
+    ):
         store = MessageStore(
             host.factory, lifecycles=ecs.outbox.lifecycles, records=history_records
         )
@@ -254,7 +256,7 @@ async def inbound_host(s5_roller, request, monkeypatch):
                 data=data | extra,
             )
             if status == "FAILED":
-                body["error_detail"] = dict(code="STOPPED", msg="stopped")
+                body["error_detail"] = dict(code=error_code, msg="stopped")
             return await receive_ecs_result(session, json.dumps(body).encode(), ecs)
 
     async def platform_scan(
@@ -1435,6 +1437,7 @@ async def test_inbound_late_evidence_never_launches_cancelled_successor(ready_in
         assert first.business_status == "CANCELLED" and first.decision_state == "ACCEPTED"
         assert first.put_command_code is None and first.next_source_material_id is None
         assert first.next_source_action_consumed_at_ms is None
+        assert first.report_state == "NOT_REQUIRED" and not first.report_required
         return
     assert first.put_command_code
     if phase == "withdrawn":
@@ -1451,6 +1454,7 @@ async def test_inbound_late_evidence_never_launches_cancelled_successor(ready_in
     assert first.execution_state == "PUT_SUCCEEDED"
     if phase == "put":
         assert first.business_status == "CANCELLED" and first.report_message_id is None
+        assert first.report_state == "NOT_REQUIRED" and not first.report_required
         async with host.factory.begin() as session:
             work = await session.get(AutoBinWork, host.work_id)
             assert await host.inbound.bin_closed(session, work)
@@ -1714,3 +1718,172 @@ async def test_withdrawal_preserves_granted_pick_from_other_rack(ready_inbound):
     assert child.pick_command_code and child.parent_cancelled_at_ms is None
     first = await advance(first.id, 71)
     assert first.business_status == "CANCELLED" and not first.put_command_code
+
+
+@pytest.mark.parametrize("direction_host", ["postgres"], indirect=True)
+@pytest.mark.parametrize("extra", [{}, {"trace_id": "x"}])
+async def test_empty_retry_accepts_extra_fields(ready_inbound, extra):
+    host = ready_inbound
+    async with host.factory.begin() as session:
+        plate = await host.inbound.advance(
+            session, work_line_id=1, plate_id=host.plate_id, now_ms=40
+        )
+        code = plate.pick_command_code
+    assert (await host.arm_result(code, status="FAILED", empty=True)).status_code == 200
+    async with host.factory.begin() as session:
+        await host.inbound.advance(session, work_line_id=1, plate_id=host.plate_id, now_ms=50)
+
+    await host.settle("putaway.source.empty_decide@v1", dict(result="RETRY", **extra))
+    async with host.factory.begin() as session:
+        await host.inbound.advance(session, work_line_id=1, plate_id=host.plate_id, now_ms=60)
+        child = await session.scalar(
+            select(AutoInboundPlate).where(AutoInboundPlate.id != host.plate_id)
+        )
+        assert child
+        await host.inbound.advance(session, work_line_id=1, plate_id=child.id, now_ms=70)
+        assert child.pick_command_code
+
+
+@pytest.mark.parametrize("direction_host", ["postgres"], indirect=True)
+@pytest.mark.parametrize("extra", [{}, {"trace_id": "x"}])
+async def test_inbound_wait_accepts_extra_fields(inbound_host, extra):
+    host = inbound_host
+    async with host.factory.begin() as session:
+        work = await session.get(AutoBinWork, host.work_id)
+        args = dict(work_line_id=1, arrival_id=work.arrival_id)
+        await host.work_plans.start_bin(session, **args, now_ms=20)
+    await host.settle("putaway.work_plan@v1", dict(result="WAIT", retry_after_ms=10, **extra))
+    async with host.factory.begin() as session:
+        await host.work_plans.consume_bin(session, **args, now_ms=30)
+        await host.work_plans.start_bin(session, **args, now_ms=40)
+    await host.settle("putaway.work_plan@v1", dict(result="READY", source=ready_source()))
+    async with host.factory.begin() as session:
+        await host.work_plans.consume_bin(session, **args, now_ms=50)
+        child = await session.scalar(select(AutoInboundPlate))
+        assert child
+        await host.inbound.advance(session, work_line_id=1, plate_id=child.id, now_ms=60)
+        assert child.pick_command_code
+
+
+@pytest.mark.parametrize("direction_host", ["postgres"], indirect=True)
+async def test_cancel_before_pick_failure_prevents_new_notification(ready_inbound):
+    from app.businesses._shared.exception_notify import ExceptionNotify
+
+    host = ready_inbound
+    _, annexes = compile_commands(ExceptionNotify)
+    host.ecs.annexes.update(annexes)
+    async with host.factory.begin() as session:
+        plate = await host.inbound.advance(
+            session, work_line_id=1, plate_id=host.plate_id, now_ms=40
+        )
+    async with host.factory.begin() as session:
+        await cancel_source(session)
+    assert (
+        await host.arm_result(plate.pick_command_code, status="FAILED", empty="PICK_FAILED")
+    ).status_code == 200
+    async with host.factory.begin() as session:
+        await host.inbound.source_clear(session, job_id=plate.source_rack_job_id)
+        commands = list(await session.scalars(select(EcsCommand.task_type)))
+        assert commands == ["PICK_AND_PUT"], commands
+
+
+@pytest.mark.parametrize("direction_host", ["postgres"], indirect=True)
+async def test_force_close_during_material_decision_does_not_deadlock(ready_inbound):
+    import asyncio
+
+    from app.businesses._components.sorting_task.ports import ForceCloseRequest
+    from app.businesses.smt_auto.locking import lock_line
+    from app.businesses.smt_auto.task_service import AutoTaskService
+
+    host = ready_inbound
+    async with host.factory.begin() as session:
+        plate = await host.inbound.advance(
+            session, work_line_id=1, plate_id=host.plate_id, now_ms=40
+        )
+    await host.arm_result(plate.pick_command_code, scan=True)
+    material = asyncio.Event()
+    task = asyncio.Event()
+
+    async def worker():
+        async with host.factory.begin() as session:
+            await session.connection(execution_options={"isolation_level": "SERIALIZABLE"})
+            bindings = await lock_line(
+                session,
+                host.dispatch,
+                1,
+                roller=host.roller,
+                task_id="t",
+                material_id=host.plate_id,
+                nowait=True,
+            )
+            material.set()
+            await task.wait()
+            plate = await host.inbound.advance(
+                session, work_line_id=1, plate_id=host.plate_id, now_ms=50, bindings=bindings
+            )
+            assert plate.decision_operation_id
+
+    async def admin():
+        await material.wait()
+        async with host.factory.begin() as session:
+            from sqlalchemy import event
+
+            conn = await session.connection()
+
+            @event.listens_for(conn.sync_connection, "after_cursor_execute", once=True)
+            def admitted(*args):
+                task.set()
+
+            await AutoTaskService().force_close_task(
+                session,
+                ForceCloseRequest(
+                    task_id="t", reason="x", source="test", operator="user", evidence={}
+                ),
+            )
+
+    async with asyncio.timeout(7):
+        await asyncio.gather(worker(), admin())
+    async with host.factory.begin() as session:
+        stopped = await session.get(AutoInboundPlate, host.plate_id)
+        assert stopped.parent_cancelled_at_ms and stopped.decision_operation_id
+        assert not stopped.put_command_code
+
+
+@pytest.mark.parametrize("direction_host", ["postgres"], indirect=True)
+async def test_long_ecs_failure_code_is_preserved(ready_inbound):
+    host = ready_inbound
+    from app.businesses._shared.exception_notify import ExceptionNotify
+
+    _, annexes = compile_commands(ExceptionNotify)
+    host.ecs.annexes.update(annexes)
+    async with host.factory.begin() as session:
+        plate = await host.inbound.advance(
+            session, work_line_id=1, plate_id=host.plate_id, now_ms=40
+        )
+    assert (
+        await host.arm_result(
+            plate.pick_command_code, status="FAILED", empty="PICK_FAILED", error_code="X" * 129
+        )
+    ).status_code == 200
+    async with host.factory.begin() as session:
+        plate = await host.inbound.advance(
+            session, work_line_id=1, plate_id=host.plate_id, now_ms=55
+        )
+        assert plate.physical_failure_code == "X" * 129
+
+
+@pytest.mark.parametrize("direction_host", ["postgres"], indirect=True)
+async def test_inbound_report_skips_contended_material_row(ready_inbound):
+    import asyncio
+
+    from app.businesses.smt_auto.locking import WorkLineBusy
+    from app.businesses.smt_auto.service import SmtAutoService
+
+    h = ready_inbound
+    service = SmtAutoService(h.dispatch.capabilities)
+    async with h.factory.begin() as holder:
+        await holder.get(AutoInboundPlate, h.plate_id, with_for_update=True)
+        with pytest.raises(WorkLineBusy):
+            await asyncio.wait_for(
+                service.advance("INBOUND_REPORT", h.plate_id, now_ms=55), timeout=1.25
+            )

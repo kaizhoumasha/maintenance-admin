@@ -1342,10 +1342,18 @@ async def test_scan_after_final_accept_preserves_target_while_waiting_for_rack(d
 
 
 @pytest.mark.parametrize(
-    "phase", ["ready_before_close", "put_pending", "report_pending", "cancelled"]
+    "phase", ["ready_before_close", "wait_then_ready", "put_pending", "report_pending", "cancelled"]
 )
 async def test_close_blocks_same_cell_pick_before_ng_report(decided_outbound, phase):
     host = decided_outbound
+    if phase == "wait_then_ready":
+        await host.settle("outbound.bin.work_plan@v1", dict(result="WAIT", retry_after_ms=1))
+        async with host.factory.begin() as session:
+            await consume_bin_plan(host, session, now_ms=51)
+            work = await session.get(AutoBinWork, host.work_id)
+            await host.work_plans.start_bin(
+                session, work_line_id=1, arrival_id=work.arrival_id, now_ms=52
+            )
     if phase == "ready_before_close":
         await host.settle("outbound.bin.work_plan@v1", ready_bin("C1", 1))
         async with host.factory.begin() as session:
@@ -1397,6 +1405,40 @@ async def test_close_blocks_same_cell_pick_before_ng_report(decided_outbound, ph
             assert not child.pick_command_code
         else:
             assert child is None
+    if phase not in ("ready_before_close", "put_pending", "wait_then_ready"):
+        return
+    await host.arm_result(plate.put_command_code)
+    async with host.factory.begin() as session:
+        plate = await host.outbound.advance(session, work_line_id=1, plate_id=plate.id, now_ms=85)
+        assert plate.report_message_id
+    await host.settle("outbound.material.movement_report@v1", {}, "RECORDED")
+    async with host.factory.begin() as session:
+        await host.outbound.advance_report(session, plate_id=plate.id, now_ms=88)
+        for now in (90, 100, 110):
+            await host.outbound.advance(session, work_line_id=1, plate_id=plate.id, now_ms=now)
+            await consume_bin_plan(host, session, now_ms=now)
+            if child:
+                await host.outbound.advance(session, work_line_id=1, plate_id=child.id, now_ms=now)
+        rounds = (
+            await session.execute(
+                select(
+                    AutoOutboundDecisionRound.purpose,
+                    AutoOutboundDecisionRound.unresolved,
+                    AutoOutboundDecisionRound.trigger_plate_id,
+                )
+            )
+        ).all()
+        assert sum(r.purpose == "WORK_PLAN" and r.unresolved for r in rounds) == 1, rounds
+        assert sum(r.purpose == "WORK_PLAN" for r in rounds) == (
+            4 if phase == "wait_then_ready" else 3
+        ), rounds
+        if child:
+            assert not child.pending and not child.pick_command_code
+    await host.settle("outbound.bin.work_plan@v1", {"result": "NO_WORK"})
+    async with host.factory.begin() as session:
+        await consume_bin_plan(host, session, now_ms=120)
+        work = await session.get(AutoBinWork, host.work_id)
+        assert await host.outbound.bin_closed(session, work)
 
 
 @pytest.mark.parametrize("direction_host", ["sqlite", "postgres"], indirect=True)
@@ -1581,3 +1623,133 @@ async def test_put_waits_for_result_from_the_immediately_preceding_plate(decided
     async with host.factory.begin() as session:
         third = await host.outbound.advance(session, work_line_id=1, plate_id=third_id, now_ms=102)
         assert third.put_command_code and third.put_command_code != second.put_command_code
+
+
+@pytest.mark.parametrize("direction_host", ["postgres"], indirect=True)
+@pytest.mark.parametrize("outbound_host", [("ARM02", "ARM01")], indirect=True)
+async def test_sweep_dispatches_both_arms_before_put_result(decided_outbound):
+    from app.businesses.smt_auto.service import SmtAutoService
+
+    host = decided_outbound
+    await host.settle("outbound.bin.work_plan@v1", ready_bin())
+    async with host.factory.begin() as session:
+        await consume_bin_plan(host, session, now_ms=51)
+        second = await session.scalar(
+            select(AutoOutboundPlate).where(AutoOutboundPlate.id != host.plate_id)
+        )
+        first = await session.get(AutoOutboundPlate, host.plate_id)
+        first.next_check_at_ms = second.next_check_at_ms = None
+    await host.settle("outbound.bin.material.decide@v1", accepted_target())
+    service = SmtAutoService(host.dispatch.capabilities)
+    service.outbound = host.outbound
+    await service.scan_pending()
+    async with host.factory.begin() as session:
+        a, b = (
+            await session.scalars(select(AutoOutboundPlate).order_by(AutoOutboundPlate.id))
+        ).all()
+        assert a.put_command_code and b.pick_command_code, (
+            a.put_command_code,
+            b.pick_command_code,
+            a.next_check_at_ms,
+            b.next_check_at_ms,
+        )
+
+
+@pytest.mark.parametrize("direction_host", ["postgres"], indirect=True)
+async def test_target_replacement_is_not_blocked_by_next_ng_plate(decided_outbound):
+    from app.businesses.smt_auto.models import (
+        AutoOutboundSourceMember,
+        AutoSupplyMember,
+        AutoTaskInput,
+    )
+
+    host = decided_outbound
+
+    await host.settle("outbound.bin.work_plan@v1", ready_bin())
+    async with host.factory.begin() as session:
+        await consume_bin_plan(host, session, now_ms=61)
+        child = await session.scalar(
+            select(AutoOutboundPlate).where(AutoOutboundPlate.id != host.plate_id)
+        )
+        await host.outbound.advance(session, work_line_id=1, plate_id=child.id, now_ms=62)
+        assert child.pick_command_code
+    await host.settle(
+        "outbound.bin.material.decide@v1", accepted_target(rack_id="other", preparation="REPLACE")
+    )
+    async with host.factory.begin() as session:
+        first = await host.outbound.advance(
+            session, work_line_id=1, plate_id=host.plate_id, now_ms=63
+        )
+        assert first.final_decision_round_id and not first.put_command_code
+    await host.arm_result(child.pick_command_code, scan=True)
+    async with host.factory.begin() as session:
+        child = await host.outbound.advance(session, work_line_id=1, plate_id=child.id, now_ms=70)
+        assert child.decision_operation_id
+
+    await host.settle(
+        "outbound.bin.material.decide@v1",
+        dict(
+            result="REJECT",
+            source_disposition="CLOSE",
+            business_exception_code="BARCODE_INVALID",
+            ng_locator=dict(type="NG_ZONE", zone_code="MATERIAL_NG_01"),
+        ),
+    )
+    async with host.factory.begin() as session:
+        child = await host.outbound.advance(session, work_line_id=1, plate_id=child.id, now_ms=71)
+        assert child.final_decision_round_id and not child.put_command_code
+        rows = {
+            m: list(await session.scalars(select(m)))
+            for m in (
+                AutoTaskInput,
+                AutoBinWork,
+                AutoOutboundSourceMember,
+                AutoSupplyMember,
+                AutoOutboundPlate,
+                AutoOutboundDecisionRound,
+            )
+        }
+        (job,) = await host.dispatch.jobs(
+            session, work_line_id=1, source_kinds=("AUTO_OUTBOUND_TARGET",)
+        )
+        assert await host.outbound.target_demand(session, job=job, rows=rows) == "NONE"
+
+
+@pytest.mark.parametrize("direction_host", ["postgres"], indirect=True)
+async def test_long_business_exception_code_routes_to_ng(decided_outbound):
+    host = decided_outbound
+    await host.settle(
+        "outbound.bin.material.decide@v1",
+        dict(
+            result="REJECT",
+            source_disposition="CLOSE",
+            business_exception_code="x" * 65,
+            ng_locator=dict(type="NG_ZONE", zone_code="MATERIAL_NG_01"),
+        ),
+    )
+    async with host.factory.begin() as session:
+        plate = await host.outbound.advance(
+            session, work_line_id=1, plate_id=host.plate_id, now_ms=60
+        )
+        assert plate.put_command_code
+
+
+@pytest.mark.parametrize("direction_host", ["postgres"], indirect=True)
+@pytest.mark.parametrize("extra", [{}, {"trace_id": "extra"}])
+async def test_outbound_wait_accepts_extra_fields(outbound_host, extra):
+    host = outbound_host
+    async with host.factory.begin() as session:
+        work = await session.get(AutoBinWork, host.work_id)
+        args = dict(work_line_id=1, arrival_id=work.arrival_id)
+        await host.work_plans.start_bin(session, **args, now_ms=20)
+    await host.settle("outbound.bin.work_plan@v1", dict(result="WAIT", retry_after_ms=10, **extra))
+    async with host.factory.begin() as session:
+        await host.work_plans.consume_bin(session, **args, now_ms=30)
+        await host.work_plans.start_bin(session, **args, now_ms=40)
+    await host.settle("outbound.bin.work_plan@v1", ready_bin())
+    async with host.factory.begin() as session:
+        await host.work_plans.consume_bin(session, **args, now_ms=50)
+        child = await session.scalar(select(AutoOutboundPlate))
+        assert child
+        await host.outbound.advance(session, work_line_id=1, plate_id=child.id, now_ms=60)
+        assert child.pick_command_code

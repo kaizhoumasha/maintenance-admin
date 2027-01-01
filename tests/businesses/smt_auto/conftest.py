@@ -450,6 +450,7 @@ async def s5_roller(direction_host, monkeypatch):
         rack_dispatch=host.dispatch,
         tables=tables,
     )
+    ports.roller = roller
     runtime = BusinessRuntime({}, {"smt_auto": SimpleNamespace(components={"bin_roller": roller})})
 
     async def binding(session, device_code):

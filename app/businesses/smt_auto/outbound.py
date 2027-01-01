@@ -1075,6 +1075,8 @@ class Outbound:
             plate.final_decision_round_id = current.id
             material_state.decision_received(plate, current)
             plate.target_snapshot = target
+            if plate.bin_work_id and plate.source_disposition == "CLOSE":
+                await self._stop_unpicked_prefetch(session, plate, now_ms)
 
         if plate.target_snapshot != target:
             return plate
@@ -1220,18 +1222,18 @@ class Outbound:
             or round_.consumed_at_ms is None
             or round_.wait_recorded_at_ms != round_.consumed_at_ms
             or response is None
-            or response.response_data != data
             or snapshot.get("timestamp") != response.response_timestamp
         ):
             return False
         if recorded_bin_recheck(round_, response):
             return True
         try:
-            wait = Wait.model_validate(data)
+            wait = Wait.model_validate(response.response_data)
         except (ValueError, TypeError):
             return False
         return (
-            round_.retry_after_ms == wait.retry_after_ms
+            data == (wait.model_dump() if round_.purpose == "WORK_PLAN" else response.response_data)
+            and round_.retry_after_ms == wait.retry_after_ms
             and round_.next_eligible_at_ms == round_.consumed_at_ms + wait.retry_after_ms
         )
 
@@ -1433,17 +1435,47 @@ class Outbound:
         )
         await session.flush()
 
+    async def _stop_unpicked_prefetch(self, session, plate, now_ms):
+        # READY can arrive before the preceding decision. Never discard an
+        # already registered PICK, even when it references the same cell.
+        grant = await self._exception_round(session, plate)
+        if not grant or not grant.normal_continuation or grant.unresolved:
+            return
+        child = await session.scalar(
+            select(AutoOutboundPlate).where(
+                AutoOutboundPlate.task_id == plate.task_id,
+                AutoOutboundPlate.bin_work_id == plate.bin_work_id,
+                AutoOutboundPlate.grant_round_id == grant.id,
+                AutoOutboundPlate.pick_command_code.is_(None),
+                AutoOutboundPlate.parent_cancelled_at_ms.is_(None),
+            )
+        )
+        if child and child.source_locator == plate.source_locator:
+            grant.error_code = "SOURCE_CLOSED"
+            child.parent_cancelled_at_ms = now_ms
+            child.parent_cancel_basis = {
+                "kind": "SOURCE_CLOSED",
+                "round_id": plate.final_decision_round_id,
+            }
+            material_state.finish_cancel(child, now_ms)
+
     async def _exception_round(self, session, plate):
         model = AutoOutboundDecisionRound
-        return await session.scalar(
-            select(model).where(
+        latest = await session.scalar(
+            select(model)
+            .where(
                 model.task_id == plate.task_id,
                 model.purpose == "WORK_PLAN",
                 model.bin_work_id == plate.bin_work_id,
                 model.source_preparation_action_id == plate.source_preparation_action_id,
                 model.trigger_plate_id == plate.id,
             )
+            .order_by(model.round_no.desc())
+            .limit(1)
         )
+        # WAIT retries share their trigger. An earlier WAIT cannot stand in
+        # for the READY which was invalidated by CLOSE.
+        return latest if latest and latest.error_code != "SOURCE_CLOSED" else None
 
     async def _continue_exception(self, session, task, plate, now_ms, *, source_done, bindings):
         if source_done and await self._empty_closed(session, plate) != "SOURCE_DONE":
@@ -1452,6 +1484,13 @@ class Outbound:
             return None
         existing = await self._exception_round(session, plate)
         if existing is not None:
+            if (
+                plate.bin_work_id is not None
+                and (existing.unresolved or existing.next_eligible_at_ms is not None)
+                and existing.normal_continuation
+                and plate.source_disposition == "CLOSE"
+            ):
+                return None
             return existing
         if task.status != "EXECUTING" and not (
             task.status == "CANCELLED" and plate.bin_work_id is not None
@@ -1464,7 +1503,7 @@ class Outbound:
             for p in await self._subject_plates(
                 session, bin_work_id=plate.bin_work_id, member_id=plate.source_member_id
             )
-            if p.id != plate.id
+            if p.id != plate.id and not material_state.cancelled_and_drained(p)
         ]
         for other in others:
             if await self._decision(session, other) is None and not await self.closed(
@@ -1748,7 +1787,9 @@ class Outbound:
         )
 
     async def advance_report(self, session, *, plate_id, now_ms):
-        plate = await session.get(AutoOutboundPlate, plate_id, with_for_update=True)
+        plate = await session.get(
+            AutoOutboundPlate, plate_id, with_for_update={"nowait": True}, populate_existing=True
+        )
         if plate is None or plate.report_consumed_at_ms is not None:
             return plate
         report = await self._normal_report(session, plate, consuming=True)
@@ -1913,6 +1954,8 @@ class Outbound:
         for plate in plates:
             if plate.task_id != subject.task_id:
                 return False
+            if material_state.cancelled_and_drained(plate):
+                continue
             decision = await self._decision(session, plate)
             if decision is not None:
                 accepted.append(plate)
@@ -2189,12 +2232,16 @@ class Outbound:
             )
         }
         decisions = {}
+        ng_plates = set()
         for plate in plates:
             if material_state.cancelled_and_drained(plate):
                 continue
-            decision = await self._decision(session, plate)
+            decision = await self._final_material(session, plate)
             if decision is not None:
-                decisions[plate.id] = decision[0]
+                if decision[0]["result"] == "REJECT":
+                    ng_plates.add(plate.id)
+                else:
+                    decisions[plate.id] = decision[0]
         replacements = [
             p
             for p in plates
@@ -2230,6 +2277,7 @@ class Outbound:
         for plate in plates:
             if (
                 plate.id in decisions
+                or (replacements and plate.id in ng_plates)
                 or plate.id in waiting_picks
                 or material_state.cancelled_and_drained(plate)
             ):

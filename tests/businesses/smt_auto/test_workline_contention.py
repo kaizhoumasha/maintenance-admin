@@ -648,62 +648,78 @@ async def test_line_passage_does_not_admit_unrelated_task_rows(s5_roller):
 
 
 @pytest.mark.parametrize("direction_host", ["postgres"], indirect=True)
-@pytest.mark.parametrize("outbound_host", [("ARM02", "ARM01")], indirect=True)
-async def test_sweep_allows_independent_materials_of_one_task_to_progress_together(
-    decided_outbound,  # noqa: F811
-):
-    from app.businesses.smt_auto.models import AutoOutboundDecisionRound, AutoOutboundPlate
+async def test_independent_rack_candidates_progress_concurrently(s5_roller):
+    from dataclasses import replace
 
-    host = decided_outbound
-    async with host.factory.begin() as session:
-        first = await session.get(AutoOutboundPlate, host.plate_id)
-        first.next_check_at_ms = None
-        grant = AutoOutboundDecisionRound(
-            task_id="t",
-            bin_work_id=host.work_id,
-            purpose="WORK_PLAN",
-            stage_key="next",
-            round_no=2,
-            operation="outbound.bin.work_plan@v1",
-            operation_id="next",
-            message_id=900,
-            request_data={},
-            unresolved=False,
-        )
-        session.add(grant)
-        await session.flush()
-        second = AutoOutboundPlate(
-            task_id="t",
-            bin_work_id=host.work_id,
-            grant_kind="WORK_PLAN",
-            grant_operation_id=grant.operation_id,
-            work_line_id=1,
-            workline_code="AUTO",
-            task_type="AUTO",
-            plan_revision=1,
-            grant_round_id=grant.id,
-            grant_snapshot={},
-            source_locator=first.source_locator,
-            source_params={},
-            source_arrival_snapshot={},
-            pick_call_key="next",
-        )
-        session.add(second)
-        await session.flush()
-        expected = {first.id, second.id}
+    from tests.businesses.rack_dispatch import origin
 
-    service = service_module.SmtAutoService(host.dispatch.capabilities)
-    started = set()
+    h = s5_roller
+    svc = service_module.SmtAutoService(h.dispatch.capabilities)
+    async with h.factory.begin() as s:
+        s.add(
+            WorkLine(
+                id=2, line_code="L2", line_name="L2", business_code="smt_auto", is_enabled=True
+            )
+        )
+        await s.flush()
+        s.add(
+            AutoTask(
+                task_id="t2",
+                business_type="outbound",
+                work_line_id=2,
+                workline_code="L2",
+                issued_operation_id="i2",
+                issued_timestamp=1,
+                issued_data={},
+                status="EXECUTING",
+                dispatch_sequence=1,
+                plan_revision=0,
+            )
+        )
+        await s.flush()
+        ids = set()
+        for line, tid in [(1, "t"), (2, "t2")]:
+            ids.add(
+                await svc.dispatch.register(
+                    s,
+                    replace(
+                        origin("AUTO_OUTBOUND_RETURN"),
+                        task_id=tid,
+                        point="Q",
+                        work_line_id=line,
+                        source_ref=tid,
+                    ),
+                )
+            )
+    start = set()
     both = asyncio.Event()
+    timedout = []
 
     async def advance(kind, record_id, **kwargs):
-        if kind == "OUTBOUND_PLATE":
-            started.add(record_id)
-            if started == expected:
+        if kind == "RACK":
+            start.add(record_id)
+            if start == ids:
                 both.set()
-            await both.wait()
+            try:
+                await asyncio.wait_for(both.wait(), timeout=0.5)
+            except TimeoutError:
+                timedout.append(record_id)
 
-    service.advance = advance
-    async with asyncio.timeout(3):
-        await service.scan_pending()
-    assert started == expected
+    svc.advance = advance
+    await svc.scan_pending()
+    assert start == ids, (start, ids)
+    assert not timedout, timedout
+
+
+@pytest.mark.parametrize("direction_host", ["postgres"], indirect=True)
+async def test_report_skips_contended_material_row(decided_outbound):  # noqa: F811
+    from app.businesses.smt_auto.models import AutoOutboundPlate
+
+    h = decided_outbound
+    service = service_module.SmtAutoService(h.dispatch.capabilities)
+    async with h.factory.begin() as holder:
+        await holder.get(AutoOutboundPlate, h.plate_id, with_for_update=True)
+        with pytest.raises(service_module.WorkLineBusy):
+            await asyncio.wait_for(
+                service.advance("OUTBOUND_REPORT", h.plate_id, now_ms=55), timeout=1.25
+            )

@@ -81,7 +81,7 @@ async def empty_task(host, *, revision=1):
             )
 
 
-async def completed_supply(host, *, count):
+async def completed_supply(host, *, count, delivered=True):
     """Recover a closed feed checkpoint with its original registered WMS decision."""
     import importlib
 
@@ -135,12 +135,13 @@ async def completed_supply(host, *, count):
             session,
             "face_work",
             face["id"],
-            phase="RETURN_WINDOW",
-            feed_cursor=count,
+            phase="RETURN_WINDOW" if delivered else "WAIT_FEED_DECISION",
+            feed_cursor=count if delivered else 0,
             feed_operation_id=feed_operation_id,
             feed_message_id=message.message_id,
         )
-        await repo.close(session, "face_work", face["id"], "COMPLETED")
+        if delivered:
+            await repo.close(session, "face_work", face["id"], "COMPLETED")
     decision = (
         {"result": "RACK_FACE_DONE"}
         if not count
@@ -1367,3 +1368,282 @@ async def test_scan_does_not_load_action_history_of_all_pending_racks(s5_roller,
     assert sum("sorting_task_requests" in sql and "PREPARE" in params for sql, params in reads) <= (
         1 if point == "SCAN1" else 3
     )
+
+
+@pytest.mark.parametrize("direction_host", ["postgres"], indirect=True)
+async def test_repeated_scan_preserves_earlier_assignment(s5_roller):
+    from app.businesses.smt_auto.task_flow import TaskFlow
+
+    host = s5_roller
+    await completed_supply(host, count=2)
+    async with host.factory.begin() as session:
+        from app.businesses._components.sorting_task.contracts import PlanDelta
+        from app.businesses.smt_auto.task_service import AutoTaskService
+        from app.integrations.wms_callback import CallbackContext
+
+        d = PlanDelta(
+            task_id="t",
+            plan_revision=2,
+            added_bin_source_racks=[{"rack_id": "R2", "rack_face": ["90"]}],
+        )
+        ctx = CallbackContext(
+            session,
+            2,
+            "plan2",
+            2,
+            d.model_dump(mode="json"),
+            operation="sorting.task.plan_delta@v1",
+        )
+        await AutoTaskService(roller=host.roller).accept_task_plan_delta(ctx, d)
+    flow = TaskFlow(host.requests, roller=host.roller, dispatch=host.dispatch)
+    work = await terminal_bin(host, flow)
+    assert (await host.result(work.release_command_code)).status_code == 200
+    async with host.factory.begin() as session:
+        assert (
+            await flow.consume_release(
+                session, work_line_id=1, arrival_id=work.arrival_id, now_ms=180
+            )
+            == "RELEASED"
+        )
+    await host.scan(timestamp=190, bin_code="A000000001-C")
+    async with host.factory.begin() as session:
+        rows = (
+            await session.execute(
+                select(
+                    AutoBinWork.plan_revision,
+                    AutoBinWork.status,
+                    AutoBinWork.production_hold_reason,
+                ).where(AutoBinWork.bin_code == "A000000001")
+            )
+        ).all()
+        assert len(rows) == 1, rows
+
+
+@pytest.mark.parametrize("direction_host", ["postgres"], indirect=True)
+@pytest.mark.parametrize("withdrawn_rack", ["R", None, "missing"])
+async def test_cancel_keeps_registered_completion_and_original_release(s5_roller, withdrawn_rack):
+    from app.businesses._components.sorting_task.contracts import Cancel
+    from app.businesses.smt_auto.task_flow import TaskFlow
+    from app.businesses.smt_auto.task_service import AutoTaskService
+    from app.integrations.wms_callback import CallbackContext
+
+    host = s5_roller
+    await completed_supply(host, count=1)
+    flow = TaskFlow(host.requests, roller=host.roller, dispatch=host.dispatch)
+    work = await terminal_bin(host, flow)
+    async with host.factory.begin() as session:
+        assert await flow.advance(session, task_id="t", now_ms=200) == "CONFIRMING"
+        request = await session.scalar(
+            select(AutoTaskRequest).where(AutoTaskRequest.purpose == "COMPLETION")
+        )
+        operation_id = request.operation_id
+        service = AutoTaskService(roller=host.roller, wms=host.requests)
+        if withdrawn_rack:
+            cancel = Cancel(
+                task_id="t",
+                cancel_scope="PLAN_MEMBERS",
+                bin_source_racks=[
+                    dict(
+                        plan_revision=1,
+                        rack_id=withdrawn_rack,
+                        rack_face=["90"],
+                    )
+                ],
+            )
+            ctx = CallbackContext(
+                session,
+                1,
+                "withdraw",
+                201,
+                cancel.model_dump(mode="json"),
+                operation="sorting.task.cancel@v1",
+            )
+            await service.accept_task_cancel(ctx, cancel)
+
+        assert (await session.get(ReliableMessage, request.message_id)).status == "PENDING"
+    await complete_result(host, {"result": "COMPLETED", "trace_id": "ack"})
+    async with host.factory.begin() as session:
+        assert await flow.advance(session, task_id="t", now_ms=202) == "CONFIRMING"
+    assert (await host.result(work.release_command_code)).status_code == 200
+    async with host.factory.begin() as session:
+        assert (
+            await flow.consume_release(
+                session, work_line_id=1, arrival_id=work.arrival_id, now_ms=203
+            )
+            == "RELEASED"
+        )
+        states = [await flow.advance(session, task_id="t", now_ms=n) for n in (204, 205, 206)]
+        task = await session.get(AutoTask, "t")
+        assert states == ["COMPLETED"] * 3
+        assert task.status == "COMPLETED" and not task.pending
+        confirmations = list(
+            await session.scalars(
+                select(AutoTaskRequest).where(AutoTaskRequest.purpose == "COMPLETION")
+            )
+        )
+        assert [r.operation_id for r in confirmations] == [operation_id]
+        assert confirmations[0].response_recorded_at_ms == 202
+        assert await flow.retention_basis(session, task, now_ms=207)
+
+
+@pytest.mark.parametrize("direction_host", ["postgres"], indirect=True)
+@pytest.mark.parametrize("kind", ["BIN_RELEASE_RESULT", "SCAN2_RELEASE"])
+async def test_release_lock_contention_defers_without_waiting(s5_roller, kind):
+    import asyncio
+
+    from app.businesses.smt_auto.locking import WorkLineBusy
+    from app.businesses.smt_auto.service import SmtAutoService
+    from app.businesses.smt_auto.task_flow import TaskFlow
+
+    host = s5_roller
+    await completed_supply(host, count=1)
+    work = await terminal_bin(
+        host, TaskFlow(host.requests, roller=host.roller, dispatch=host.dispatch)
+    )
+    assert (await host.result(work.release_command_code)).status_code == 200
+    svc = SmtAutoService(host.dispatch.capabilities)
+    async with host.factory.begin() as holder:
+        await holder.get(AutoBinWork, work.id, with_for_update=True)
+        with pytest.raises(WorkLineBusy):
+            await asyncio.wait_for(
+                svc.advance(
+                    kind, work.id if kind == "BIN_RELEASE_RESULT" else work.arrival_id, now_ms=250
+                ),
+                timeout=1.25,
+            )
+
+
+@pytest.mark.parametrize("direction_host", ["postgres"], indirect=True)
+async def test_unused_target_is_closed_without_physical_arrival(s5_roller):
+    from app.businesses.smt_auto.material_models import TargetRack
+    from app.businesses.smt_auto.task_flow import TaskFlow
+
+    host = s5_roller
+    await completed_supply(host, count=0)
+    async with host.factory.begin() as session:
+        plan = await session.scalar(select(AutoTaskInput))
+        target = TargetRack(
+            task_id="t",
+            plan_input_id=plan.id,
+            plan_revision=1,
+            rack_id="TARGET",
+            rack_face="90",
+            rack_array_index=0,
+        )
+        session.add(target)
+        f = TaskFlow(host.requests, roller=host.roller, dispatch=host.dispatch)
+        assert await f.advance(session, task_id="t", now_ms=100) == "CONFIRMING"
+    await complete_result(host, {"result": "COMPLETED"})
+    async with host.factory.begin() as session:
+        result = await f.advance(session, task_id="t", now_ms=200)
+        row = await session.get(TargetRack, target.id)
+        assert result == "COMPLETED"
+        assert row.arrived_at_ms is None and row.rack_job_id is None
+        assert row.completion_basis["kind"] == "UNUSED_TARGET" and not row.pending
+
+
+@pytest.mark.parametrize("direction_host", ["postgres"], indirect=True)
+@pytest.mark.parametrize(
+    "in_transit,index,authorized", [(False, 1, False), (True, 4, True), (True, 5, False)]
+)
+async def test_only_dispatched_batch_members_start_work(s5_roller, in_transit, index, authorized):
+    host = s5_roller
+    await completed_supply(host, count=6, delivered=False)
+    if in_transit:
+        async with host.factory.begin() as session:
+            table = host.roller.tables["face_work"]
+            face_id = await session.scalar(select(table.c.id))
+            await host.roller.repository(1).update(
+                session,
+                "face_work",
+                face_id,
+                phase="FEED_MOVE",
+                step_id="step",
+                current_transport_task_id="move",
+                current_client_request_id="client",
+            )
+    item = await host.scan(timestamp=109, bin_code=f"A{index:09}-C")
+    async with host.factory.begin() as session:
+        from app.businesses.smt_auto.models import AutoOutboundDecisionRound
+
+        plans = list(await session.scalars(select(AutoOutboundDecisionRound.operation)))
+        assert plans == (["outbound.bin.work_plan@v1"] if authorized else [])
+        if not authorized:
+            assert item.production_hold_reason == "UNRESOLVED_BATCH"
+
+
+@pytest.mark.parametrize("direction_host", ["postgres"], indirect=True)
+@pytest.mark.parametrize("late", [False, True])
+async def test_force_close_drains_prepare_before_archive(s5_roller, late):
+    from app.businesses._components.sorting_task.ports import ForceCloseRequest
+    from app.businesses._components.sorting_task.request.sorting_task_prepare_v1 import Prepare
+    from app.businesses.smt_auto.archive import RETENTION_MS, Archive
+    from app.businesses.smt_auto.service import SmtAutoService
+
+    host = s5_roller
+    await empty_task(host, revision=0)
+    svc = SmtAutoService(host.dispatch.capabilities)
+    async with host.factory.begin() as session:
+        task = await session.get(AutoTask, "t")
+        task.status = "PREPARING"
+        task.business_type = "inbound"
+        task.prepare_accepted = False
+        task.prepare_accepted_at_ms = None
+        op = str(uuid7())
+        message = await host.requests.send(
+            session, Prepare(task_id="t", workline_code="LINE"), operation_id=op
+        )
+        req = await session.scalar(select(AutoTaskRequest))
+        req.operation_id = op
+        req.message_id = message.message_id
+        req.unresolved = True
+        req.consumed_at_ms = None
+        req.response_snapshot = None
+    if late:
+        store = MessageStore(host.factory, records=history_records)
+        (claim,) = await store.claim(1, host.requests.outbox.targets)
+    else:
+        await complete_result(host, {}, status=202, code="PREPARE_ACCEPTED")
+        async with host.factory.begin() as session:
+            await svc.advance_prepare(session, task_id="t", now_ms=20)
+    async with host.factory.begin() as session:
+        await svc.force_close_task(
+            session,
+            ForceCloseRequest(
+                task_id="t", reason="stop", source="test", operator="user", evidence={}
+            ),
+        )
+    await complete_result(host, {"result": "COMPLETED", "trace_id": "ack"})
+    await svc.advance("TASK", "t", now_ms=200)
+    if late:
+        response = HttpResult(
+            DeliveryState.HTTP_RESPONSE_COMPLETE,
+            None,
+            202,
+            (),
+            json.dumps(
+                dict(operation_id=op, code="PREPARE_ACCEPTED", timestamp=30, data={})
+            ).encode(),
+        )
+        verdict = ADAPTERS[DECISIONS_PROTOCOL].classify_response(claim.message, response)
+        assert await store.finish(
+            claim, AttemptOutcome(MessageStatus.DONE, result=response, verdict=verdict)
+        )
+        await svc.scan_pending()
+    async with host.factory.begin() as session:
+        task = await session.get(AutoTask, "t")
+        requests = list(await session.scalars(select(AutoTaskRequest).order_by(AutoTaskRequest.id)))
+        assert task.status == "CANCELLED" and task.closed_at_ms
+        assert not requests[0].unresolved, [(r.purpose, r.unresolved) for r in requests]
+        archive = Archive(svc.task_flow, svc.racks)
+        assert not task.pending
+        last = max(r.consumed_at_ms for r in requests)
+        assert not await archive.clean(
+            session, task_id="t", now_ms=last + RETENTION_MS - 1, archive_ticket="proof"
+        )
+        assert await archive.clean(
+            session,
+            task_id="t",
+            now_ms=last + RETENTION_MS + 10,
+            archive_ticket="proof",
+        )

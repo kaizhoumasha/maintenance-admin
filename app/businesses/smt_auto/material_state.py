@@ -50,8 +50,13 @@ def decision_received(material, decision):
         material.decision_next_eligible_at_ms = decision.next_eligible_at_ms
         return
     inbound = material.flow_kind == "PUTAWAY"
-    material.business_exception_code = data.get("business_exception_code")
-    material.source_disposition = data.get("source_disposition")
+    code = data.get("business_exception_code")
+    material.business_exception_code = (
+        code if data["result"] == "REJECT" and isinstance(code, str) else None
+    )
+    material.source_disposition = (
+        data.get("source_disposition") if data["result"] == "REJECT" else None
+    )
     if (
         inbound
         and data["result"] == "REJECT"
@@ -116,7 +121,7 @@ def put_succeeded(material, result, now_ms):
     material.put_result_ref = canonical_digest(material.put_result_snapshot)
     material.execution_state = "PUT_SUCCEEDED"
     material.put_state = "SUCCEEDED"
-    if not material.report_required:
+    if not material.report_required and material.parent_cancelled_at_ms is None:
         complete(material, now_ms)
 
 
@@ -149,6 +154,9 @@ def finish_cancel(material, now_ms, *, unresolved=False):
         return
     if material.business_status != "OPEN":
         return
+    if material.report_message_id is None:
+        material.report_required = False
+        material.report_state = "NOT_REQUIRED"
     notify = (material.source_arrival_snapshot or {}).get("exception_notify")
     material.pending = bool(
         unresolved

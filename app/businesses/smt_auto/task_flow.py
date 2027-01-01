@@ -14,7 +14,7 @@ from app.core.strict_json import canonical_digest
 from app.integrations.ecs_command.contracts import ResultEnvelope
 from app.reliable import ScopeRef
 
-from ._execution_facts import plans_contiguous
+from ._execution_facts import confirmed_completion, plans_contiguous
 from .intent import intent_id
 from .locking import lock_line
 from .material_state import cancelled_and_drained
@@ -390,7 +390,7 @@ class TaskFlow:
         return await session.scalar(
             select(AutoBinWork)
             .where(AutoBinWork.work_line_id == work_line_id, AutoBinWork.arrival_id == arrival_id)
-            .with_for_update()
+            .with_for_update(nowait=True)
         )
 
     async def start_release(self, session, *, work_line_id, arrival_id, now_ms):
@@ -846,7 +846,9 @@ class TaskFlow:
                     return None
         basis = {
             "plan_revision": task.plan_revision,
-            "inputs": [r.operation_id for r in inputs],
+            # A member withdrawal can only reduce work. Freeze plan identity,
+            # while still validating all withdrawal evidence above.
+            "inputs": [r.operation_id for r in inputs if r.applied_plan_revision is not None],
             "bins": [[b.id, b.release_command_code] for b in bins],
             "supply": [
                 [p.source.plan_revision, p.source.rack_id, p.source.rack_face, list(p.original_ids)]
@@ -936,36 +938,7 @@ class TaskFlow:
         )
         if not requests or any(r.unresolved or r.consumed_at_ms is None for r in requests):
             return None
-        original = requests[-1]
-        if (
-            original.operation != "sorting.task.completion_confirm@v1"
-            or original.requested_plan_revision != task.plan_revision
-            or original.request_data
-            != dict(task_id=task.task_id, last_applied_plan_revision=task.plan_revision)
-        ):
-            return None
-        result = await self.requests.get_result(
-            session,
-            message_id=original.message_id,
-            operation=original.operation,
-            operation_id=original.operation_id,
-        )
-        if (
-            (result.message_id, result.operation, result.operation_id)
-            != (original.message_id, original.operation, original.operation_id)
-            or result.availability != "FOUND"
-            or result.response_state != "VALID"
-            or result.http_status != 200
-            or result.response_code != "DECIDED"
-            or result.response_data != {"result": "COMPLETED"}
-            or original.response_snapshot
-            != dict(
-                http_status=200,
-                code="DECIDED",
-                timestamp=result.response_timestamp,
-                data=result.response_data,
-            )
-        ):
+        if not await confirmed_completion(self.requests, session, task, requests[-1]):
             return None
         basis = await self._obligation_basis(session, task, now_ms)
         return basis if basis is not None and basis == task.confirmation_basis else None
@@ -1057,20 +1030,32 @@ class TaskFlow:
                 original.completion_result = decision.model_dump(exclude_none=True)
                 original.consumed_at_ms = now_ms
                 original.unresolved = False
-                task.pending = False
+                task.pending = bool(
+                    await session.scalar(
+                        select(AutoTaskRequest.id).where(
+                            AutoTaskRequest.task_id == task_id,
+                            AutoTaskRequest.purpose == "PREPARE",
+                            AutoTaskRequest.unresolved,
+                        )
+                    )
+                )
                 task.closed_at_ms = task.closed_at_ms or now_ms
                 task.direct_obligations_closed_at_ms = (
                     task.direct_obligations_closed_at_ms or now_ms
                 )
                 await session.flush()
                 return task.status
-            basis = await self._obligation_basis(session, task, now_ms)
             if decision.result == "COMPLETED":
-                if basis is None or basis != task.confirmation_basis:
+                if original.requested_plan_revision != task.plan_revision:
                     return "CONFLICT"
-                # Keep the same confirmation until the tail release has real success evidence.
+                # WMS has reclaimed unfinished work. A pending physical release
+                # only needs its original Result, never another WMS request.
                 if await self._released_bins(session, task) is None:
                     return "CONFIRMING"
+                basis = await self._obligation_basis(session, task, now_ms)
+                if basis is None or basis != task.confirmation_basis:
+                    return "CONFLICT"
+                original.completion_result = {"result": "COMPLETED"}
                 for rack in await session.scalars(
                     select(SortingRack)
                     .where(
@@ -1082,7 +1067,11 @@ class TaskFlow:
                 ):
                     rack.status, rack.pending, rack.closed_at_ms = "COMPLETED", False, now_ms
                     rack.completion_basis = dict(
-                        kind="TASK_CONFIRMED",
+                        kind="UNUSED_TARGET"
+                        if rack.assignment_kind == "OUTBOUND_TARGET_FACE"
+                        and rack.rack_job_id is None
+                        and rack.arrived_at_ms is None
+                        else "TASK_CONFIRMED",
                         operation_id=original.operation_id,
                         plan_input_id=rack.plan_input_id,
                         plan_revision=rack.plan_revision,

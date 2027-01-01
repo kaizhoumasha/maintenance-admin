@@ -8,6 +8,8 @@ from app.transactions import retry_value
 from .ports import SourceFaceRef
 from .request.bin_inbound_batch_v1 import DECISION, OPERATION, InboundBatch
 
+FEED_BATCH_SIZE = 4
+
 
 async def read_decision(capabilities, session, *, message_id, operation, operation_id, validator):
     if message_id is None or operation_id is None:
@@ -139,7 +141,7 @@ async def advance_face(roller, session, face_id):
         )
         if not accepted:
             return "WAITING_FOR_ALLOCATION"
-    members = manifest["bins"][face["feed_cursor"] : face["feed_cursor"] + 4]
+    members = manifest["bins"][face["feed_cursor"] : face["feed_cursor"] + FEED_BATCH_SIZE]
     if not members:
         return "INVALID_FEED_CURSOR"
     job = await roller.rack_dispatch.progress(session, job_id=face["rack_job_id"])

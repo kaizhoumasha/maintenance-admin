@@ -469,7 +469,7 @@ JSON 只用于以下内容。
 | `decision_message_id` | varchar(200) | 是 | 平台 WMS message identity |
 | `decision_attempt_count` | integer | 否 | 决定请求轮数 |
 | `decision_next_eligible_at_ms` | bigint | 是 | WAIT 下一次可请求时间 |
-| `business_exception_code` | varchar(64) | 是 | WMS 业务异常码 |
+| `business_exception_code` | text | 是 | WMS 业务异常码 |
 | `source_disposition` | enum | 是 | `CONTINUE` 或 `CLOSE` |
 
 同一 material 只能有一个最终 `ACCEPT` 或 `REJECT`。WAIT 可以形成新的决定 round，但不得改写已经终局的决定。
@@ -534,7 +534,7 @@ JSON 只用于以下内容。
 | `put_command_code` | varchar(200) | 是 | ECS command identity |
 | `put_result_ref` | varchar(200) | 是 | ECS result evidence 引用 |
 | `put_consumed_at_ms` | bigint | 是 | result 消费时间 |
-| `physical_failure_code` | varchar(128) | 是 | 设备失败码 |
+| `physical_failure_code` | text | 是 | 设备失败码 |
 | `physical_failure_basis` | jsonb | 是 | 失败和未知依据 |
 | `source_closed_basis` | jsonb | 是 | 来源 `CLOSE` 的业务依据 |
 | `physical_closure_basis` | jsonb | 是 | 物理收口依据 |
@@ -844,6 +844,10 @@ SCAN2 release 的成功消费是唯一的 BIN 业务完成转换。SCAN3/SCAN4 �
 
 ### 9.5 完成确认与本地完成
 
+现场 WMS 收到有效的 `completion_confirm` 即收尾，回收未完成项目供后续任务重新分配，固定返回 `COMPLETED`。WES 在发送前核验本地工作，不能依靠 WMS 拦截提前收尾。确认依据只冻结已应用计划身份和对应的执行事实。同版成员撤回、无匹配成员的撤回和重复通知不产生新的计划义务，保留其记录，不重发确认。新任务按自身任务号和新授权启动。未使用的目标架以 `UNUSED_TARGET` 记录业务收口，保留原到位状态。
+
+现场行为不改变正式报文约定。未收到有效响应时不能推定成功，原响应出现不同的已定义分支时仍按协议消费。
+
 原生产终局和唯一 SCAN2 放行意图已同事务保存，且其他前置满足时，即可登记 `sorting.task.completion_confirm`。WMS 返回 COMPLETED 后保存原响应、身份和首次记录时间。只要任一必要的直接执行义务仍未闭合，任务保持 EXECUTING，继续复核同一份确认，禁止重发。复核发现同一身份的响应与首次记录不一致时保留原快照并返回冲突。所有应放行 BIN 必须消费严格匹配、无 hold、无需对账的原成功 Result 才能完成本地任务。SCAN3/4 退箱独立推进。
 
 ## 10. 父级取消和在途证据
@@ -895,6 +899,8 @@ business-level wakeup、Redis lease 和 Beat fallback 继续沿用近期实现�
 候选扫描使用 `(task_id, pending, next_check_at_ms, <主键>)` 及对应的 operation/状态索引，采用分页和 `SKIP LOCKED` 只跳过当前被其他 worker 处理的业务候选，不把跳过视为失败。终态 task 从候选集合排除，但其未决物理证据仍按原 identity 消费。旧 task 的 unresolved 行不得阻塞新 task 的 WMS material decide 或 ECS intent。只有 RackDispatch、BinRoller、WorkLine 或 Device 明确返回的实际物理 `BUSY/WAIT` 才能延迟新 task，延迟必须是可重试的 pending，而不是旧业务状态造成的资格拒绝。
 
 ### 11.0.2 双机械臂流水
+
+同一轮扫描内，共用同一工作线排他锁的候选按任务分组，每条指令各用一个短事务登记。前一条提交后立即推进下一条，不等待 ECS ACK、Result 或报告。不同任务、独立的组件候选有界并发。若同格预取与 `CLOSE` 交错，则停止尚未登记 PICK 的该格授权，已登记的 PICK 继续消费原结果。NG 报告完成后可从同一 BIN 续问其他格或取得 `NO_WORK`。
 
 在 ECS command contract 允许两个 command 同时存在的前提下，物料 N 到达扫码平台并保存扫码事实后，WES 可以并行推进以下两条独立链路。
 

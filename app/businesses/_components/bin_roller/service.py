@@ -108,6 +108,37 @@ class BinRoller:
     async def apply_supply_change(self, session, change):
         await self.repository(change.work_line_id).apply_supply_change(session, change)
 
+    async def feed_authorized(
+        self, session, *, work_line_id, task_id, revision, operation_id, member
+    ):
+        """A SCAN2 can precede the transport Result, but not its original move."""
+        from .feed_flow import FEED_BATCH_SIZE, read_feed_manifest
+
+        repo = self.repository(work_line_id)
+        table = self.tables["face_work"]
+        face = await repo._one(
+            session,
+            table,
+            table.c.purpose == "SUPPLY",
+            table.c.scope_id == task_id,
+            table.c.plan_revision == revision,
+            table.c.feed_operation_id == operation_id,
+        )
+        if not face or face["feed_cursor"] is None:
+            return False
+        manifest = await read_feed_manifest(self.capabilities, session, face)
+        bins = (manifest or {}).get("bins", [])
+        end = face["feed_cursor"]
+        if end > len(bins):
+            return False
+        if (
+            face["phase"] == "FEED_MOVE"
+            and face["current_transport_task_id"]
+            and face["current_client_request_id"]
+        ):
+            end += FEED_BATCH_SIZE
+        return member in bins[:end]
+
     async def get_supply_progress(self, session, *, work_line_id, task_id):
         return await self.repository(work_line_id).supply_progress(session, task_id)
 

@@ -124,6 +124,7 @@ class SmtAutoService(AutoTaskService):
             outbound=self.outbound,
         )
         self.ports.task_flow = self.task_flow
+        self.ports.roller = roller
         self.transactions = AutoS1Transactions(capabilities, service=self)
         self.components = {
             "sorting_task": SortingTask("smt_auto", self, task_table=AutoTask.__table__),
@@ -224,7 +225,6 @@ class SmtAutoService(AutoTaskService):
                     & select(AutoTaskRequest.id)
                     .where(
                         AutoTaskRequest.task_id == AutoTask.task_id,
-                        AutoTaskRequest.purpose == "COMPLETION",
                         AutoTaskRequest.unresolved,
                     )
                     .exists(),
@@ -378,7 +378,9 @@ class SmtAutoService(AutoTaskService):
             cursors = dict.fromkeys(pending.kinds())
             while cursors:
                 for kind in tuple(cursors):
-                    ids = pending.read_batch(kind, limit)
+                    # Avoid claiming a whole component page while workers are busy.
+                    size = limit if kind in queries else min(limit, _MAX_PARALLEL_TASKS)
+                    ids = pending.read_batch(kind, size)
                     if ids:
                         yield kind, ids
                     else:
@@ -422,9 +424,9 @@ class SmtAutoService(AutoTaskService):
             connection.sync_connection.detach()
         for record_id, task_id, acquired in await session.execute(page.add_columns(claim)):
             if acquired:
-                # Distinct materials can progress together within a task. Physical
-                # authorization remains inside the individual NOWAIT transaction.
-                key = (task_id, record_id) if kind in PLATE_MODELS else task_id
+                # The same task shares one exclusive line lock. Commit each intent
+                # before the next admission, without waiting for the arm Result.
+                key = task_id if task_id is not None else record_id
                 groups.setdefault(key, []).append(record_id)
         return list(groups.values())
 
@@ -666,7 +668,7 @@ class SmtAutoService(AutoTaskService):
                 return "WAITING"
             await lock_workline(session, work.work_line_id, nowait=nowait)
             if next_check_at_ms is not None:
-                await session.refresh(work, with_for_update=True)
+                await session.refresh(work, with_for_update={"nowait": nowait})
                 work.next_check_at_ms = None
             return await self.task_flow.consume_release(
                 session, work_line_id=work.work_line_id, arrival_id=work.arrival_id, now_ms=now_ms
@@ -784,7 +786,7 @@ class SmtAutoService(AutoTaskService):
                 if configured:
                     return await self.prepare_next(session, work_line_id=line_id, now_ms=now_ms)
                 return "WAITING"
-            if (task.status == "CANCELLED" and task.pending) or (
+            if task.status == "CANCELLED" or (
                 task.status in ("PREPARING", "EXECUTING")
                 and (not task.prepare_accepted or task.prepare_accepted_at_ms is None)
             ):

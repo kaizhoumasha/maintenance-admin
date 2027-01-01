@@ -13,6 +13,7 @@ from app.businesses._components.rack_dispatch.contracts import (
 from app.core.strict_json import canonical_digest
 from app.integrations.wms_callback import CallbackResponse
 
+from ._execution_facts import confirmed_completion
 from .models import (
     AutoBinWork,
     AutoInboundDecisionRound,
@@ -215,37 +216,11 @@ class Archive:
 
     async def _force_close_verified(self, session, task, requests):
         original = next((row for row in reversed(requests) if row.purpose == "COMPLETION"), None)
-        if (
-            self.flow is None
-            or original is None
-            or original.operation != "sorting.task.completion_confirm@v1"
-            or original.requested_plan_revision != task.plan_revision
-            or original.request_data
-            != {"task_id": task.task_id, "last_applied_plan_revision": task.plan_revision}
-            or original.completion_result != {"result": "COMPLETED"}
-        ):
-            return False
-        result = await self.flow.requests.get_result(
-            session,
-            message_id=original.message_id,
-            operation=original.operation,
-            operation_id=original.operation_id,
-        )
         return (
-            (result.message_id, result.operation, result.operation_id)
-            == (original.message_id, original.operation, original.operation_id)
-            and result.availability == "FOUND"
-            and result.response_state == "VALID"
-            and result.http_status == 200
-            and result.response_code == "DECIDED"
-            and result.response_data == original.completion_result
-            and original.response_snapshot
-            == dict(
-                http_status=200,
-                code="DECIDED",
-                timestamp=result.response_timestamp,
-                data=result.response_data,
-            )
+            self.flow is not None
+            and original is not None
+            and original.completion_result == {"result": "COMPLETED"}
+            and await confirmed_completion(self.flow.requests, session, task, original)
             and await self.flow._released_bins(session, task) is not None
         )
 
@@ -288,7 +263,9 @@ class Archive:
         if closed is None or now_ms < closed + RETENTION_MS:
             return False
         if task.status == "CANCELLED":
-            if task.plan_revision != 0:
+            if task.plan_revision != 0 or any(
+                r.purpose == "COMPLETION" for r in details[AutoTaskRequest]
+            ):
                 if not await self._force_close_verified(session, task, details[AutoTaskRequest]):
                     return False
             elif not any(

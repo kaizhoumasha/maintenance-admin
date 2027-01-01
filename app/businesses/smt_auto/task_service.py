@@ -57,7 +57,9 @@ class AutoTaskService:
         return await archive_guard(ctx, payload)
 
     async def force_close_task(self, session, request: ForceCloseRequest):
-        task = await session.get(AutoTask, request.task_id, with_for_update=True)
+        # Match normal admission: a task lock taken before the line can
+        # deadlock with a material transaction inserting a task foreign key.
+        task = await self._task(session, request.task_id)
         if task is None:
             raise ValueError("task not found")
         if task.status == "COMPLETED":
@@ -215,9 +217,7 @@ class AutoTaskService:
         return requests[0]
 
     async def advance_prepare(self, session, *, task_id, now_ms):
-        from types import SimpleNamespace
-
-        task = await self._task(SimpleNamespace(session=session), task_id)
+        task = await self._task(session, task_id)
         if task is None:
             return "NOT_FOUND"
         original = await self._prepare(session, task)
@@ -336,7 +336,7 @@ class AutoTaskService:
         return Accepted({"task_id": payload.task_id, "queue_revision": payload.queue_revision})
 
     async def accept_task_queue_changed(self, ctx, payload):
-        task = await self._task(ctx, payload.task_id)
+        task = await self._task(ctx.session, payload.task_id)
         if task is None:
             raise Conflict({"reason_code": "REFERENCE_CONFLICT"})
         validate_task_branch(payload, task_type=task.task_type, business_type=task.business_type)
@@ -378,7 +378,7 @@ class AutoTaskService:
         return Accepted({"task_id": task.task_id, "queue_revision": task.queue_revision})
 
     async def accept_task_plan_delta(self, ctx, payload):
-        task = await self._task(ctx, payload.task_id)
+        task = await self._task(ctx.session, payload.task_id)
         if task is None:
             raise Conflict({"reason_code": "REFERENCE_CONFLICT"})
         validate_task_branch(payload, task_type=task.task_type, business_type=task.business_type)
@@ -528,7 +528,7 @@ class AutoTaskService:
         return Accepted()
 
     async def accept_task_cancel(self, ctx, payload):
-        task = await self._task(ctx, payload.task_id)
+        task = await self._task(ctx.session, payload.task_id)
         if task is None:
             raise Conflict({"reason_code": "REFERENCE_CONFLICT"})
         validate_task_branch(payload, task_type=task.task_type, business_type=task.business_type)
@@ -659,16 +659,14 @@ class AutoTaskService:
             )
         )
 
-    async def _task(self, ctx, task_id):
-        line_id = await ctx.session.scalar(
+    async def _task(self, session, task_id):
+        line_id = await session.scalar(
             select(AutoTask.work_line_id).where(AutoTask.task_id == task_id)
         )
         if line_id is None:
             return None
-        await ctx.session.get(WorkLine, line_id, with_for_update=True, populate_existing=True)
-        return await ctx.session.get(
-            AutoTask, task_id, with_for_update=True, populate_existing=True
-        )
+        await session.get(WorkLine, line_id, with_for_update=True, populate_existing=True)
+        return await session.get(AutoTask, task_id, with_for_update=True, populate_existing=True)
 
     async def _input(self, ctx, task_id):
         return await ctx.session.scalar(

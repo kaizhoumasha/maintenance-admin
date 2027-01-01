@@ -2,7 +2,7 @@
 
 from pydantic import ValidationError
 
-from app.businesses._components.sorting_task.contracts import PrepareAccepted
+from app.businesses._components.sorting_task.contracts import CompletionDecision, PrepareAccepted
 from app.businesses._shared.exception_notify import ExceptionNotify, ExceptionNotifyResult
 from app.core.strict_json import canonical_digest
 from app.integrations.ecs_command.contracts import ResultEnvelope
@@ -29,6 +29,44 @@ def accepted_prepare(task, requests):
     except (ValueError, TypeError):
         return False
     return True
+
+
+async def confirmed_completion(requests, session, task, original):
+    """Check the original envelope and raw snapshot, then parse only contract fields."""
+    if (
+        original.operation != "sorting.task.completion_confirm@v1"
+        or original.requested_plan_revision != task.plan_revision
+        or original.request_data
+        != {"task_id": task.task_id, "last_applied_plan_revision": task.plan_revision}
+    ):
+        return False
+    result = await requests.get_result(
+        session,
+        message_id=original.message_id,
+        operation=original.operation,
+        operation_id=original.operation_id,
+    )
+    if (
+        (result.message_id, result.operation, result.operation_id)
+        != (original.message_id, original.operation, original.operation_id)
+        or result.availability != "FOUND"
+        or result.response_state != "VALID"
+        or original.response_snapshot
+        != dict(
+            http_status=result.http_status,
+            code=result.response_code,
+            timestamp=result.response_timestamp,
+            data=result.response_data,
+        )
+    ):
+        return False
+    try:
+        decision = CompletionDecision.parse(
+            result.http_status, result.response_code, result.response_data
+        )
+    except (ValueError, TypeError):
+        return False
+    return decision.result == "COMPLETED"
 
 
 def plans_contiguous(task, inputs):
@@ -107,6 +145,9 @@ async def notification_cleared(ecs, session, owner, notify):
 
 
 async def ensure_exception_cleared(ecs, session, plate, *, owner, command_code, device_code):
+    if plate.parent_cancelled_at_ms is not None:
+        # Cancellation drains already registered notifications in the owning flow.
+        return False
     # Rack and completion evidence readers can reach this path via earlier arm failures.
     if session.info.get("smt_auto_periodic_check"):
         raise NeedsExceptionHandling

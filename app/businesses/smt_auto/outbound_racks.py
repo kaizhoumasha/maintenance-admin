@@ -96,6 +96,7 @@ class OutboundRacks:
                 session,
                 work_line_id=task.work_line_id,
                 source_kinds=("AUTO_OUTBOUND_RETURN", "AUTO_OUTBOUND_TARGET"),
+                pending=True,
             )
         )
         active = [j for j in jobs if j.state not in ("COMPLETED", "WITHDRAWN", "NOT_ARRIVED")]
@@ -109,6 +110,13 @@ class OutboundRacks:
                     AutoOutboundSourceMember.rack_face,
                     AutoOutboundSourceMember.id,
                 )
+            )
+        )
+        plan_inputs = list(
+            await session.scalars(
+                select(AutoTaskInput)
+                .where(AutoTaskInput.task_id == task_id, AutoTaskInput.disposition == "APPLIED")
+                .order_by(AutoTaskInput.applied_plan_revision)
             )
         )
         for member in members:
@@ -148,7 +156,14 @@ class OutboundRacks:
                     job.origin.task_id == task_id
                     and job.origin.rack_id == member.rack_id
                     and earlier
-                    and all([await self.outbound.face_source_terminal(session, m) for m in earlier])
+                    and all(
+                        [
+                            await self.outbound.face_source_terminal(session, m)
+                            or self.ports._withdrawn(m, plan_inputs)
+                            for m in earlier
+                        ]
+                    )
+                    and await self.outbound.source_clear(session, job_id=job.id)
                     and not any(a.kind == "DEPART" for a in job.actions)
                 ):
                     await self.ports.prepare(
@@ -162,14 +177,6 @@ class OutboundRacks:
             break
         target_jobs = [j for j in active if j.origin.point == points["TRANSFER_RACK"]]
         target_registered = False
-        plan_inputs = await session.scalars(
-            select(AutoTaskInput)
-            .where(
-                AutoTaskInput.task_id == task_id,
-                AutoTaskInput.disposition == "APPLIED",
-            )
-            .order_by(AutoTaskInput.applied_plan_revision)
-        )
         target_input = next(
             (item for item in plan_inputs if item.effective_request.get("target_rack")),
             None,

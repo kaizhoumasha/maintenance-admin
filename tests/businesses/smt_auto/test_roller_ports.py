@@ -39,6 +39,7 @@ async def host():
         rack_dispatch=RackDispatch("smt_auto", None),
         tables=roller_tables,
     )
+    ports.roller = roller
     async with factory.begin() as session:
         for line, direction in ((1, "inbound"), (2, "outbound")):
             session.add(
@@ -441,6 +442,32 @@ async def test_batch_is_idempotent_and_scan_binds_original_assignment(host):
             )
         (work,) = list(await session.scalars(select(AutoBinWork)))
         assert work.status == "PENDING" and work.arrival_id is None and not work.pending
+
+        # The batch identifies the member. Its original feed must also have dispatched it.
+        async def get_result(session, *, message_id, operation, operation_id):
+            assert (message_id, operation, operation_id) == (7, "bin.inbound_batch@v1", "op")
+            return SimpleNamespace(
+                message_id=message_id,
+                operation=operation,
+                operation_id=operation_id,
+                availability="FOUND",
+                response_state="VALID",
+                http_status=200,
+                response_code="DECIDED",
+                response_data={"result": "READY", "bins": [member]},
+            )
+
+        host.roller.capabilities.wms = SimpleNamespace(get_result=get_result)
+        face_id = await session.scalar(select(host.roller.tables["face_work"].c.id))
+        await host.roller.repository(1).update(
+            session,
+            "face_work",
+            face_id,
+            phase="RETURN_WINDOW",
+            feed_cursor=1,
+            feed_operation_id="op",
+            feed_message_id=7,
+        )
         arrival = Scan2Arrival("arrival", 1, "SCAN2", "A000000001-C", "A000000001", 101)
         await host.ports.accept_scan2(SimpleNamespace(session=session), arrival)
         assert work.status == "AT_SCAN2" and work.arrival_id == "arrival"

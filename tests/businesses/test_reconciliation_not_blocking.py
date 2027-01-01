@@ -62,7 +62,10 @@ def test_bin_roller_applied_result_ignores_reconciliation_flag():
     assert result.command_code == code
 
 
-def test_scan2_release_success_ignores_reconciliation_flag():
+@pytest.mark.parametrize(
+    "reconcile,hold,accepted", [(True, None, False), (False, "HELD", False), (False, None, True)]
+)
+def test_scan2_release_success_requires_clear_result(reconcile, hold, accepted):
     from app.businesses.smt_auto.task_flow import TaskFlow
 
     code = "release-code"
@@ -72,11 +75,11 @@ def test_scan2_release_success_ignores_reconciliation_flag():
         task_type="MOVE_FORWARD",
         device_code="CTU01",
         status="SUCCEEDED",
-        hold_reason=None,
-        needs_reconciliation=True,
+        hold_reason=hold,
+        needs_reconciliation=reconcile,
         result=_result(code, "CTU01"),
     )
-    assert TaskFlow._release_success(work, view) is not None
+    assert (TaskFlow._release_success(work, view) is not None) is accepted
 
 
 def test_coarse_sorting_put_outcome_ignores_reconciliation_flag():

@@ -54,6 +54,7 @@ class RollerPorts:
     def __init__(self, *, work_plans=None, task_flow=None):
         self.work_plans = work_plans
         self.task_flow = task_flow
+        self.roller = None
 
     @staticmethod
     def _active_tasks(work_line_id):
@@ -284,19 +285,39 @@ class RollerPorts:
         await session.flush()
         return True
 
+    async def _authorized(self, session, work):
+        return self.roller is not None and await self.roller.feed_authorized(
+            session,
+            work_line_id=work.work_line_id,
+            task_id=work.task_id,
+            revision=work.plan_revision,
+            operation_id=work.inbound_batch_operation_id,
+            member=work.inbound_snapshot,
+        )
+
     async def original_scan2_visit(self, session, *, task_id, bin_code):
-        return await session.scalar(
-            select(AutoBinWork.arrival_id)
-            .join(AutoTask, AutoTask.task_id == AutoBinWork.task_id)
+        # A later plan for another face does not create a new visit. Only
+        # an authorized reassignment of this BIN supersedes its prior passage.
+        rows = await session.scalars(
+            select(AutoBinWork)
             .where(
                 AutoBinWork.task_id == task_id,
-                AutoBinWork.plan_revision == AutoTask.plan_revision,
                 AutoBinWork.bin_code == bin_code,
                 AutoBinWork.association == "TASK",
-                AutoBinWork.status.in_(("CANCELLED", "COMPLETED", "AT_SCAN2")),
-                AutoBinWork.arrival_id.is_not(None),
+                AutoBinWork.status.in_(("PENDING", "CANCELLED", "COMPLETED", "AT_SCAN2")),
             )
+            .order_by(AutoBinWork.plan_revision.desc(), AutoBinWork.id.desc())
         )
+        # The normal first visit is authorized once in accept_scan2.
+        candidates = rows.all()
+        if not any(row.arrival_id is not None for row in candidates):
+            return None
+        for row in candidates:
+            if row.arrival_id is not None:
+                return row.arrival_id
+            if row.origin_kind == "RACK_BATCH" and await self._authorized(session, row):
+                return None
+        return None
 
     async def accept_scan2(self, ctx: EcsEventContext, arrival: Scan2Arrival) -> str:
         session = ctx.session
@@ -325,13 +346,13 @@ class RollerPorts:
                         AutoBinWork.status.in_(("PENDING", "CANCELLED")),
                         AutoBinWork.arrival_id.is_(None),
                     )
-                    .order_by(AutoBinWork.id)
-                    .limit(2)
+                    .order_by(AutoBinWork.plan_revision.desc(), AutoBinWork.id.desc())
                     .with_for_update()
                 )
             )
-            if len(candidates) == 1:
-                member = candidates[0]
+            authorized = [row for row in candidates if await self._authorized(session, row)]
+            if len(authorized) == 1:
+                member = authorized[0]
             elif not candidates and arrival.raw_bin_code == f"{arrival.bin_code}-C":
                 completed = await self.original_scan2_visit(
                     session, task_id=task.task_id, bin_code=arrival.bin_code

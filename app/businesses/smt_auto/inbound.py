@@ -341,8 +341,10 @@ class Inbound:
             ):
                 return False
             response = await read_decision(self.requests, session, previous)
-            if response is None or response.response_data != (previous.response_snapshot or {}).get(
-                "data"
+            if (
+                response is None
+                or (previous.response_snapshot or {}).get("timestamp")
+                != response.response_timestamp
             ):
                 return False
             try:
@@ -350,7 +352,8 @@ class Inbound:
             except ValidationError:
                 return False
             if (
-                previous.consumed_at_ms is None
+                previous.response_snapshot.get("data") != wait.model_dump()
+                or previous.consumed_at_ms is None
                 or previous.wait_recorded_at_ms != previous.consumed_at_ms
                 or previous.retry_after_ms != wait.retry_after_ms
                 or previous.next_eligible_at_ms != previous.consumed_at_ms + wait.retry_after_ms
@@ -422,7 +425,8 @@ class Inbound:
                     or parent.final_decision_round_id != grant.id
                     or grant.operation != "putaway.source.empty_decide@v1"
                     or response is None
-                    or response.response_data != {"result": "RETRY"}
+                    or response.response_data != (grant.response_snapshot or {}).get("data")
+                    or response.response_data.get("result") != "RETRY"
                     or not await self._empty_result(session, parent)
                     or parent.source_locator != plate.source_locator
                     or parent.source_params != plate.source_params
@@ -853,7 +857,7 @@ class Inbound:
     async def advance_report(self, session, *, plate_id, now_ms):
         """Consume only the registered original report in the caller's RR transaction."""
         plate = await session.get(
-            AutoInboundPlate, plate_id, with_for_update=True, populate_existing=True
+            AutoInboundPlate, plate_id, with_for_update={"nowait": True}, populate_existing=True
         )
         if plate is None or plate.report_consumed_at_ms is not None:
             return plate
