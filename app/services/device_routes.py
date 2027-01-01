@@ -11,9 +11,9 @@ async def _command_binding(session, device_code):
     binding = await resolve_binding(session, device_code)
     if (
         binding is not None
-        and binding.business_code == "opening_machine"
-        and binding.device_role == "WORK"
-        and binding.device_bindings.get("COMPLETION") == device_code
+        and getattr(binding, "business_code", None) == "opening_machine"
+        and getattr(binding, "device_role", None) == "WORK"
+        and getattr(binding, "device_bindings", {}).get("COMPLETION") == device_code
     ):
         return replace(binding, device_role="COMPLETION")
     return binding
