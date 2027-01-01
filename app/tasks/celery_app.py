@@ -10,6 +10,7 @@ from app.tasks.diagnostics import install_celery_diagnostics
 from app.tasks.periodic_wakeup import (
     IMMEDIATE_TRIGGER_KIND,
     LEASE_SECONDS,
+    PERIODIC_TASK_EXPIRES_SECONDS,
     PERIODIC_TRIGGER_KIND,
     RECHECK_SECONDS,
     RECHECK_TASK,
@@ -83,6 +84,7 @@ celery_app.conf.update(
                 "schedule": 5.0,
                 "options": {
                     "ignore_result": True,
+                    "expires": PERIODIC_TASK_EXPIRES_SECONDS,
                     **({"headers": {SOURCE: "beat"}} if business == "xray" else {}),
                 },
             }

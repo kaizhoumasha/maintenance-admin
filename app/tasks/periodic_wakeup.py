@@ -35,7 +35,10 @@ BUSY_KEY_PREFIX = "celery:periodic-wakeup-busy:"
 MAX_BUSY_YIELDS = 3
 RECHECK_TASK = "business.recheck_stopped"
 RECHECK_SECONDS = 60
-LEASE_SECONDS = 300
+# A queued Beat tick must not block recovery for several minutes after a worker
+# disappears. Running scans renew this lease from the worker heartbeat.
+LEASE_SECONDS = 30
+PERIODIC_TASK_EXPIRES_SECONDS = 10
 MAX_HEARTBEAT_SECONDS = 900
 
 # A queued scan sees all earlier commits. Once claimed, the first new commit

@@ -27,14 +27,16 @@ def test_worker_subscriptions_include_each_published_queue(name, kind, expected)
 
 
 def test_sorting_uses_only_shared_pending_task_and_releases_results():
+    from app.tasks.periodic_wakeup import LEASE_SECONDS, PERIODIC_TASK_EXPIRES_SECONDS
+
+    assert PERIODIC_TASK_EXPIRES_SECONDS < LEASE_SECONDS
     for business in ("smt_auto", "smt_manual"):
         entry = celery_app.conf.beat_schedule[f"advance-business-{business}"]
         assert entry["task"] == "business.advance_pending"
         assert entry["args"] == (business,)
         assert entry["options"]["ignore_result"] is True
-    assert not any(
-        name.startswith(("smt_auto.", "smt_manual.")) for name in celery_app.tasks
-    )
+        assert entry["options"]["expires"] == PERIODIC_TASK_EXPIRES_SECONDS
+    assert not any(name.startswith(("smt_auto.", "smt_manual.")) for name in celery_app.tasks)
 
 
 @pytest.mark.parametrize("trigger", ["periodic", "immediate", "exact"])

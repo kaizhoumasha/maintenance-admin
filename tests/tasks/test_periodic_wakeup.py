@@ -131,6 +131,7 @@ def test_periodic_scheduler_publishes_only_one_business_trigger(monkeypatch, pub
     assert messages[0].headers["trigger_kind"] == "periodic"
     assert messages[0].headers["business"] == "coarse_sorting"
     assert messages[0].headers["periodic_lease_token"]
+    assert messages[0].headers["expires"]
     messages[0].ack()
 
 
@@ -906,6 +907,16 @@ def test_stopped_scheduler_recovers_missed_wakeup_once(
     assert message.headers["trigger_kind"] == "periodic"
     assert redis_lease.claim(code, message.headers["periodic_lease_token"])
     message.ack()
+
+
+def test_business_beat_tick_expires_before_its_recovery_lease():
+    from app.tasks.celery_app import celery_app
+    from app.tasks.periodic_wakeup import LEASE_SECONDS, PERIODIC_TASK_EXPIRES_SECONDS
+
+    assert 0 < PERIODIC_TASK_EXPIRES_SECONDS < LEASE_SECONDS
+    for business in ("smt_auto", "smt_manual"):
+        options = celery_app.conf.beat_schedule[f"advance-business-{business}"]["options"]
+        assert options["expires"] == PERIODIC_TASK_EXPIRES_SECONDS
 
 
 @pytest.mark.parametrize("redis_down", [False, True])
