@@ -166,7 +166,10 @@ async def test_sweep_skips_workline_busy_and_continues(monkeypatch):
     async def pending_snapshot_ids(*args, **kwargs):
         return ()
 
-    service.dispatch = SimpleNamespace(pending_snapshot_ids=pending_snapshot_ids)
+    service.dispatch = SimpleNamespace(
+        pending_snapshot_ids=pending_snapshot_ids,
+        runnable_auto_ids=pending_snapshot_ids,
+    )
     monkeypatch.setattr(service_module, "RACK_SOURCES", ())
     monkeypatch.setattr(service_module, "ROLLER_KINDS", ())
 

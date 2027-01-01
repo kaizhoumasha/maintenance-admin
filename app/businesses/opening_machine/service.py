@@ -890,12 +890,14 @@ class OpeningMachineService:
                         if action.request_data.get("work_arrived"):
                             opened.state = "CONSUMED" if opened.available_pcs == 0 else "AT_WORK"
                             opened.location = "OP-WORK01"
+                            action.pending = False
                         elif action.request_data.get("cache_arrived"):
                             opened.state = "CACHED"
                             opened.location = "OP-BUFFER01"
+                            action.pending = False
                         else:
                             opened.state = "RESERVED"
-                        action.pending = False
+                            continue
                         task.pending = True
                         continue
                     elif action_kind == "MOVE_BACKWARD":
