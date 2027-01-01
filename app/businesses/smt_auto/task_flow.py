@@ -436,6 +436,26 @@ class TaskFlow:
             )
         ):
             return None
+        # Reject open work before replaying historical evidence. Empty picks
+        # and explicit closure evidence still follow Outbound.closed().
+        if task.business_type == "outbound" and task.status == "EXECUTING":
+            for model, blocker in (
+                (AutoBinWork, AutoBinWork.release_decided_at_ms.is_(None)),
+                (AutoOutboundDecisionRound, AutoOutboundDecisionRound.unresolved),
+                (
+                    AutoOutboundPlate,
+                    AutoOutboundPlate.report_consumed_at_ms.is_(None)
+                    & AutoOutboundPlate.empty_observation.is_(None)
+                    & AutoOutboundPlate.physical_closure_basis.is_(None),
+                ),
+            ):
+                if (
+                    await session.scalar(
+                        select(model.id).where(model.task_id == task.task_id, blocker).limit(1)
+                    )
+                    is not None
+                ):
+                    return None
         inbound_plates = list(
             await session.scalars(
                 select(AutoInboundPlate).where(AutoInboundPlate.task_id == task.task_id)
@@ -450,12 +470,11 @@ class TaskFlow:
             ("inbound", inbound_plates, self.inbound),
             ("outbound", outbound_plates, self.outbound),
         ):
-            if plates and (
-                task.business_type != direction
-                or reader is None
-                or any([not await reader.closed(session, plate) for plate in plates])
-            ):
+            if plates and (task.business_type != direction or reader is None):
                 return None
+            for plate in plates:
+                if not await reader.closed(session, plate):
+                    return None
         if task.business_type == "inbound":
             members = list(
                 await session.scalars(

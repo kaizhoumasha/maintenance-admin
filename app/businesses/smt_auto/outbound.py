@@ -1966,11 +1966,15 @@ class Outbound:
         return True
 
     async def target_reports_closed(self, session, *, job_id):
-        plates = await session.scalars(
-            select(AutoOutboundPlate).where(AutoOutboundPlate.target_rack_job_id == job_id)
+        plates = list(
+            await session.scalars(
+                select(AutoOutboundPlate).where(AutoOutboundPlate.target_rack_job_id == job_id)
+            )
         )
+        if any(plate.report_consumed_at_ms is None for plate in plates):
+            return False
         for plate in plates:
-            if plate.report_consumed_at_ms is None or not await self.closed(session, plate):
+            if not await self.closed(session, plate):
                 return False
         return True
 
