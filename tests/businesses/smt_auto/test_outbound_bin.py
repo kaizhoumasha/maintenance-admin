@@ -1025,3 +1025,104 @@ async def test_target_recheck_cannot_issue_exception_for_previous_put(
     monkeypatch.setattr(host.ecs, "create", create)
     assert not await periodic_service(host).periodic_terminal()
     create.assert_not_awaited()
+async def test_invalid_bin_ready_rechecks_original_arrival(decided_outbound, next_result):
+    from app.businesses.smt_auto.task_flow import TaskFlow
+
+    host = decided_outbound
+    operation = "outbound.bin.work_plan@v1"
+    await host.settle("outbound.bin.material.decide@v1", accepted_target())
+    async with host.factory.begin() as session:
+        plate = await host.outbound.advance(
+            session, work_line_id=1, plate_id=host.plate_id, now_ms=60
+        )
+        put = plate.put_command_code
+        work = await session.get(AutoBinWork, host.work_id)
+        args = dict(work_line_id=1, arrival_id=work.arrival_id)
+    await host.arm_result(put, location=None)
+    async with host.factory.begin() as session:
+        await host.outbound.advance(session, work_line_id=1, plate_id=host.plate_id, now_ms=70)
+    await host.settle("outbound.material.movement_report@v1", {}, "RECORDED")
+    bad = dict(result="READY", cell_id="C1", bin_type=3, cell_index=1, reel_layer=0, size_inch=0)
+    await host.settle(operation, bad)
+    async with host.factory.begin() as session:
+        await host.outbound.advance_report(session, plate_id=host.plate_id, now_ms=80)
+        old = await consume_bin_plan(host, session, now_ms=100)
+        assert not old.unresolved and old.response_snapshot["data"] == bad
+        assert await session.scalar(select(func.count()).select_from(AutoOutboundPlate)) == 1
+        assert (await host.work_plans.start_bin(session, **args, now_ms=10099)).id == old.id
+        new = await host.work_plans.start_bin(session, **args, now_ms=10100)
+        assert new.operation_id != old.operation_id and new.request_data == old.request_data
+        assert new.previous_round_id == old.id and new.normal_continuation
+        assert (await host.work_plans.start_bin(session, **args, now_ms=10101)).id == new.id
+    if next_result == "WAIT":
+        await host.settle(operation, dict(result="WAIT", retry_after_ms=500))
+        async with host.factory.begin() as session:
+            wait = await consume_bin_plan(host, session, now_ms=10200)
+            assert wait.next_eligible_at_ms == 10700
+            await host.work_plans.start_bin(session, **args, now_ms=10700)
+    await host.settle(operation, {"result": "NO_WORK"} if next_result == "NO_WORK" else ready_bin())
+    async with host.factory.begin() as session:
+        plan = await consume_bin_plan(host, session, now_ms=11000)
+        if next_result == "NO_WORK":
+            flow = TaskFlow(
+                host.requests, roller=host.roller, dispatch=host.dispatch, outbound=host.outbound
+            )
+            assert await flow.start_release(session, **args, now_ms=11001) == "RELEASING"
+        else:
+            plate = await session.scalar(
+                select(AutoOutboundPlate).where(AutoOutboundPlate.grant_round_id == plan.id)
+            )
+            await host.outbound.advance(session, work_line_id=1, plate_id=plate.id, now_ms=11001)
+            assert plate.pick_command_code
+
+
+async def test_invalid_bin_ready_stops_after_five_rechecks(outbound_host):
+    host = outbound_host
+    now = 20
+    for delay in (10000, 30000, 60000, 120000, 300000, None):
+        async with host.factory.begin() as session:
+            work = await session.get(AutoBinWork, host.work_id)
+            args = dict(work_line_id=1, arrival_id=work.arrival_id)
+            await host.work_plans.start_bin(session, **args, now_ms=now)
+        await host.settle("outbound.bin.work_plan@v1", {**ready_bin(), "size_inch": 0})
+        async with host.factory.begin() as session:
+            plan = await consume_bin_plan(host, session, now_ms=now)
+            assert not await session.scalar(select(AutoOutboundPlate.id))
+            if delay:
+                now += delay
+                assert plan.next_eligible_at_ms == now
+            else:
+                assert plan.next_eligible_at_ms is None
+                await host.work_plans.start_bin(session, **args, now_ms=now + 999999)
+                assert (
+                    await session.scalar(
+                        select(func.count()).select_from(AutoOutboundDecisionRound)
+                    )
+                    == 6
+                )
+                assert (await session.get(AutoBinWork, host.work_id)).production_hold_reason
+
+
+@pytest.mark.parametrize("missing", ["reel_thickness", "size_inch"])
+async def test_invalid_bin_ready_then_no_work_releases_without_pick(outbound_host, missing):
+    from app.businesses.smt_auto.task_flow import TaskFlow
+
+    host = outbound_host
+    async with host.factory.begin() as session:
+        work = await session.get(AutoBinWork, host.work_id)
+        args = dict(work_line_id=1, arrival_id=work.arrival_id)
+        await host.work_plans.start_bin(session, **args, now_ms=20)
+    bad = ready_bin()
+    del bad[missing]
+    await host.settle("outbound.bin.work_plan@v1", bad)
+    async with host.factory.begin() as session:
+        await consume_bin_plan(host, session, now_ms=30)
+        await host.work_plans.start_bin(session, **args, now_ms=10030)
+    await host.settle("outbound.bin.work_plan@v1", dict(result="NO_WORK"))
+    async with host.factory.begin() as session:
+        await consume_bin_plan(host, session, now_ms=10040)
+        flow = TaskFlow(
+            host.requests, roller=host.roller, dispatch=host.dispatch, outbound=host.outbound
+        )
+        assert await flow.start_release(session, **args, now_ms=10041) == "RELEASING"
+        assert not await session.scalar(select(AutoOutboundPlate.id))
