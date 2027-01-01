@@ -1216,7 +1216,7 @@ class Outbound:
                 "kind": "PICK_EMPTY_NG",
                 "command_code": plate.pick_command_code,
             }
-            plate.pending = False
+            plate.pending = True
             work = await session.get(AutoBinWork, plate.bin_work_id)
             if work is not None:
                 work.terminal_basis = {
@@ -1253,6 +1253,7 @@ class Outbound:
                 plate.final_decision_round_id = round_.id
                 if decision.result == "SOURCE_DONE":
                     plate.source_closed_basis = {"kind": "SOURCE_DONE", "round_id": round_.id}
+                    plate.pending = False
             await session.flush()
             return
         if round_ is not None:
