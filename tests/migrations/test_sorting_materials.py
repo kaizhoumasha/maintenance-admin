@@ -27,8 +27,8 @@ LEGACY_TABLES = {
     "smt_auto_task_input",
 }
 
-# SMT-MANUAL keeps its own input/request/member/bin records.  The AUTO cutover
-# must not treat these tables as legacy just because they share the SMT prefix.
+# sorting_task is shared by SMT-AUTO and SMT-MANUAL.  MANUAL still owns its
+# input/request/member/bin records, so this AUTO detail cutover must retain them.
 MANUAL_TABLES = {
     "smt_manual_input",
     "smt_manual_request",

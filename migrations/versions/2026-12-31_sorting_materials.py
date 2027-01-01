@@ -1,4 +1,4 @@
-"""Build the AUTO execution schema only on an unused sorting database."""
+"""Build the sorting-task execution schema on an unused sorting database."""
 
 from pathlib import Path
 
@@ -36,7 +36,9 @@ def upgrade():
     for table in ("sorting_task", *_OLD):
         if bind.exec_driver_sql(f"SELECT 1 FROM {table} LIMIT 1").first():
             raise RuntimeError("sorting rewrite requires an empty database, no data is imported")
-    # Drop the entire empty dependency cycle together, without CASCADE.
+    # Drop the legacy AUTO detail cycle together, without CASCADE.  The shared
+    # sorting_task identity also serves MANUAL, whose detail tables remain owned
+    # by the MANUAL runtime until that storage migration is completed.
     bind.exec_driver_sql("DROP TABLE " + tables)
     ddl = Path(__file__).parents[1].joinpath("sorting_materials_v1.sql").read_text()
     for statement in ddl.split(";"):
