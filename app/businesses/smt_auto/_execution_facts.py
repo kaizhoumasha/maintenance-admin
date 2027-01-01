@@ -2,9 +2,42 @@
 
 from pydantic import ValidationError
 
+from app.businesses._components.sorting_task.contracts import PrepareAccepted
 from app.businesses._shared.exception_notify import ExceptionNotify, ExceptionNotifyResult
 from app.core.strict_json import canonical_digest
 from app.integrations.ecs_command.contracts import ResultEnvelope
+
+
+def accepted_prepare(task, requests):
+    original = [r for r in requests if r.task_id == task.task_id and r.purpose == "PREPARE"]
+    if len(original) != 1:
+        return False
+    request = original[0]
+    if (
+        request.operation != "sorting.task.prepare@v1"
+        or request.unresolved
+        or request.consumed_at_ms is None
+        or request.request_data != {"task_id": task.task_id, "workline_code": task.workline_code}
+        or not isinstance(request.response_snapshot, dict)
+    ):
+        return False
+    response = request.response_snapshot
+    try:
+        PrepareAccepted.parse(
+            response.get("http_status"), response.get("code"), response.get("data")
+        )
+    except (ValueError, TypeError):
+        return False
+    return True
+
+
+def plans_contiguous(task, inputs):
+    rows = [r for r in inputs if r.task_id == task.task_id and r.applied_plan_revision is not None]
+    return sorted(r.applied_plan_revision for r in rows) == list(
+        range(1, task.plan_revision + 1)
+    ) and all(
+        r.disposition == "APPLIED" and r.operation == "sorting.task.plan_delta@v1" for r in rows
+    )
 
 
 class NeedsExceptionHandling(Exception):

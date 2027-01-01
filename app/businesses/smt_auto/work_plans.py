@@ -1,5 +1,6 @@
 """Original direction work-plan intents; caller owns the AUTO transaction."""
 
+import logging
 from dataclasses import asdict
 
 from pydantic import ValidationError
@@ -26,6 +27,55 @@ from .models import (
 )
 from .roller_ports import RollerPorts, matching_arrival
 from .work_plan_contracts import DECISIONS, RackReady
+
+_BIN_RECHECK_MS = (10000, 30000, 60000, 120000, 300000)
+
+
+def _invalid_bin_ready(data):
+    if not isinstance(data, dict) or data.get("result") != "READY":
+        return False
+    try:
+        ready = DECISIONS["bin"].validate_python(data)
+    except (ValidationError, TypeError):
+        return True
+    return "size_inch" not in data or ready.size_inch <= 0 or ready.reel_thickness <= 0
+
+
+def recorded_bin_recheck(round_, response):
+    snapshot = round_.response_snapshot or {}
+    return (
+        round_.operation == "outbound.bin.work_plan@v1"
+        and round_.purpose == "WORK_PLAN"
+        and not round_.unresolved
+        and round_.consumed_at_ms is not None
+        and round_.response_recorded_at_ms == round_.wait_recorded_at_ms == round_.consumed_at_ms
+        and round_.retry_after_ms in _BIN_RECHECK_MS
+        and round_.next_eligible_at_ms == round_.consumed_at_ms + round_.retry_after_ms
+        and snapshot.get("timestamp") == response.response_timestamp
+        and snapshot.get("data") == response.response_data
+        and _invalid_bin_ready(response.response_data)
+    )
+
+
+async def _bin_recheck_delay(session, current):
+    # WMS WAIT does not spend or reset the local correction budget.
+    model = AutoOutboundDecisionRound
+    previous = await session.scalar(
+        select(model)
+        .where(
+            model.task_id == current.task_id,
+            model.stage_key == current.stage_key,
+            model.round_no < current.round_no,
+            model.response_snapshot["data"]["result"].as_string() == "READY",
+        )
+        .order_by(model.round_no.desc())
+        .limit(1)
+    )
+    if previous is None or previous.retry_after_ms is None:
+        return _BIN_RECHECK_MS[0]
+    if previous.retry_after_ms not in _BIN_RECHECK_MS[:-1]:
+        return None
+    return _BIN_RECHECK_MS[_BIN_RECHECK_MS.index(previous.retry_after_ms) + 1]
 
 
 async def outbound_locator_closed(
@@ -152,6 +202,17 @@ class WorkPlans:
             or (original.next_eligible_at_ms is not None and now_ms < original.next_eligible_at_ms)
         ):
             return original
+        if (
+            outbound
+            and original
+            and original.next_eligible_at_ms is not None
+            and (original.response_snapshot or {}).get("data", {}).get("result") == "READY"
+            and (
+                task.status != "EXECUTING"
+                or not await arrival_is_open(self.roller, session, subject)
+            )
+        ):
+            return None
         if normal and (
             original is None
             or task.status not in ("EXECUTING", "CANCELLED")
@@ -283,14 +344,16 @@ class WorkPlans:
         ):
             return round_
         data = result.response_data
-        try:
-            data = (
-                DECISIONS["inbound" if inbound else "bin"]
-                .validate_python(data)
-                .model_dump(exclude_defaults=True)
-            )
-        except (ValidationError, TypeError):
-            return round_
+        recheck = not inbound and _invalid_bin_ready(data)
+        if not recheck:
+            try:
+                data = (
+                    DECISIONS["inbound" if inbound else "bin"]
+                    .validate_python(data)
+                    .model_dump(exclude_defaults=True)
+                )
+            except (ValidationError, TypeError):
+                return round_
         if inbound and data["result"] == "READY":
             source = data["source"]
             if {
@@ -300,6 +363,7 @@ class WorkPlans:
                 return round_
         if (
             not inbound
+            and not recheck
             and data["result"] == "READY"
             and await outbound_locator_closed(
                 session,
@@ -338,10 +402,19 @@ class WorkPlans:
         round_.response_recorded_at_ms = now_ms
         round_.consumed_at_ms = now_ms
         round_.unresolved = False
-        if data["result"] == "WAIT":
-            round_.wait_recorded_at_ms = now_ms
-            round_.retry_after_ms = data["retry_after_ms"]
-            round_.next_eligible_at_ms = now_ms + data["retry_after_ms"]
+        if recheck or data["result"] == "WAIT":
+            delay = await _bin_recheck_delay(session, round_) if recheck else data["retry_after_ms"]
+            if delay is None:
+                subject.production_hold_reason = "INVALID_BIN_WORK_PLAN"
+                logging.getLogger(__name__).error(
+                    "Invalid outbound BIN plan retries exhausted task_id=%s round_id=%s",
+                    subject.task_id,
+                    round_.id,
+                )
+            else:
+                round_.wait_recorded_at_ms = now_ms
+                round_.retry_after_ms = delay
+                round_.next_eligible_at_ms = now_ms + delay
             if (
                 inbound
                 and expected["source_racks"] == []

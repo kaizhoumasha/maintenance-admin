@@ -262,7 +262,8 @@ async def test_pending_old_original_work_protects_handoff_and_blocked_input_scop
         )
     )
     await db.flush()
-    assert (await ports.facts(db, job_id=job))[0].state == "UNKNOWN"
+    demand, handoff = await ports.facts(db, job_id=job)
+    assert (demand.state, handoff.state) == ("CONTINUE", "BLOCKED")
 
 
 async def test_cancelled_other_task_work_does_not_block_current_handoff(rack_host):

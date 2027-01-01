@@ -574,7 +574,8 @@ class SmtAutoService(AutoTaskService):
                     return await self.prepare_next(session, work_line_id=line_id, now_ms=now_ms)
                 return "WAITING"
             if (task.status == "CANCELLED" and task.pending) or (
-                task.status == "PREPARING" and task.prepare_accepted_at_ms is None
+                task.status in ("PREPARING", "EXECUTING")
+                and (not task.prepare_accepted or task.prepare_accepted_at_ms is None)
             ):
                 await self.advance_prepare(session, task_id=record_id, now_ms=now_ms)
             if configured or task.status == "CANCELLED":
