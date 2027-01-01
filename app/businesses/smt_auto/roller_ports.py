@@ -295,6 +295,30 @@ class RollerPorts:
             member=work.inbound_snapshot,
         )
 
+    async def authorized_rescan(self, session, *, task_id, arrival_id):
+        """Only a newly dispatched member can separate an unassigned early scan."""
+        early = await session.scalar(
+            select(AutoBinWork).where(
+                AutoBinWork.task_id == task_id,
+                AutoBinWork.arrival_id == arrival_id,
+                AutoBinWork.status == "REVIEW",
+                AutoBinWork.production_hold_reason == "UNRESOLVED_BATCH",
+                AutoBinWork.release_command_code.is_(None),
+            )
+        )
+        member_id = (early.exception_basis or {}).get("pending_member_id") if early else None
+        if member_id is None:
+            return False
+        member = await session.get(AutoBinWork, member_id)
+        return bool(
+            member
+            and member.task_id == task_id
+            and member.bin_code == early.bin_code
+            and member.status == "PENDING"
+            and member.arrival_id is None
+            and await self._authorized(session, member)
+        )
+
     async def original_scan2_visit(self, session, *, task_id, bin_code):
         # A later plan for another face does not create a new visit. Only
         # an authorized reassignment of this BIN supersedes its prior passage.
@@ -332,6 +356,7 @@ class RollerPorts:
         current = await self.read_current_task(session, work_line_id=arrival.work_line_id)
         task = await session.get(AutoTask, current.task_id) if current.task_id else None
         reason = None
+        confirmation_id = None
         exception_basis = None
         member = None
         if task and current.is_valid and arrival.bin_code is not None:
@@ -369,6 +394,8 @@ class RollerPorts:
                 is not None
             ):
                 reason = "UNRESOLVED_BATCH"
+                if len(candidates) == 1 and candidates[0].status == "PENDING":
+                    exception_basis = {"pending_member_id": candidates[0].id}
         if arrival.bin_code is not None and member is None and reason is None:
             scope = (AutoBinWork.task_id == task.task_id,) if task and current.is_valid else ()
             originals = tuple(
@@ -379,6 +406,7 @@ class RollerPorts:
                         AutoBinWork.work_line_id == arrival.work_line_id,
                         AutoBinWork.bin_code == arrival.bin_code,
                         AutoBinWork.arrival_id.is_not(None),
+                        AutoBinWork.status != "SUPERSEDED",
                         AutoBinWork.release_consumed_at_ms.is_(None),
                         AutoBinWork.cancelled_at_ms.is_(None),
                     )
@@ -410,7 +438,16 @@ class RollerPorts:
             reason = "CONTEXT_NOT_READY"
         elif task is not None:
             if await self.confirmation_pending(session, task_id=task.task_id):
-                reason = "CONFIRMATION_PENDING"
+                confirmation_id = await session.scalar(
+                    select(AutoTaskRequest.operation_id).where(
+                        AutoTaskRequest.task_id == task.task_id,
+                        AutoTaskRequest.purpose == "COMPLETION",
+                        AutoTaskRequest.unresolved,
+                        AutoTaskRequest.requested_plan_revision == task.plan_revision,
+                    )
+                )
+                if confirmation_id is None:
+                    reason = "CONFIRMATION_PENDING"
         association = "TASK" if task else "EXCEPTION" if reason else "NO_TASK"
         if member is None or reason not in (None, "CONFIRMATION_PENDING"):
             member = AutoBinWork(
@@ -425,6 +462,26 @@ class RollerPorts:
                 association=association,
             )
             session.add(member)
+        if member.origin_kind == "RACK_BATCH" and member.status == "PENDING":
+            for early in await session.scalars(
+                select(AutoBinWork).where(
+                    AutoBinWork.task_id == member.task_id,
+                    AutoBinWork.work_line_id == arrival.work_line_id,
+                    AutoBinWork.device_code == arrival.device_code,
+                    AutoBinWork.raw_bin_code == arrival.raw_bin_code,
+                    AutoBinWork.status == "REVIEW",
+                    AutoBinWork.production_hold_reason == "UNRESOLVED_BATCH",
+                    AutoBinWork.release_command_code.is_(None),
+                    AutoBinWork.scanned_at < arrival.scanned_at,
+                    AutoBinWork.exception_basis["pending_member_id"].as_integer() == member.id,
+                )
+            ):
+                # Only resolve the observation. Its passage may still own a SCAN1 Result.
+                early.status, early.production_hold_reason = "SUPERSEDED", None
+                early.exception_basis = {
+                    **early.exception_basis,
+                    "superseded_by_arrival_id": arrival.arrival_id,
+                }
         member.arrival_id = arrival.arrival_id
         member.raw_bin_code, member.bin_code = arrival.raw_bin_code, arrival.bin_code
         member.device_code, member.scanned_at = arrival.device_code, arrival.scanned_at
@@ -434,6 +491,7 @@ class RollerPorts:
             member.production_hold_reason = None
             await session.flush()
             return arrival.arrival_id
+        member.confirmation_operation_id = confirmation_id
         member.pending = reason in (None, "CONFIRMATION_PENDING")
         member.status = "AT_SCAN2" if member.pending else "REVIEW"
         await session.flush()

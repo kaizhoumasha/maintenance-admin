@@ -328,3 +328,63 @@ async def test_prepare_reuses_operation_id_after_serialization_failure(auto_rece
     monkeypatch.setattr(flow.transactions.host, "prepare_next", interrupted)
     await start(flow)
     assert len(ids) == 2 and ids[0] == ids[1]
+
+
+@pytest.mark.parametrize("auto_receiver", ["postgres"], indirect=True)
+@pytest.mark.parametrize("gap", [False, True])
+async def test_missing_revision_blocks_confirmation_until_original_replay(auto_receiver, gap):
+    from app.businesses.smt_auto.task_flow import TaskFlow
+
+    f = auto_receiver
+    await start(f)
+    await f.accept_prepare()
+    assert await f.transactions.advance("PREPARE_RESULT", "task", now_ms=200) == "PREPARING"
+
+    def delta(v):
+        return f.message(
+            "plan_delta",
+            dict(task_id="task", plan_revision=v, added_source_racks=[dict(rack_id=f"S{v}")]),
+        )
+
+    assert (await f.deliver(delta(1))).status_code == 202
+    if gap:
+        third = delta(3)
+        assert (await f.deliver(third)).status_code == 409
+        _, row, _, _, _ = await snapshot(f, third)
+        assert (row.disposition, row.block_reason) == ("BLOCKED", "MISSING_REVISION")
+    cancel = f.message(
+        "cancel",
+        dict(
+            task_id="task",
+            cancel_scope="PLAN_MEMBERS",
+            source_racks=[dict(plan_revision=1, rack_id="S1")],
+        ),
+    )
+    assert (await f.deliver(cancel)).status_code == 202
+    flow = TaskFlow(f.transactions.host.wms)
+    async with f.factory.begin() as s:
+        state = await flow.advance(s, task_id="task", now_ms=300)
+        sent = await s.scalar(
+            select(AutoTaskRequest).where(AutoTaskRequest.purpose == "COMPLETION")
+        )
+        assert state == ("WAITING" if gap else "CONFIRMING")
+        assert (sent is None) == gap
+    if gap:
+        assert (await f.deliver(delta(2))).status_code == 202
+        assert (await f.deliver(third)).status_code == 202
+        assert (await snapshot(f, third))[0].plan_revision == 3
+        cancel = f.message(
+            "cancel",
+            dict(
+                task_id="task",
+                cancel_scope="PLAN_MEMBERS",
+                source_racks=[dict(plan_revision=v, rack_id=f"S{v}") for v in (2, 3)],
+            ),
+        )
+        assert (await f.deliver(cancel)).status_code == 202
+        async with f.factory.begin() as session:
+            assert await flow.advance(session, task_id="task", now_ms=400) == "CONFIRMING"
+            sent = await session.scalar(
+                select(AutoTaskRequest).where(AutoTaskRequest.purpose == "COMPLETION")
+            )
+            assert sent.requested_plan_revision == 3

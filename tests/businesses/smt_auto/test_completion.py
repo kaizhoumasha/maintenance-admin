@@ -1647,3 +1647,223 @@ async def test_force_close_drains_prepare_before_archive(s5_roller, late):
             now_ms=last + RETENTION_MS + 10,
             archive_ticket="proof",
         )
+
+
+@pytest.mark.parametrize("direction_host", ["sqlite", "postgres"], indirect=True)
+@pytest.mark.parametrize("confirmation_first", [False, True])
+async def test_confirmation_arrival_asks_once_and_returns_independently(
+    s5_roller, confirmation_first
+):
+    from app.businesses.smt_auto.models import AutoOutboundDecisionRound
+    from app.businesses.smt_auto.task_flow import TaskFlow
+    from app.businesses.smt_auto.task_service import AutoTaskService
+
+    host = s5_roller
+    await empty_task(host)
+    flow = TaskFlow(
+        host.requests, roller=host.roller, dispatch=host.dispatch, work_plans=host.work_plans
+    )
+    service = AutoTaskService(roller=host.roller, wms=host.requests)
+    original = await terminal_bin(host, flow)
+    async with host.factory.begin() as session:
+        session.add(
+            AutoTask(
+                task_id="next",
+                business_type="outbound",
+                work_line_id=1,
+                workline_code="LINE",
+                issued_operation_id="issued2",
+                issued_timestamp=2,
+                issued_data={},
+                status="QUEUED",
+                dispatch_sequence=2,
+            )
+        )
+        assert await flow.advance(session, task_id="t", now_ms=140) == "CONFIRMING"
+    assert (await host.result(original.release_command_code)).status_code == 200
+    async with host.factory.begin() as session:
+        assert (
+            await flow.consume_release(
+                session, work_line_id=1, arrival_id=original.arrival_id, now_ms=150
+            )
+            == "RELEASED"
+        )
+    late = await host.scan(timestamp=155, bin_code="A000000002-C")
+    await host.scan(timestamp=156, bin_code="A000000002-C")
+    async with host.factory.begin() as session:
+        plan = (
+            await session.scalars(
+                select(AutoOutboundDecisionRound).where(
+                    AutoOutboundDecisionRound.bin_work_id == late.id
+                )
+            )
+        ).one()
+        assert plan.request_data == {"task_id": "t", "bin_code": "A000000002", "scanned_at": 155}
+        assert late.release_command_code is None
+    await complete_result(host, {"result": "COMPLETED"})
+    if confirmation_first:
+        async with host.factory.begin() as session:
+            assert await flow.advance(session, task_id="t", now_ms=160) == "COMPLETED"
+    await complete_result(host, {"result": "NO_WORK"})
+    async with host.factory.begin() as session:
+        await host.work_plans.consume_bin(
+            session, work_line_id=1, arrival_id=late.arrival_id, now_ms=170
+        )
+        assert (
+            await flow.start_release(
+                session, work_line_id=1, arrival_id=late.arrival_id, now_ms=171
+            )
+            == "RELEASING"
+        )
+        work = await session.get(AutoBinWork, late.id)
+        command = work.release_command_code
+        assert command and work.terminal_basis["kind"] == "NO_WORK"
+        assert await flow.advance(session, task_id="t", now_ms=180) == "COMPLETED"
+        assert await service.prepare_next(session, work_line_id=1, now_ms=185) == "next"
+        assert (
+            await flow.retention_basis(session, await session.get(AutoTask, "t"), now_ms=186)
+            is None
+        )
+    assert (await host.result(command)).status_code == 200
+    async with host.factory.begin() as session:
+        assert (
+            await flow.consume_release(
+                session, work_line_id=1, arrival_id=late.arrival_id, now_ms=190
+            )
+            == "RELEASED"
+        )
+        work = await session.get(AutoBinWork, late.id)
+        assert work.task_id == "t" and work.status == "COMPLETED" and not work.pending
+        task = await session.get(AutoTask, "t")
+        assert await flow.retention_basis(session, task, now_ms=191) == task.confirmation_basis
+        assert (
+            await session.scalar(
+                select(func.count())
+                .select_from(AutoTaskRequest)
+                .where(AutoTaskRequest.purpose == "COMPLETION")
+            )
+            == 1
+        )
+
+
+@pytest.mark.parametrize("direction_host", ["sqlite", "postgres"], indirect=True)
+@pytest.mark.parametrize("with_scan1", [False, True])
+async def test_authorized_rescan_supersedes_early_observation_once(s5_roller, with_scan1):
+    from app.businesses.smt_auto.models import AutoOutboundDecisionRound
+
+    host = s5_roller
+    await completed_supply(host, count=1, delivered=False)
+    if with_scan1:
+        await host.scan(point="SCAN1", timestamp=103, bin_code="A000000001-B")
+    early = await host.scan(timestamp=105)
+    assert early.production_hold_reason == "UNRESOLVED_BATCH"
+    await host.scan(timestamp=106)
+    async with host.factory.begin() as session:
+        assert not await session.scalar(select(AutoOutboundDecisionRound))
+        face_id = await session.scalar(select(host.roller.tables["face_work"].c.id))
+        await host.roller.repository(1).update(
+            session,
+            "face_work",
+            face_id,
+            phase="FEED_MOVE",
+            step_id="step",
+            current_transport_task_id="move",
+            current_client_request_id="client",
+        )
+    work = await host.scan(timestamp=110)
+    await host.scan(timestamp=111)
+    async with host.factory.begin() as session:
+        plan = (await session.scalars(select(AutoOutboundDecisionRound))).one()
+        assert work.origin_kind == "RACK_BATCH" and plan.bin_work_id == work.id
+        assert plan.request_data["scanned_at"] == 110
+        old = await session.get(AutoBinWork, early.id)
+        if with_scan1:
+            assert early.arrival_id in await host.roller.pending_snapshot_ids(
+                session, kind="PASSAGE"
+            )
+        assert old.status == "SUPERSEDED" and old.release_command_code is None
+        assert old.exception_basis["superseded_by_arrival_id"] == work.arrival_id
+        assert (await host.roller.original_arrival(session, early.arrival_id))["scanned_at"] == 105
+
+
+@pytest.mark.parametrize("direction_host", ["sqlite", "postgres"], indirect=True)
+async def test_review_projection_is_task_scoped_and_clears_after_resolution(s5_roller):
+    from app.businesses.smt_auto.task_service import AutoTaskService
+
+    host = s5_roller
+    await completed_supply(host, count=1, delivered=False)
+    service = AutoTaskService()
+    early = await host.scan(timestamp=105)
+    async with host.factory.begin() as session:
+        assert await service.task_review(session, task_id="t") == dict(
+            review_required=True, review_reason="UNRESOLVED_BATCH"
+        )
+        assert await service.task_review(session, task_id="other") == dict(
+            review_required=False, review_reason=None
+        )
+        work = await session.get(AutoBinWork, early.id)
+        work.status = "SUPERSEDED"
+        await session.flush()
+        assert await service.task_review(session, task_id="t") == dict(
+            review_required=False, review_reason=None
+        )
+
+
+@pytest.mark.parametrize("closed", [False, True])
+async def test_confirmation_arrival_ready_never_grants_pick_after_task_completion(
+    s5_roller, closed
+):
+    from app.businesses.smt_auto.models import AutoOutboundPlate
+    from app.businesses.smt_auto.task_flow import TaskFlow
+    from app.businesses.smt_auto.task_service import AutoTaskService
+
+    host = s5_roller
+    await empty_task(host)
+    flow = TaskFlow(
+        host.requests, roller=host.roller, dispatch=host.dispatch, work_plans=host.work_plans
+    )
+    async with host.factory.begin() as session:
+        assert await flow.advance(session, task_id="t", now_ms=100) == "CONFIRMING"
+    work = await host.scan(timestamp=110)
+    decision = (
+        {"result": "COMPLETED"}
+        if closed
+        else {"result": "BUSINESS_IN_PROGRESS", "retry_after_ms": 1000}
+    )
+    await complete_result(host, decision)
+    await complete_result(
+        host,
+        dict(
+            result="READY",
+            cell_id="C1",
+            cell_index=1,
+            bin_type=8,
+            reel_layer=2,
+            reel_thickness=15.3,
+            size_inch=7,
+            reel_diameter=179,
+        ),
+    )
+    async with host.factory.begin() as session:
+        await host.work_plans.consume_bin(
+            session, work_line_id=1, arrival_id=work.arrival_id, now_ms=130
+        )
+        assert await session.scalar(select(AutoOutboundPlate)) is None
+        assert await flow.advance(session, task_id="t", now_ms=135) == decision["result"]
+        await host.work_plans.consume_bin(
+            session, work_line_id=1, arrival_id=work.arrival_id, now_ms=136
+        )
+        plate = await session.scalar(select(AutoOutboundPlate))
+        if closed:
+            assert plate is None
+            assert (await AutoTaskService().task_review(session, task_id="t"))[
+                "review_reason"
+            ] == "UNEXPECTED_RETURN_READY"
+            assert (
+                await flow.start_release(
+                    session, work_line_id=1, arrival_id=work.arrival_id, now_ms=140
+                )
+                == "WAITING"
+            )
+        else:
+            assert plate is not None and plate.bin_work_id == work.id

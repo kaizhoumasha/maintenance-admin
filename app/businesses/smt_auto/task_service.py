@@ -5,7 +5,7 @@ import json
 from dataclasses import asdict
 from datetime import UTC, datetime
 
-from sqlalchemy import select
+from sqlalchemy import func, literal, select
 
 from app.businesses._components.bin_roller.ports import SourceFaceRef, SupplyChange
 from app.businesses._components.bin_roller.service import BinRoller
@@ -24,7 +24,7 @@ from ._execution_facts import accepted_prepare
 from .archive import archive_guard
 from .intent import intent_id
 from .material_cancel import stop_materials
-from .material_models import SortingDecisionRound, SortingRack, TargetRack
+from .material_models import SortingDecisionRound, SortingMaterial, SortingRack, TargetRack
 from .models import (
     AutoBinWork,
     AutoInboundSourceMember,
@@ -52,6 +52,33 @@ class AutoTaskService:
         self.wms = wms
         # The unassembled S1 foundation does not deliver supply; S6 must inject its roller.
         self.roller = roller
+
+    async def task_review(self, session, *, task_id: str) -> dict:
+        """Read the first outstanding reason without updating the shared task row."""
+        reasons = []
+        for model, status, reason in (
+            (
+                SortingMaterial,
+                SortingMaterial.business_status,
+                func.coalesce(SortingMaterial.review_reason, "MATERIAL_REVIEW"),
+            ),
+            (
+                AutoBinWork,
+                AutoBinWork.status,
+                func.coalesce(AutoBinWork.production_hold_reason, "BIN_REVIEW"),
+            ),
+            (SortingRack, SortingRack.status, literal("RACK_REVIEW")),
+        ):
+            reasons.append(
+                select(reason)
+                .select_from(model)
+                .where(model.task_id == task_id, status == "REVIEW")
+                .order_by(model.id)
+                .limit(1)
+                .scalar_subquery()
+            )
+        reason = await session.scalar(select(func.coalesce(*reasons)))
+        return {"review_required": reason is not None, "review_reason": reason}
 
     async def archive_guard(self, ctx, payload):
         return await archive_guard(ctx, payload)

@@ -153,9 +153,13 @@ class WorkPlans:
             return None
         task = await session.get(AutoTask, subject.task_id)
         line = await session.get(WorkLine, work_line_id)
+        returning = subject.confirmation_operation_id is not None
         if (
             task is None
-            or task.status not in ("PREPARING", "EXECUTING")
+            or (
+                task.status not in ("PREPARING", "EXECUTING")
+                and not (returning and task.status == "COMPLETED")
+            )
             or line is None
             or task.work_line_id != work_line_id
             or subject.business_type != task.business_type
@@ -235,7 +239,7 @@ class WorkPlans:
             or not await arrival_is_open(self.roller, session, subject)
         ):
             return None
-        if original is None:
+        if original is None and not returning:
             current = await RollerPorts().read_current_task(session, work_line_id=work_line_id)
             if current.task_id != task.task_id or not current.is_valid:
                 return None
@@ -334,6 +338,7 @@ class WorkPlans:
         if not round_.unresolved:
             if (
                 inbound
+                and subject.confirmation_operation_id is None
                 and subject.terminal_basis is None
                 and round_.request_data.get("source_racks") == []
                 and (round_.response_snapshot or {}).get("data", {}).get("result") == "WAIT"
@@ -373,6 +378,15 @@ class WorkPlans:
         ):
             return round_
         data = result.response_data
+        if (
+            subject.confirmation_operation_id
+            and isinstance(data, dict)
+            and data.get("result") == "READY"
+        ):
+            # A nonterminal confirmation may still return this BIN to normal processing.
+            task = await session.get(AutoTask, subject.task_id)
+            if task.status in ("PREPARING", "EXECUTING"):
+                return round_
         recheck = not inbound and _invalid_bin_ready(data)
         if drain_only and recheck:
             return round_
@@ -448,6 +462,11 @@ class WorkPlans:
                 subject.release_command_code and subject.release_consumed_at_ms is None
             )
             return round_
+        if subject.confirmation_operation_id and data["result"] == "READY":
+            # A late return must never generate a new PICK under a closing task.
+            subject.production_hold_reason = "UNEXPECTED_RETURN_READY"
+            subject.status, subject.pending = "REVIEW", False
+            return round_
         if recheck or data["result"] == "WAIT":
             delay = await _bin_recheck_delay(session, round_) if recheck else data["retry_after_ms"]
             if delay is None:
@@ -463,6 +482,7 @@ class WorkPlans:
                 round_.next_eligible_at_ms = now_ms + delay
             if (
                 inbound
+                and subject.confirmation_operation_id is None
                 and expected["source_racks"] == []
                 and await self._last_inbound_source_wait_ready(session, subject)
             ):

@@ -139,7 +139,7 @@ def _last_consumption(task, details):
             work.work_line_id != task.work_line_id
             or work.association != "TASK"
             or work.pending
-            or work.status not in _TERMINAL
+            or work.status not in (*_TERMINAL, "SUPERSEDED")
             or work.production_hold_reason is not None
             or (work.release_command_code and work.release_consumed_at_ms is None)
         ):

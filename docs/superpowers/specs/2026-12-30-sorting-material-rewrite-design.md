@@ -178,7 +178,7 @@ JSON 只用于以下内容。
 - task 级取消允许发送一次 `sorting.task.completion_confirm@v1` 作为任务级收口请求。该请求是取消后的业务对账事实，不是新的物理动作。
 - 已创建的 ECS command、Result、WMS response 和 movement report 必须继续按原 identity 消费和记录。
 - 取消不把未完成物理动作改写为 `COMPLETED`，也不删除证据。
-- 没有未决外部义务时，物料可以以 `CANCELLED` 收口。若已有完整正常完成证据，则以 `COMPLETED` 收口并保留父级取消标记。证据冲突或缺失时，物料或成员进入 `REVIEW`，task 本身保持 `review_required=true`，不新增 `REVIEW` task status。
+- 没有未决外部义务时，物料可以以 `CANCELLED` 收口。若已有完整正常完成证据，则以 `COMPLETED` 收口并保留父级取消标记。证据冲突或缺失时，物料或成员进入 `REVIEW`，任务复核查询返回 `review_required=true`，不新增 `REVIEW` task status。
 - 取消后的对账责任由 WMS 负责，WES 不因对账未完成卡住后续任务编排。
 
 ## 6. 目标数据模型
@@ -212,8 +212,6 @@ JSON 只用于以下内容。
 | `not_before_ms` | bigint | 是 | WMS 允许开始执行的最早时间 |
 | `prepare_accepted_at_ms` | bigint | 是 | prepare 成功事实时间 |
 | `confirmation_next_check_at_ms` | bigint | 是 | completion confirm 下一次检查时间 |
-| `review_required` | boolean | 否 | 是否存在需要人工审查的冲突 |
-| `review_reason` | varchar(128) | 是 | 审查原因 |
 | `cancelled_at_ms` | bigint | 是 | 取消事实时间 |
 | `cancel_operation_id` | varchar(200) | 是 | 最近一次 task 级取消 identity |
 | `cancel_basis` | jsonb | 是 | 取消来源、operation、message 和原始快照引用 |
@@ -223,7 +221,7 @@ JSON 只用于以下内容。
 | `pending` | boolean | 否 | 是否仍有需要轮询的业务义务 |
 | `next_check_at_ms` | bigint | 是 | 下一次公平检查时间 |
 
-约束如下。`plan_revision >= 0`。AUTO 和 MANUAL 共用 task identity、工作线执行槽和 task callback 路由，但只有 AUTO 使用本 SPEC 的 `sorting_materials`。任务只有在所有本 owner 的 rack、BIN、material、必需 report 和 WMS completion confirm 都处于终态，且没有未消费平台证据时才允许 `COMPLETED`。`CANCELLED` 不表示物理动作完成。
+约束如下。`plan_revision >= 0`。AUTO 和 MANUAL 共用 task identity、工作线执行槽和 task callback 路由，但只有 AUTO 使用本 SPEC 的 `sorting_materials`。任务完成要求原确认范围内的 rack、BIN、material、必需 report 和 WMS completion confirm 全部收口。第 9.5 节定义的确认期间独立退箱不占用任务执行槽。`CANCELLED` 不表示物理动作完成。
 
 索引如下。
 
@@ -231,6 +229,8 @@ JSON 只用于以下内容。
 - `(status, pending, next_check_at_ms)`
 - `(task_type, business_type, plan_revision)`
 - `(work_line_id, status, dispatch_sequence, issued_operation_id)`
+
+任务复核由 `AutoTaskService.task_review(session, task_id=...)` 按需查询。一次只读查询按任务号查找状态为 `REVIEW` 的物料、BIN、货架，按上述顺序和各自主键升序返回首个原因。物料使用 `review_reason`，BIN 使用 `production_hold_reason`，没有具体原因时分别返回 `MATERIAL_REVIEW`、`BIN_REVIEW`、`RACK_REVIEW`。存在待复核明细时 `review_required=true`，全部解除后返回 `false` 和空原因。两个字段均为查询结果，不增加任务状态或逐盘更新任务主表。
 
 ### 6.2 `sorting_task_inputs`
 
@@ -378,7 +378,8 @@ JSON 只用于以下内容。
 | `inbound_batch_operation_id` | varchar(200) | 否 | 原批次 operation identity |
 | `inbound_snapshot` | jsonb | 否 | 原始 member 及批次快照 |
 | `arrival_snapshot` | jsonb | 否 | BinRoller passage 和 SCAN2 arrival 快照 |
-| `status` | enum | 否 | `PENDING`、`AT_SCAN2`、`COMPLETED`、`CANCELLED`、`REVIEW` |
+| `status` | enum | 否 | `PENDING`、`AT_SCAN2`、`COMPLETED`、`CANCELLED`、`REVIEW`、`SUPERSEDED` |
+| `confirmation_operation_id` | varchar(200) | 是 | 仅确认期间独立退箱关联的原 completion_confirm 身份，内部使用 |
 | `scan2_release_ref` | varchar(200) | 是 | SCAN2 release 的 ECS/业务证据引用 |
 | `scan2_release_command_code` | varchar(200) | 是 | 原 release command identity |
 | `scan2_release_result_snapshot` | jsonb | 是 | 原始 release Result 快照 |
@@ -392,7 +393,7 @@ JSON 只用于以下内容。
 
 唯一约束如下。`UNIQUE(work_line_id, arrival_id)` 保证物理 arrival 幂等。已关联 task 的 BIN 另有部分唯一约束 `UNIQUE(task_id, plan_revision, bin_code)` 和 `UNIQUE(task_id, plan_revision, bin_member_ref)`，防止同一计划版本重复创建 BIN member。
 
-约束要求 `association=TASK` 时 `task_id`、`plan_revision`、`sorting_rack_id`、`bin_member_ref` 和 `bin_code` 都非空。`NO_TASK`、`EXCEPTION` 只记录物理 arrival 和异常依据，不得被物料流程当作 WMS BIN member。
+任务内有效 BIN 按 `task_id`、`plan_revision` 和 `bin_code` 唯一确定。仅 `RACK_BATCH` 还要求 `sorting_rack_id`、`bin_member_ref` 和原批次依据。直接到位的 `DIRECT_BIN` 不构造货架身份。`NO_TASK`、`EXCEPTION` 只记录物理 arrival 和异常依据，不得被物料流程当作 WMS BIN member。
 
 索引如下。
 
@@ -402,7 +403,7 @@ JSON 只用于以下内容。
 
 状态规则如下。
 
-- 写入时必须能通过 `sorting_rack_id`、`inbound_batch_operation_id` 和 member 的 `source_locator` 证明 BIN 属于当前货架面。物理 arrival 关联通过 `arrival_id` 和 BinRoller 原始记录证明，不能按箱码或时间猜测。
+- 写入 `RACK_BATCH` 时必须能通过 `sorting_rack_id`、`inbound_batch_operation_id` 和 member 的 `source_locator` 证明 BIN 属于当前货架面。物理 arrival 关联通过 `arrival_id` 和 BinRoller 原始记录证明，不能按箱码或时间猜测。
 - SCAN2 release 的原成功结果被消费后，在同一事务写 `scan2_release_result_snapshot`、`scan2_release_consumed_at_ms`、`status=COMPLETED`、`scan2_released_at_ms` 和 `completion_basis`。只有写入消费时间才算业务已消费，收到 ACK 或创建 command 不算完成。
 - SCAN3/SCAN4 不更新为未完成，也不创建新的 BIN member。
 - 取消只写取消事实，不清除原批次或 SCAN2 证据。
@@ -801,7 +802,10 @@ PENDING -> CONFLICT -> REVIEW
 PENDING -> AT_SCAN2 -> COMPLETED
 PENDING/AT_SCAN2 -> CANCELLED
 任何状态 -> REVIEW 仅限关联或证据冲突
+早扫观察 REVIEW -> SUPERSEDED 仅限同一原始成员取得投送授权并重新扫码
 ```
+
+未投送的早扫保留原回调和到位证据。只有早扫已唯一指向一个待投送成员、同任务同线同设备同码发生更新的扫码、且原批次清单和实际投送游标或已登记搬运指令能证明授权时，才受理新扫码并关联原成员。早扫记录保存新到位引用，以 `SUPERSEDED` 退出复核，不伪造取消或 ECS 放行。原通行记录仍可消费尚未到达的 SCAN1 Result。未获授权的重复扫码仍幂等，冲突继续复核。
 
 SCAN2 release 的成功消费是唯一的 BIN 业务完成转换。SCAN3/SCAN4 只能写独立退箱证据。
 
@@ -848,7 +852,16 @@ SCAN2 release 的成功消费是唯一的 BIN 业务完成转换。SCAN3/SCAN4 �
 
 现场行为不改变正式报文约定。未收到有效响应时不能推定成功，原响应出现不同的已定义分支时仍按协议消费。
 
-原生产终局和唯一 SCAN2 放行意图已同事务保存，且其他前置满足时，即可登记 `sorting.task.completion_confirm`。WMS 返回 COMPLETED 后保存原响应、身份和首次记录时间。只要任一必要的直接执行义务仍未闭合，任务保持 EXECUTING，继续复核同一份确认，禁止重发。复核发现同一身份的响应与首次记录不一致时保留原快照并返回冲突。所有应放行 BIN 必须消费严格匹配、无 hold、无需对账的原成功 Result 才能完成本地任务。SCAN3/4 退箱独立推进。
+原生产终局和唯一 SCAN2 放行意图已同事务保存，且其他前置满足时，即可登记 `sorting.task.completion_confirm`。WMS 返回 COMPLETED 后保存原响应、身份和首次记录时间。只要任一必要的直接执行义务仍未闭合，任务保持 EXECUTING，继续复核同一份确认，禁止重发。复核发现同一身份的响应与首次记录不一致时保留原快照并返回冲突。原确认范围内的应放行 BIN 必须消费严格匹配、无 hold、无需对账的原成功 Result 才能完成本地任务。SCAN3/4 退箱独立推进。
+
+登记确认和复核成功响应时，检查本任务高于已应用版本的 `BLOCKED plan_delta`。仍待重验的 `MISSING_REVISION`、`PREPARE_PENDING` 和 `WORKLINE_DISABLED` 都阻止收尾。WMS 补齐缺版并沿原身份重报后重新判定。已应用、被覆盖、重复或确定拒绝的输入不产生额外等待。
+
+确认期间同版新到且尚未申请首轮 WORK_PLAN 的有效 BIN 按以下规则处理，覆盖原接口文档 §3.7.3 中该类 BIN 暂缓首问的时序。操作名称、字段和报文类型保持不变。
+
+1. 保存原任务与未决确认身份，按方向正常登记一次 `outbound.bin.work_plan@v1` 或 `putaway.work_plan@v1`。重复扫码复用原到位。缺少有效投送依据、不同版本、取消或无效扫码仍按原限制处理。
+2. 只在收到真实有效的 `NO_WORK` 后，按原到位身份下发唯一 SCAN2 放行。原成功 Result 被消费后标记该 BIN 完成，SCAN3/4 独立退箱。不凭 WMS 任务成功推断 NO_WORK 或 ECS 成功。
+3. 原确认成功后，这些独立 BIN 的 WORK_PLAN、放行和退箱可继续在原 task_id 下推进，不改变原确认依据，不阻塞下一任务。旧任务归档仍须核验原始决定和放行结果。不得将旧箱改绑新任务。等待响应或 WAIT 遵守原决策重试规则。
+4. 如出现意外 READY，确认未决时暂缓使用该授权。已确认收尾则登记 `UNEXPECTED_RETURN_READY` 供复核，不发 PICK 或虚构退箱。收到有效非终局确认则退出独立退箱范围，按原协议恢复。其他已授权执行义务和更高版本仍受原复核条件约束。
 
 ## 10. 父级取消和在途证据
 
@@ -889,6 +902,8 @@ SMT-AUTO 按原 task_id、成员版本和选择器停止受影响对象的新增
 `40001` 包括 commit 阶段都必须在新的 session 中完整重试，最多三次。重试必须保留原 operation、operation_id、call_key、command_code 和 outbox identity，并使用有限指数退避和随机抖动，退避上限由运行时配置固定，不能无限等待或现场重建身份。`55P03` 表示短时物理资源繁忙，不是业务失败。捕获后必须回滚当前事务、保留 `pending`，有重试时间字段的主体按实际争用时间写入带抖动的 `next_check_at_ms`。共享货架和滚筒组件没有该字段时，Celery 只为原候选写入短期 Redis 退避标记，Redis 不可用时仍由下一轮数据库扫描恢复。不能把 task、material 或证据置为 `FAILED`，也不能在同一会话继续执行。
 
 新业务必须通过 `BinRoller` 和 `RackDispatch` 的公开 port 读写物理事实，不直接查询或写组件内部表。ECS 负责设备、货架和传输安全锁，WES 只登记业务授权和证据引用。
+
+同格预取已 READY 后，前盘决定 CLOSE 时，先核对同一任务、BIN 和格位。仅对尚未登记 PICK 的相关预取物料及其授权轮次依次使用 NOWAIT 加锁，复核原授权、格位、PICK 与撤回状态后再写。遇锁冲突整事务回滚，按现有候选退避。不同格位不扩大锁范围，已发 PICK 继续消费原结果。
 
 ### 11.0.1 任务级隔离和候选扫描
 

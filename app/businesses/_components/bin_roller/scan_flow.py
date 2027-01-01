@@ -123,6 +123,19 @@ async def accept_scan(roller, ctx: EcsEventContext, payload: ScanCompletedData):
     ):
         # A confirmed new WMS task starts independently; the original passage is never reparented.
         same = False
+    if (
+        same
+        and point == "SCAN2"
+        and previous is not None
+        and current.is_valid
+        and previous["scope_kind"] == "TASK"
+        and previous["scope_id"] == current.task_id
+        and previous["release_command_code"] is None
+        and ctx.timestamp > previous_event.envelope["timestamp"]
+    ):
+        rescan = getattr(roller.production, "authorized_rescan", None)
+        if rescan and await rescan(ctx.session, task_id=current.task_id, arrival_id=previous["id"]):
+            same = False
     if same and previous is not None:
         code = previous["release_command_code" if point == "SCAN2" else prefix + "_command_code"]
         view = await get_scan_result(roller, ctx.session, code)

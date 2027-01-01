@@ -1451,6 +1451,19 @@ class Outbound:
             )
         )
         if child and child.source_locator == plate.source_locator:
+            # The current plate lock does not cover the prefetched plate or its grant.
+            # Acquire both before any mutation can autoflush under the workline lock.
+            await session.refresh(child, with_for_update={"nowait": True})
+            await session.refresh(grant, with_for_update={"nowait": True})
+            if (
+                child.pick_command_code is not None
+                or child.parent_cancelled_at_ms is not None
+                or child.grant_round_id != grant.id
+                or child.source_locator != plate.source_locator
+                or not grant.normal_continuation
+                or grant.unresolved
+            ):
+                return
             grant.error_code = "SOURCE_CLOSED"
             child.parent_cancelled_at_ms = now_ms
             child.parent_cancel_basis = {

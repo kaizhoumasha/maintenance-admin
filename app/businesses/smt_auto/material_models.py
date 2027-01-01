@@ -171,7 +171,7 @@ class SortingBin(Base):
             "origin_kind IN ('RACK_BATCH','DIRECT_BIN')", name="sorting_bins_origin_kind"
         ),
         CheckConstraint(
-            "status IN ('PENDING','AT_SCAN2','COMPLETED','CANCELLED','REVIEW')",
+            "status IN ('PENDING','AT_SCAN2','COMPLETED','CANCELLED','REVIEW','SUPERSEDED')",
             name="sorting_bins_status",
         ),
         UniqueConstraint("sorting_bin_id", "task_id"),
@@ -254,6 +254,7 @@ class SortingBin(Base):
 
     business_type: Mapped[str | None] = mapped_column(String(20))
     production_hold_reason: Mapped[str | None] = mapped_column(String(100))
+    confirmation_operation_id: Mapped[str | None] = mapped_column(String(200))
     exception_basis: Mapped[dict | None] = mapped_column(_snapshot())
     terminal_basis: Mapped[dict | None] = mapped_column(_snapshot())
     terminal_at_ms: Mapped[int | None] = mapped_column(BigInteger)

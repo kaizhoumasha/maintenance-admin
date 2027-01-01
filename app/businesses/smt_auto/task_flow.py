@@ -161,6 +161,8 @@ class TaskFlow:
         for row in rows:
             if arrival_id is not None and row.arrival_id != arrival_id:
                 continue
+            if row.status == "SUPERSEDED":
+                continue
             if row.cancelled_at_ms is not None and not row.release_command_code:
                 continue
             if not await self._bin_terminal(
@@ -458,21 +460,34 @@ class TaskFlow:
             return None
         return await self._obligation_basis(session, task, now_ms)
 
-    async def _obligation_basis(self, session, task, now_ms):
+    async def _confirmation_returns(self, session, task, request):
+        # Only new SCAN2 visits admitted under this exact confirmation are independent.
+        return frozenset(
+            await session.scalars(
+                select(AutoBinWork.id).where(
+                    AutoBinWork.task_id == task.task_id,
+                    AutoBinWork.confirmation_operation_id == request.operation_id,
+                    AutoBinWork.association == "TASK",
+                    AutoBinWork.arrival_id.is_not(None),
+                )
+            )
+        )
+
+    async def _obligation_basis(self, session, task, now_ms, returns=frozenset()):
         timing = session.info.get("auto_lock_timing")
         started = perf_counter()
         if timing is not None:
             timing["task_id"] = task.task_id
             timing.setdefault("plate_check_count", 0)
         try:
-            return await self._check_obligations(session, task, now_ms, timing)
+            return await self._check_obligations(session, task, now_ms, timing, returns)
         finally:
             if timing is not None:
                 timing["completion_check_ms"] = (
                     timing.get("completion_check_ms", 0) + (perf_counter() - started) * 1000
                 )
 
-    async def _check_obligations(self, session, task, now_ms, timing):
+    async def _check_obligations(self, session, task, now_ms, timing, returns):
         if not await RollerPorts.prepared(session, task):
             return None
         inputs = tuple(
@@ -480,12 +495,21 @@ class TaskFlow:
                 select(AutoTaskInput)
                 .where(
                     AutoTaskInput.task_id == task.task_id,
-                    AutoTaskInput.disposition != "BLOCKED",
+                    (AutoTaskInput.disposition != "BLOCKED")
+                    | (
+                        (AutoTaskInput.operation == "sorting.task.plan_delta@v1")
+                        & AutoTaskInput.block_reason.in_(
+                            ("MISSING_REVISION", "PREPARE_PENDING", "WORKLINE_DISABLED")
+                        )
+                        & (AutoTaskInput.requested_revision > task.plan_revision)
+                    ),
                 )
                 .order_by(AutoTaskInput.id)
             )
         )
-        if not plans_contiguous(task, inputs):
+        if any(row.disposition == "BLOCKED" for row in inputs) or not plans_contiguous(
+            task, inputs
+        ):
             return None
         if (
             task.plan_revision == 0
@@ -528,6 +552,14 @@ class TaskFlow:
                 & AutoInboundPlate.final_decision_round_id.is_(None),
             ),
         ):
+            if model is AutoBinWork:
+                blocker &= AutoBinWork.status != "SUPERSEDED"
+                if returns:
+                    blocker &= AutoBinWork.id.not_in(returns)
+            elif returns and model in (AutoInboundDecisionRound, AutoOutboundDecisionRound):
+                blocker = blocker & (
+                    model.bin_work_id.is_(None) | model.bin_work_id.not_in(returns)
+                )
             if (
                 await session.scalar(
                     select(model.id).where(model.task_id == task.task_id, blocker).limit(1)
@@ -753,6 +785,8 @@ class TaskFlow:
             )
             .order_by(AutoBinWork.id)
         ):
+            if work.status == "SUPERSEDED" or work.id in returns:
+                continue
             if work.status == "CANCELLED" and not work.release_command_code:
                 member = cancelled_faces.get(work.sorting_rack_id)
                 if (
@@ -831,6 +865,12 @@ class TaskFlow:
                 await session.scalars(select(model).where(model.task_id == task.task_id))
             )
             for round_ in rounds:
+                if (
+                    round_.bin_work_id in returns
+                    and round_.purpose == "WORK_PLAN"
+                    and round_.plate_id is None
+                ):
+                    continue
                 if round_.unresolved:
                     return None
                 if model is AutoInboundDecisionRound and round_.plate_id is not None:
@@ -866,7 +906,7 @@ class TaskFlow:
             return legacy
         return basis
 
-    async def _released_bins(self, session, task):
+    async def _released_bins(self, session, task, returns=frozenset()):
         bins = tuple(
             await session.scalars(
                 select(AutoBinWork).where(
@@ -878,6 +918,10 @@ class TaskFlow:
             )
         )
         for work in bins:
+            if work.status == "SUPERSEDED" or work.id in returns:
+                continue
+            if work.confirmation_operation_id and not await self._bin_terminal(session, work):
+                return None
             if not await self._released(session, work):
                 return None
         return bins
@@ -940,7 +984,8 @@ class TaskFlow:
             return None
         if not await confirmed_completion(self.requests, session, task, requests[-1]):
             return None
-        basis = await self._obligation_basis(session, task, now_ms)
+        returns = await self._confirmation_returns(session, task, requests[-1])
+        basis = await self._obligation_basis(session, task, now_ms, returns)
         return basis if basis is not None and basis == task.confirmation_basis else None
 
     async def advance(self, session, *, task_id, now_ms, allow_new=True):
@@ -1050,9 +1095,10 @@ class TaskFlow:
                     return "CONFLICT"
                 # WMS has reclaimed unfinished work. A pending physical release
                 # only needs its original Result, never another WMS request.
-                if await self._released_bins(session, task) is None:
+                returns = await self._confirmation_returns(session, task, original)
+                if await self._released_bins(session, task, returns) is None:
                     return "CONFIRMING"
-                basis = await self._obligation_basis(session, task, now_ms)
+                basis = await self._obligation_basis(session, task, now_ms, returns)
                 if basis is None or basis != task.confirmation_basis:
                     return "CONFLICT"
                 original.completion_result = {"result": "COMPLETED"}
@@ -1081,6 +1127,13 @@ class TaskFlow:
                     task.direct_obligations_closed_at_ms or now_ms
                 )
             else:
+                for work in await session.scalars(
+                    select(AutoBinWork).where(
+                        AutoBinWork.task_id == task.task_id,
+                        AutoBinWork.confirmation_operation_id == original.operation_id,
+                    )
+                ):
+                    work.confirmation_operation_id = None
                 original.completion_result = decision.model_dump(exclude_none=True)
                 original.retry_after_ms = decision.retry_after_ms
                 original.next_eligible_at_ms = (

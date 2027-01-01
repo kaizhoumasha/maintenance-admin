@@ -1753,3 +1753,50 @@ async def test_outbound_wait_accepts_extra_fields(outbound_host, extra):
         assert child
         await host.outbound.advance(session, work_line_id=1, plate_id=child.id, now_ms=60)
         assert child.pick_command_code
+
+
+@pytest.mark.parametrize("direction_host", ["postgres"], indirect=True)
+@pytest.mark.parametrize("held", ["nothing", "child", "grant"])
+async def test_close_defers_on_contended_same_cell_prefetch(decided_outbound, held):
+    from app.businesses.smt_auto.locking import WorkLineBusy
+    from app.businesses.smt_auto.service import SmtAutoService
+
+    host = decided_outbound
+    await host.settle("outbound.bin.work_plan@v1", ready_bin("C1", 1))
+    async with host.factory.begin() as s:
+        await consume_bin_plan(host, s, now_ms=55)
+        child = await s.scalar(
+            select(AutoOutboundPlate).where(AutoOutboundPlate.id != host.plate_id)
+        )
+    await host.settle(
+        "outbound.bin.material.decide@v1",
+        dict(
+            result="REJECT",
+            source_disposition="CLOSE",
+            business_exception_code="BARCODE_INVALID",
+            ng_locator=dict(type="NG_ZONE", zone_code="MATERIAL_NG_01"),
+        ),
+    )
+    service = SmtAutoService(host.dispatch.capabilities)
+    service.outbound = host.outbound
+    async with host.factory.begin() as other:
+        if held == "child":
+            await other.get(AutoOutboundPlate, child.id, with_for_update=True)
+        if held == "grant":
+            await other.get(AutoOutboundDecisionRound, child.grant_round_id, with_for_update=True)
+        try:
+            await asyncio.wait_for(
+                service.advance("OUTBOUND_PLATE", host.plate_id, now_ms=60), timeout=1.5
+            )
+        except WorkLineBusy:
+            assert held != "nothing"
+        except TimeoutError:
+            pytest.fail("CLOSE blocked >1.5s on " + held)
+        else:
+            assert held == "nothing"
+    if held != "nothing":
+        await service.advance("OUTBOUND_PLATE", host.plate_id, now_ms=100)
+    async with host.factory.begin() as s:
+        p = await s.get(AutoOutboundPlate, host.plate_id)
+        c = await s.get(AutoOutboundPlate, child.id)
+        assert p.put_command_code and c.business_status == "CANCELLED"
