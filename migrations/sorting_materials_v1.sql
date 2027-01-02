@@ -145,7 +145,6 @@ CREATE TABLE enterprise_backend.sorting_racks (
     terminal_basis JSONB,
     terminal_at_ms BIGINT,
     normal_plan_due BOOLEAN DEFAULT false NOT NULL,
-    id VARCHAR(200),
     kind VARCHAR(32),
     member_order INTEGER,
     cancelled_operation_id VARCHAR(200),

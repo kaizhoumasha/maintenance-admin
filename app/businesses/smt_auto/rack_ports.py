@@ -20,9 +20,8 @@ from app.businesses._components.rack_dispatch.contracts import (
     PointDemand,
     PointRef,
 )
-from app.businesses._components.sorting_task.occupancy import (
-    supersede_point_members,
-)
+from app.businesses._components.sorting_task.material_models import TargetRack
+from app.businesses._components.sorting_task.occupancy import supersede_point_members
 from app.businesses.bin_types import BinType
 from app.core.strict_json import canonical_digest
 from app.integrations.ecs_callback.binding import DeviceBinding
@@ -484,6 +483,26 @@ class AutoRackPorts:
             session, job_ids=tuple(job.id for job in jobs), nowait=True
         )
 
+    async def _target_rack(
+        self,
+        session,
+        *,
+        task_id: str,
+        plan_input_id: int,
+        rack_id: str,
+        rack_face: str,
+    ):
+        return await session.scalar(
+            select(TargetRack)
+            .where(
+                TargetRack.task_id == task_id,
+                TargetRack.plan_input_id == plan_input_id,
+                TargetRack.rack_id == rack_id,
+                TargetRack.rack_face == rack_face,
+            )
+            .limit(1)
+        )
+
     async def _authorization(self, session, origin, authorization, *, kind, face):
         model = AUTH_MODELS.get(authorization.kind)
         if model is None or authorization.source_ref != origin.source_ref and kind == "ENTER":
@@ -796,6 +815,18 @@ class AutoRackPorts:
         if getattr(row, column) not in (None, job_id):
             raise ValueError("original AUTO job association cannot change")
         setattr(row, column, job_id)
+        if authorization.kind == "FIRST_TARGET":
+            target_rack = await self._target_rack(
+                session,
+                task_id=row.task_id,
+                plan_input_id=row.id,
+                rack_id=origin.rack_id,
+                rack_face=origin.initial_face,
+            )
+            if target_rack is not None and target_rack.rack_job_id not in (None, job_id):
+                raise ValueError("original AUTO target rack job association cannot change")
+            if target_rack is not None:
+                target_rack.rack_job_id = job_id
         await self.dispatch.note_facts_changed(session, job_ids=(job_id,))
         await session.flush()
         return job_id
@@ -956,6 +987,17 @@ class AutoRackPorts:
             setattr(row, reference, action_id)
             if isinstance(row, (AutoInboundSourceMember, AutoOutboundSourceMember)):
                 row.arrival_state = "REQUESTED"
+            elif authorization.kind == "FIRST_TARGET":
+                target_rack = await self._target_rack(
+                    session,
+                    task_id=row.task_id,
+                    plan_input_id=row.id,
+                    rack_id=progress.origin.rack_id,
+                    rack_face=face,
+                )
+                if target_rack is not None and target_rack.rack_job_id == job_id:
+                    target_rack.preparation_action_id = action_id
+                    target_rack.arrival_state = "REQUESTED"
             await self.dispatch.note_facts_changed(session, job_ids=(job_id,))
             await session.flush()
         return action_id
@@ -1004,10 +1046,22 @@ class AutoRackPorts:
         )
         if progress is None:
             return progress
-        inbound = progress.origin.source_kind == "AUTO_INBOUND_SOURCE"
-        if not inbound and progress.origin.source_kind != "AUTO_OUTBOUND_RETURN":
+        source_kind = progress.origin.source_kind
+        inbound = source_kind == "AUTO_INBOUND_SOURCE"
+        if source_kind not in (
+            "AUTO_INBOUND_SOURCE",
+            "AUTO_OUTBOUND_RETURN",
+            "AUTO_OUTBOUND_TARGET",
+        ):
             return progress
-        model = AutoInboundSourceMember if inbound else AutoOutboundSourceMember
+        target = source_kind == "AUTO_OUTBOUND_TARGET"
+        model = (
+            AutoInboundSourceMember
+            if inbound
+            else TargetRack
+            if target
+            else AutoOutboundSourceMember
+        )
         members = (
             select(model)
             .where(
@@ -1073,9 +1127,8 @@ class AutoRackPorts:
                 model.preparation_action_id == action.id, model.rack_face == action.target_face
             )
         ):
-            if (
-                member.arrived_at_ms is None
-                and action.source_ref == RackAuthorization(auth_kind, member.id).source_ref
+            if member.arrived_at_ms is None and (
+                target or action.source_ref == RackAuthorization(auth_kind, member.id).source_ref
             ):
                 member.arrived_at_ms = now_ms
                 member.arrival_state = "ARRIVED"

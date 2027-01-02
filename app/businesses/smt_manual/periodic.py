@@ -83,7 +83,7 @@ async def _task_wait(host, session, task_id):
     # A new plan can introduce local work independently of an existing external wait.
     members = tables["member"].c
     if await session.scalar(
-        select(members.id)
+        select(members.rack_assignment_id)
         .where(
             members.task_id == task_id,
             members.kind == "DIRECT",
@@ -212,7 +212,7 @@ async def _rack_wait(host, session, job_id):
             # Cancellation can consume a retained rejection even after the outbox expired.
             members = host.repository.tables["member"].c
             cancelled = await session.scalar(
-                select(members.id)
+                select(members.rack_assignment_id)
                 .where(
                     members.rack_work_id == job.id,
                     members.preparation_action_id == action.id,
@@ -240,7 +240,7 @@ async def _rack_wait(host, session, job_id):
         member = host.repository.tables["member"].c
         return await session.scalar(
             select(
-                select(member.id)
+                select(member.rack_assignment_id)
                 .where(
                     member.rack_work_id == job.id,
                     member.preparation_action_id == action.id,

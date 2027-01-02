@@ -144,7 +144,7 @@ JSON 只用于以下内容。
 
 - `sorting.task.plan_delta` 只写 `sorting_racks`。
 - `sorting.task.plan_delta` 的原报文和应用结果写入 `sorting_task_inputs`，不能只在 task 上保留一个 `task_input_ref`。
-- 货架成员身份为 `task_id + plan_revision + assignment_kind + member_key`。`rack_id + rack_face` 只适用于有面货架成员。
+- AUTO 和 MANUAL 的货架成员使用同一 identity，由 `task_id + plan_revision + assignment_kind + rack_id + rack_face` 表达，带储位的成员再包含 `slot_id`。`rack_assignment_id` 只是本地行主键，不参与业务成员 identity。
 - `workline_code` 和 `task_type` 在 `sorting_tasks`、`sorting_racks`、`sorting_bins`、`sorting_materials` 中保存快照，便于审计和查询。
 - 同一任务允许在更高 `plan_revision` 再次分配同一货架面或同一 BIN。唯一性必须包含 `plan_revision`。
 - `PLAN_MEMBERS` 取消只影响明确 selector 命中的成员。`TASK` 取消才停止整个 task 的新动作。
@@ -342,8 +342,7 @@ WES 只负责自动化编排、identity 绑定、证据记录和可恢复的 pen
 | `work_line_id` | bigint | 否 | 工作线身份快照 |
 | `workline_code` | varchar(100) | 否 | 工作线编码快照 |
 | `task_type` | varchar(32) | 否 | 任务类型快照 |
-| `assignment_kind` | enum | 否 | `BIN_SOURCE_FACE`、`INBOUND_SOURCE_RACK`、`OUTBOUND_TARGET_FACE`、`OUTBOUND_RETURN_FACE`、`MANUAL_DIRECT_PICK` |
-| `member_key` | varchar(300) | 否 | 规范化成员 identity |
+| `assignment_kind` | enum | 否 | `BIN_SOURCE_FACE`、`INBOUND_SOURCE_RACK`、`OUTBOUND_TARGET_FACE`、`OUTBOUND_RETURN_FACE` |
 | `rack_id` | varchar(100) | 否 | 货架身份 |
 | `rack_face` | varchar(10) | 是 | 货架面，整架来源可以为空 |
 | `slot_id` | varchar(100) | 是 | 直接取料储位 |
@@ -371,7 +370,7 @@ WES 只负责自动化编排、identity 绑定、证据记录和可恢复的 pen
 | `pending` | boolean | 否 | 是否仍有待办 |
 | `next_check_at_ms` | bigint | 是 | 下一检查时间 |
 
-唯一约束如下。`UNIQUE(task_id, plan_revision, assignment_kind, member_key)`。有货架面的成员还必须满足 `(rack_id, rack_face)` 非空。成员取消只能改变命中的 assignment row，不能删除行。`SUPERSEDED` 表示同一工作点收到更新的到位事实，旧成员失去当前在位资格，但它的原始外部证据仍需按原 identity 保留和消费。
+唯一性按成员形态实现。整架成员使用 `(task_id, plan_revision, assignment_kind, rack_id)`，有面成员使用 `(task_id, plan_revision, assignment_kind, rack_id, rack_face)`，带储位成员再包含 `slot_id`。该规则同时适用于 AUTO 和 MANUAL，不能用业务类型引入第二套 identity。`rack_assignment_id` 只用于本地行引用和外部证据关联。成员取消只能改变命中的 assignment row，不能删除行。`SUPERSEDED` 表示同一工作点收到更新的到位事实，旧成员失去当前在位资格，但它的原始外部证据仍需按原 identity 保留和消费。
 
 索引如下。
 
@@ -979,7 +978,7 @@ PICK 与 PUT 使用不同的 command identity、`call_key` 和 evidence 引用�
 
 - 任务计划：`task_id + plan_revision + plan_operation_id`。
 - 任务输入：`operation + operation_id`，应用版本按 task 和 plan revision 唯一。
-- 货架成员：`task_id + plan_revision + assignment_kind + member_key`。
+- 货架成员：AUTO 和 MANUAL 共用整架、货架面或储位对应的 `task_id + plan_revision + assignment_kind + rack_id + rack_face (+ slot_id)` identity。`rack_assignment_id` 只作为本地行主键。
 - BIN member：`work_line_id + arrival_id`，已关联 task 的业务 member 再按 `task_id + plan_revision + bin_code` 唯一。
 - material.decide：`operation + operation_id`。
 - 本地决定轮次：`task_id + purpose + stage_key + round_no`。

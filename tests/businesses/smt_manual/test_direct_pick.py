@@ -117,7 +117,11 @@ async def test_mixed_face_members_reuse_only_their_own_preparation(manual_host):
         assert await flow.host.advance("MANUAL_RACK", job["id"]) == "WAITING_FOR_ROTATION"
     enter, rotate = await flow.rows("rack_action")
     assert (enter["id"], rotate["kind"], rotate["target_face"]) == (entry["id"], "ROTATE", "B")
-    later = next(m for m in await flow.rows("member") if m["id"] == later["B"]["id"])
+    later = next(
+        m
+        for m in await flow.rows("member")
+        if m["rack_assignment_id"] == later["B"]["rack_assignment_id"]
+    )
     assert later["preparation_action_id"] == rotate["id"]
 
 

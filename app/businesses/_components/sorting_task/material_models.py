@@ -163,8 +163,6 @@ class SortingRack(Base):
     terminal_basis: Mapped[dict | None] = mapped_column(_snapshot())
     terminal_at_ms: Mapped[int | None] = mapped_column(BigInteger)
     normal_plan_due: Mapped[bool] = mapped_column(default=False, server_default=text("false"))
-    # MANUAL plan members reuse this ledger with their original string identity.
-    manual_member_id: Mapped[str | None] = mapped_column("id", String(200), unique=True)
     kind: Mapped[str | None] = mapped_column(String(32))
     member_order: Mapped[int | None] = mapped_column(Integer)
     cancelled_operation_id: Mapped[str | None] = mapped_column(String(200))

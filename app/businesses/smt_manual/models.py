@@ -19,8 +19,8 @@ RACK_COMPLETION_OPERATIONS = (
 )
 
 
-# The shared tables retain the original MANUAL column names alongside the AUTO
-# ledger columns. Keeping these aliases preserves existing service contracts.
+# MANUAL uses the shared sorting ledgers. These aliases keep the business module
+# focused on its SCAN2 material flow without introducing a second rack model.
 ManualInput = SortingTaskInput
 ManualRequest = SortingTaskRequest
 TaskMember = SortingRack

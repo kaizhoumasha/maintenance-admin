@@ -50,19 +50,34 @@ def _arrived(job, action):
 def _planned_members(plans):
     members = set()
     for revision, plan in plans.items():
+        task_id = plan["task_id"]
         for pick in plan["payload"].get("added_direct_picks") or ():
             source = pick["source_locator"]
             members.add(
-                (revision, "DIRECT", source["rack_id"], source["rack_face"], source["slot_id"])
+                (
+                    task_id,
+                    revision,
+                    "OUTBOUND_RETURN_FACE",
+                    source["rack_id"],
+                    source["rack_face"],
+                    source["slot_id"],
+                )
             )
         for source in plan["payload"].get("added_bin_source_racks") or ():
             for face in source["rack_face"]:
-                members.add((revision, "BIN", source["rack_id"], face, ""))
+                members.add((task_id, revision, "BIN_SOURCE_FACE", source["rack_id"], face, None))
     return members
 
 
 def _member_key(member):
-    return tuple(member[k] for k in ("plan_revision", "kind", "rack_id", "rack_face", "slot_id"))
+    return tuple(
+        member[k]
+        for k in ("task_id", "plan_revision", "assignment_kind", "rack_id", "rack_face", "slot_id")
+    )
+
+
+def _member_row_ref(member) -> str:
+    return str(member["rack_assignment_id"])
 
 
 def _withdrawn(member, notice):
@@ -312,7 +327,7 @@ class ManualRackFlow:
                 for member in pending:
                     grouped.setdefault(member["rack_id"], []).append(member)
                 candidates = [
-                    (rack, selected, selected[0]["rack_face"], selected[0]["id"])
+                    (rack, selected, selected[0]["rack_face"], _member_row_ref(selected[0]))
                     for rack, selected in grouped.items()
                 ]
             for rack_id, selected, face, source in candidates:
@@ -358,7 +373,7 @@ class ManualRackFlow:
                     job
                     and role == "RETURN"
                     and not any(
-                        m["id"] == job.origin.source_ref
+                        _member_row_ref(m) == job.origin.source_ref
                         and m["rack_work_id"] == job.id
                         and _member_key(m) in planned
                         and (entry is None or m["preparation_action_id"] == entry.id)
@@ -414,7 +429,7 @@ class ManualRackFlow:
                         if member["rack_work_id"] is None:
                             await session.execute(
                                 members.update()
-                                .where(members.c.id == member["id"])
+                                .where(members.c.rack_assignment_id == member["rack_assignment_id"])
                                 .values(rack_work_id=job.id)
                             )
                     continue
@@ -460,7 +475,7 @@ class ManualRackFlow:
                         continue
                     await session.execute(
                         members.update()
-                        .where(members.c.id == member["id"])
+                        .where(members.c.rack_assignment_id == member["rack_assignment_id"])
                         .values(
                             rack_work_id=job.id,
                             preparation_action_id=preparation,
@@ -571,7 +586,7 @@ class ManualRackFlow:
     def _report_source(self, job, action):
         member = self.tables["member"]
         return (
-            (member.c.id == job.origin.source_ref)
+            (member.c.rack_assignment_id == int(job.origin.source_ref))
             & (member.c.task_id == job.origin.task_id)
             & (member.c.rack_work_id == job.id)
             & (member.c.preparation_action_id == action.id)
@@ -737,8 +752,8 @@ class ManualRackFlow:
         recorded = {_member_key(m) for m in members}
         missing_or_unplanned = planned ^ recorded
         unknown |= any(
-            transfer or (kind == "DIRECT" and rack == origin.rack_id)
-            for _, kind, rack, _, _ in missing_or_unplanned
+            transfer or (assignment_kind == "OUTBOUND_RETURN_FACE" and rack == origin.rack_id)
+            for _, _, assignment_kind, rack, _, _ in missing_or_unplanned
         )
         root = any(a.kind == "DEPARTURE_DECIDE" for a in job.actions)
         if transfer:
@@ -766,7 +781,7 @@ class ManualRackFlow:
             entry = next((a for a in job.actions if a.kind == "ENTER"), None)
             unknown |= not any(
                 (entry is None or m["preparation_action_id"] == entry.id)
-                and m["id"] == origin.source_ref
+                and _member_row_ref(m) == origin.source_ref
                 and m["rack_work_id"] == job.id
                 and m["rack_id"] == origin.rack_id
                 for m in members
@@ -834,7 +849,7 @@ class ManualRackFlow:
                         for a in other.actions
                     )
                     and any(
-                        m["id"] == other.origin.source_ref
+                        _member_row_ref(m) == other.origin.source_ref
                         and m["rack_work_id"] == other.id
                         and m["rack_id"] == origin.rack_id
                         and m["task_id"] == task_id
@@ -851,7 +866,7 @@ class ManualRackFlow:
                             (
                                 FactRef(
                                     "member",
-                                    (member["id"],),
+                                    (_member_row_ref(member),),
                                     (
                                         other.id,
                                         member["preparation_action_id"],
@@ -898,7 +913,7 @@ class ManualRackFlow:
                     record(
                         "member",
                         m,
-                        ("id",),
+                        ("rack_assignment_id",),
                         (
                             "task_id",
                             "plan_revision",
@@ -1182,7 +1197,9 @@ class ManualRackFlow:
             )
             if row["status"] in {"COMPLETED", "CANCELLED", "SUPERSEDED"}:
                 await session.execute(
-                    members.update().where(members.c.id == row["id"]).values(**values)
+                    members.update()
+                    .where(members.c.rack_assignment_id == row["rack_assignment_id"])
+                    .values(**values)
                 )
                 continue
             values.update(
@@ -1197,7 +1214,9 @@ class ManualRackFlow:
                 },
             )
             await session.execute(
-                members.update().where(members.c.id == row["id"]).values(**values)
+                members.update()
+                .where(members.c.rack_assignment_id == row["rack_assignment_id"])
+                .values(**values)
             )
 
     async def advance_rack(self, session, *, rack_work_id, now_ms=None):
@@ -1219,7 +1238,7 @@ class ManualRackFlow:
             members = self.tables["member"]
             bins = self.tables["manual_bin"]
             started = await session.scalar(
-                select(members.c.id)
+                select(members.c.rack_assignment_id)
                 .where(members.c.rack_work_id == job.id, members.c.status == "STARTED")
                 .limit(1)
             )
@@ -1248,7 +1267,7 @@ class ManualRackFlow:
                 .limit(1)
             )
             active_member = await session.scalar(
-                select(members.c.id)
+                select(members.c.rack_assignment_id)
                 .where(
                     members.c.rack_work_id == job.id,
                     members.c.status.in_(("PENDING", "STARTED")),
@@ -1326,7 +1345,7 @@ class ManualRackFlow:
                     t.c.rack_work_id == job.id,
                     t.c.status.in_(("PENDING", "STARTED")),
                 ),
-                key=lambda m: (m["plan_revision"], m["member_order"], m["id"]),
+                key=lambda m: (m["plan_revision"], m["member_order"], m["rack_assignment_id"]),
             )
             face_members = [m for m in remaining if m["rack_face"] == latest.actual_face]
             if any(m["preparation_action_id"] != latest.id for m in face_members):
@@ -1351,7 +1370,7 @@ class ManualRackFlow:
                     session,
                     job_id=job.id,
                     kind="ROTATE",
-                    source_ref=next_member["id"],
+                    source_ref=_member_row_ref(next_member),
                     face=next_member["rack_face"],
                 )
                 if action:

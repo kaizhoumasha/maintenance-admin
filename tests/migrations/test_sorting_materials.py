@@ -55,6 +55,31 @@ async def insert_task(connection, task_id, line):
 async def check_material_integrity(connection):
     await insert_task(connection, "active", 1)
     await insert_task(connection, "other", 2)
+    racks = TABLES["rack"]
+    assert "id" not in racks.c
+    await connection.execute(
+        racks.insert(),
+        dict(
+            task_id="active",
+            plan_revision=1,
+            assignment_kind="OUTBOUND_RETURN_FACE",
+            rack_id="RACK-1",
+            rack_face="A",
+        ),
+    )
+    with pytest.raises(IntegrityError) as duplicate_identity:
+        async with connection.begin_nested():
+            await connection.execute(
+                racks.insert(),
+                dict(
+                    task_id="active",
+                    plan_revision=1,
+                    assignment_kind="OUTBOUND_RETURN_FACE",
+                    rack_id="RACK-1",
+                    rack_face="A",
+                ),
+            )
+    assert duplicate_identity.value.orig.sqlstate == "23505"
     await connection.execute(
         TABLES["bin_work"].insert(),
         dict(

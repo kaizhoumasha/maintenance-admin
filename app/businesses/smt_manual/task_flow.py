@@ -244,12 +244,21 @@ class SmtManualTaskFlow:
             for face in rack.rack_face
         )
         values = [
-            dict(kind="BIN", rack_id=face.rack_id, rack_face=face.rack_face, slot_id="")
+            dict(
+                kind="BIN",
+                assignment_kind="BIN_SOURCE_FACE",
+                rack_role="SUPPLY",
+                rack_id=face.rack_id,
+                rack_face=face.rack_face,
+                slot_id=None,
+            )
             for face in added
         ]
         values.extend(
             dict(
                 kind="DIRECT",
+                assignment_kind="OUTBOUND_RETURN_FACE",
+                rack_role="RETURN",
                 rack_id=pick.source_locator.rack_id,
                 rack_face=pick.source_locator.rack_face,
                 slot_id=pick.source_locator.slot_id,
@@ -259,12 +268,9 @@ class SmtManualTaskFlow:
         for index, member in enumerate(values):
             await ctx.session.execute(
                 members.insert().values(
-                    id=str(uuid7()),
                     task_id=payload.task_id,
                     plan_revision=payload.plan_revision,
                     member_order=index,
-                    assignment_kind="OUTBOUND_RETURN_FACE",
-                    rack_role="SUPPLY",
                     status="PENDING",
                     **member,
                 )
@@ -445,13 +451,13 @@ class SmtManualTaskFlow:
                         for item in payload.direct_pick_sources or []
                     )
                 if matches:
-                    selected.append(row["id"])
+                    selected.append(row["rack_assignment_id"])
                     if row["kind"] == "BIN":
                         withdrawn.append(SourceFaceRef(*key))
             if selected:
                 await ctx.session.execute(
                     table.update()
-                    .where(table.c.id.in_(selected))
+                    .where(table.c.rack_assignment_id.in_(selected))
                     .values(
                         status="CANCELLED",
                         cancelled_operation_id=ctx.operation_id,
@@ -928,7 +934,7 @@ class SmtManualTaskFlow:
                 await session.execute(
                     select(tables["member"])
                     .where(tables["member"].c.task_id == task["task_id"])
-                    .order_by(tables["member"].c.id)
+                    .order_by(tables["member"].c.rack_assignment_id)
                 )
             )
             .mappings()
@@ -1069,7 +1075,9 @@ class SmtManualTaskFlow:
         # Only business progress belongs here; tail release Results and duplicate receipts do not.
         basis = dict(
             plan_revision=task["plan_revision"],
-            members=[[m["id"], m["status"], m["cancelled_operation_id"]] for m in members],
+            members=[
+                [m["rack_assignment_id"], m["status"], m["cancelled_operation_id"]] for m in members
+            ],
             arrivals=[
                 [b["arrival_id"], b["command_code"], b["completed_operation_id"]] for b in bins
             ],

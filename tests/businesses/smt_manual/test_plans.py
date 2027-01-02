@@ -7,6 +7,63 @@ from sqlalchemy import update
 from app.models import WorkLine
 
 
+async def test_manual_rack_members_use_shared_sorting_identity(manual_flow):
+    flow = manual_flow
+    await flow.ready()
+    response = await flow.deliver(
+        flow.message(
+            "plan_delta",
+            dict(
+                task_id="T1",
+                plan_revision=1,
+                added_direct_picks=[
+                    dict(
+                        source_locator=dict(
+                            type="RACK_SLOT", rack_id="DIRECT", rack_face="A", slot_id="01"
+                        )
+                    )
+                ],
+            ),
+        )
+    )
+    assert response.status_code == 202
+    [member] = await flow.rows("member")
+    assert "id" not in member
+    assert type(member["rack_assignment_id"]) is int
+    assert member["assignment_kind"] == "OUTBOUND_RETURN_FACE"
+    assert (
+        member["task_id"],
+        member["plan_revision"],
+        member["assignment_kind"],
+        member["rack_id"],
+        member["rack_face"],
+        member["slot_id"],
+    ) == ("T1", 1, "OUTBOUND_RETURN_FACE", "DIRECT", "A", "01")
+
+
+async def test_manual_bin_faces_use_shared_sorting_identity(manual_flow):
+    flow = manual_flow
+    await flow.ready()
+    response = await flow.deliver(
+        flow.message(
+            "plan_delta",
+            dict(
+                task_id="T1",
+                plan_revision=1,
+                added_bin_source_racks=[dict(rack_id="BIN", rack_face=["A"])],
+            ),
+        )
+    )
+    assert response.status_code == 202
+    [member] = await flow.rows("member")
+    assert (
+        member["assignment_kind"],
+        member["rack_role"],
+        member["rack_face"],
+        member["slot_id"],
+    ) == ("BIN_SOURCE_FACE", "SUPPLY", "A", None)
+
+
 @pytest.mark.parametrize("direction", ["inbound", "outbound"])
 async def test_manual_plan_resources_follow_original_direction(manual_flow, direction):
     flow = manual_flow

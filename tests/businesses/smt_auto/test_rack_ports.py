@@ -6,6 +6,8 @@ from types import SimpleNamespace
 import pytest
 from sqlalchemy import MetaData, func, select
 
+from app.businesses._components.rack_dispatch.contracts import DirectHandoff, PointDemand, PointRef
+from app.businesses._components.sorting_task.material_models import TargetRack
 from app.businesses.smt_auto.models import (
     TABLES,
     AutoBinWork,
@@ -1011,6 +1013,130 @@ async def test_new_arrival_releases_previous_sorting_rack_projection(rack_host, 
         "superseded_by_rack_job_id": "current-job",
         "superseded_by_action_id": "current-action",
         "observed_at_ms": 20,
+    }
+
+
+async def test_target_arrival_releases_previous_sorting_rack_projection(rack_host, monkeypatch):
+    db, ports, dispatch, binding, _, _, member = rack_host
+    task = await db.get(AutoTask, "task")
+    task.business_type = "outbound"
+    plan = await db.get(AutoTaskInput, member.plan_input_id)
+    plan.effective_request = {"target_rack": {"rack_id": "target", "rack_face": "90"}}
+    current = TargetRack(
+        task_id="task",
+        plan_input_id=plan.id,
+        plan_revision=1,
+        rack_id="target",
+        rack_face="90",
+        rack_array_index=0,
+        status="PLANNED",
+        pending=True,
+    )
+    previous = TargetRack(
+        task_id="task",
+        plan_input_id=plan.id,
+        plan_revision=1,
+        rack_id="previous",
+        rack_face="90",
+        rack_array_index=0,
+        rack_job_id="previous-job",
+        arrived_at_ms=10,
+        status="ACTIVE",
+        pending=True,
+    )
+    db.add_all((current, previous))
+    await db.flush()
+
+    authorization = RackAuthorization("FIRST_TARGET", plan.id)
+    original = replace(
+        origin("AUTO_OUTBOUND_TARGET"),
+        source_ref=authorization.source_ref,
+        task_id="task",
+        rack_id="target",
+        point="P",
+        initial_face="90",
+        resources=asdict(binding),
+    )
+    job = await ports.register(db, original, authorization=authorization, original_binding=binding)
+    assert current.rack_job_id == job
+    action = await ports.prepare(
+        db,
+        job_id=job,
+        kind="ENTER",
+        authorization=authorization,
+        face="90",
+        original_binding=binding,
+    )
+    assert action
+    view = await dispatch.progress(db, job_id=job)
+    await apply_outcome(db, view.actions[-1], "SUCCEEDED", rack_id="target")
+
+    point = PointRef("smt_auto", 12, job, "target", "P")
+    coverage = (await ports.facts(db, job_id=job))[0].coverage
+
+    demand_state = ["CONTINUE"]
+
+    async def facts(session, *, job_id):
+        return PointDemand(point, demand_state[0], coverage), DirectHandoff(
+            point, "CLEAR", coverage
+        )
+
+    async def jobs(session, **kwargs):
+        return (
+            SimpleNamespace(
+                id="previous-job", actual_position={"kind": "RACK_POSITION", "location_code": "P"}
+            ),
+            SimpleNamespace(
+                id=job, actual_position={"kind": "RACK_POSITION", "location_code": "P"}
+            ),
+        )
+
+    monkeypatch.setattr(ports, "facts", facts)
+    monkeypatch.setattr(dispatch, "jobs", jobs)
+    await ports.advance(db, job_id=job, now_ms=20)
+
+    assert previous.status == "SUPERSEDED"
+    assert not previous.pending
+    assert current.preparation_action_id == action
+    assert current.arrived_at_ms == 20
+    assert current.arrival_state == "ARRIVED"
+    assert current.status == "ACTIVE"
+    assert current.pending
+
+    async def target_reports_closed(session, *, job_id):
+        return True
+
+    ports.outbound = SimpleNamespace(target_reports_closed=target_reports_closed)
+    demand_state[0] = "NONE"
+    progressed = await ports.advance(db, job_id=job, now_ms=21)
+    root = progressed.actions[-1]
+    assert root.kind == "DEPARTURE_DECIDE"
+    await respond(
+        db,
+        root.decision_operation_id,
+        200,
+        "DECIDED",
+        {"result": "READY", "rack_destination": {"type": "ZONE", "location_code": "Z"}},
+    )
+    departure = (await ports.advance(db, job_id=job, now_ms=22)).actions[-1]
+    assert departure.kind == "DEPART"
+    await respond(
+        db,
+        departure.submit_operation_id,
+        202,
+        "RECEIVED",
+        {"transport_task_id": departure.transport_task_id},
+    )
+    closed = await ports.advance(db, job_id=job, now_ms=23)
+    assert closed.state == "COMPLETED" and not closed.pending
+    assert current.status == "COMPLETED"
+    assert not current.pending
+    assert current.departure_state == "CLOSED"
+    assert current.completion_basis == {
+        "kind": "DEPARTURE_ACK",
+        "departure_job_id": job,
+        "departure_action_id": departure.id,
+        "observed_at_ms": 23,
     }
 
 

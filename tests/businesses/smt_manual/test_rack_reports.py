@@ -411,7 +411,7 @@ async def test_report_consumption_requires_its_original_saved_report_identity(ma
         members = flow.tables["member"]
         await session.execute(
             members.update()
-            .where(members.c.id == job["source_ref"])
+            .where(members.c.rack_assignment_id == int(job["source_ref"]))
             .values(arrival_report_operation_id="other")
         )
     assert await flow.host.advance("RACK_REPORT", report["operation_id"]) == "OWNER_CONFLICT"
